@@ -1,5 +1,6 @@
 #include "buffer.h"
 
+#include <sodium.h>
 #include <vxcore/notebook_json_keys.h>
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include "encryptednote.h"
 #include "external_buffer_provider.h"
 #include "memory_buffer_provider.h"
+#include "note_link_save.h"
 #include "notebook.h"
 #include "standard_buffer_provider.h"
 #include "utils/file_utils.h"
@@ -334,7 +336,7 @@ bool Buffer::HasBackup() {
   return std::filesystem::exists(PathFromUtf8(GetBackupFilePath()));
 }
 
-VxCoreError Buffer::RecoverBackup() {
+VxCoreError Buffer::RecoverBackup(bool persist) {
   if (is_memory_backed_) return VXCORE_ERR_UNSUPPORTED;
   if (is_virtual_) {
     return VXCORE_OK;
@@ -416,6 +418,7 @@ VxCoreError Buffer::RecoverBackup() {
     content_loaded_ = true;
     modified_ = true;
     revision_++;
+    if (!persist) return VXCORE_OK;
 
     const auto error = SaveContent(ResolveFullPath());
     if (error != VXCORE_OK) {
@@ -535,6 +538,10 @@ VxCoreError Buffer::LoadContent(const std::string &full_path) {
     state_ = VXCORE_BUFFER_NORMAL;
     modified_ = false;
     content_loaded_ = true;
+    if (notebook_ && notebook_->GetType() == NotebookType::Bundled) {
+      crypto_hash_sha256(saved_body_hash_.data(), content_.data(), content_.size());
+      has_saved_body_hash_ = true;
+    }
     revision_++;
     VXCORE_LOG_DEBUG("Loaded buffer content: id=%s, revision=%d", id_.c_str(), revision_);
     return VXCORE_OK;
@@ -597,6 +604,10 @@ VxCoreError Buffer::SaveContent(const std::string &full_path) {
 
     state_ = VXCORE_BUFFER_NORMAL;
     modified_ = false;
+    if (notebook_ && notebook_->GetType() == NotebookType::Bundled) {
+      crypto_hash_sha256(saved_body_hash_.data(), content_.data(), content_.size());
+      has_saved_body_hash_ = true;
+    }
     revision_++;
     VXCORE_LOG_DEBUG("Saved buffer content: id=%s, revision=%d", id_.c_str(), revision_);
     return VXCORE_OK;
@@ -609,9 +620,43 @@ VxCoreError Buffer::SaveContent(const std::string &full_path) {
 
 BufferSaveSnapshot::BufferSaveSnapshot(const Buffer &buffer,
                                        std::shared_ptr<IBufferProvider> provider)
-    : buffer_(&buffer), buffer_id_(buffer.GetId()), provider_(std::move(provider)),
-      content_(buffer.GetContent()), revision_(buffer.GetRevision()),
+    : buffer_(&buffer),
+      buffer_id_(buffer.GetId()),
+      provider_(std::move(provider)),
+      file_path_(buffer.GetFilePath()),
+      content_(buffer.GetContent()),
+      revision_(buffer.GetRevision()),
       owner_thread_(std::this_thread::get_id()) {}
+
+BufferSaveSnapshot::BufferSaveSnapshot(const Buffer &buffer, std::unique_ptr<NoteLinkSave> save)
+    : buffer_(&buffer),
+      buffer_id_(buffer.GetId()),
+      provider_(buffer.provider_),
+      file_path_(buffer.GetFilePath()),
+      link_save_(std::move(save)),
+      revision_(buffer.GetRevision()),
+      owner_thread_(std::this_thread::get_id()) {}
+
+BufferSaveSnapshot::~BufferSaveSnapshot() = default;
+
+VxCoreError Buffer::PrepareNoteLinkSave(NotebookManager &manager, const void *body,
+                                        size_t body_size, const std::string &utf8,
+                                        const nlohmann::json &draft, const nlohmann::json &expected,
+                                        std::unique_ptr<BufferSaveSnapshot> &out_snapshot) {
+  out_snapshot.reset();
+  if (is_virtual_ || is_memory_backed_ || is_encrypted_ || !notebook_ || !provider_) {
+    return VXCORE_ERR_UNSUPPORTED;
+  }
+  std::unique_ptr<NoteLinkSave> save;
+  const auto error = NoteLinkSave::Prepare(manager, *notebook_, file_path_, provider_->GetFileId(),
+                                           body, body_size, utf8, draft, expected, save);
+  if (error != VXCORE_OK) return error;
+  if (has_saved_body_hash_ && !save->MatchesBase(saved_body_hash_)) {
+    return VXCORE_ERR_FILE_CHANGED_OUTSIDE;
+  }
+  out_snapshot.reset(new BufferSaveSnapshot(*this, std::move(save)));
+  return VXCORE_OK;
+}
 
 VxCoreError Buffer::PrepareSave(std::unique_ptr<BufferSaveSnapshot> &out_snapshot) {
   out_snapshot.reset();
@@ -627,24 +672,64 @@ VxCoreError BufferSaveSnapshot::Execute() {
   if (!stage_.compare_exchange_strong(expected, Stage::Executing, std::memory_order_acq_rel)) {
     return VXCORE_ERR_INVALID_STATE;
   }
-  // Memory provider contains callback exceptions, including non-standard exceptions.
-  result_ = provider_->SaveContent({}, content_);
+  try {
+    // Linked saves own only disk values; memory providers contain callback exceptions.
+    result_ = link_save_ ? link_save_->Execute() : provider_->SaveContent({}, content_);
+  } catch (const std::bad_alloc &) {
+    result_ = VXCORE_ERR_OUT_OF_MEMORY;
+  } catch (...) {
+    result_ = VXCORE_ERR_IO;
+  }
   stage_.store(Stage::Executed, std::memory_order_release);
   return result_;
 }
 
+VxCoreError BufferSaveSnapshot::GetStatus(bool &installed, bool &body_durable,
+                                          bool &metadata_durable) const {
+  installed = body_durable = metadata_durable = false;
+  const auto stage = stage_.load(std::memory_order_acquire);
+  if (stage != Stage::Executed && stage != Stage::Completed) return VXCORE_ERR_INVALID_STATE;
+  installed = content_installed_.load(std::memory_order_relaxed);
+  body_durable = link_save_ ? link_save_->BodyDurable() : result_ == VXCORE_OK;
+  metadata_durable = link_save_ && link_save_->MetadataDurable();
+  return VXCORE_OK;
+}
+
 VxCoreError Buffer::CompleteSave(BufferSaveSnapshot &snapshot) {
   if (snapshot.owner_thread_ != std::this_thread::get_id() || snapshot.buffer_ != this ||
-      snapshot.buffer_id_ != id_ || snapshot.provider_.get() != provider_.get()) {
+      snapshot.buffer_id_ != id_ || snapshot.provider_.get() != provider_.get() ||
+      snapshot.file_path_ != file_path_) {
     return VXCORE_ERR_INVALID_STATE;
   }
   auto expected = BufferSaveSnapshot::Stage::Executed;
-  if (!snapshot.stage_.compare_exchange_strong(expected, BufferSaveSnapshot::Stage::Completed,
+  if (!snapshot.stage_.compare_exchange_strong(expected, BufferSaveSnapshot::Stage::Completing,
                                                std::memory_order_acq_rel)) {
     return VXCORE_ERR_INVALID_STATE;
   }
-  state_ = snapshot.result_ == VXCORE_OK ? VXCORE_BUFFER_NORMAL : VXCORE_BUFFER_SAVE_FAILED;
-  if (snapshot.result_ == VXCORE_OK && snapshot.revision_ == revision_) modified_ = false;
+  if (snapshot.link_save_) {
+    if (snapshot.link_save_->BodyDurable()) {
+      const auto &body = snapshot.link_save_->GetBody();
+      crypto_hash_sha256(saved_body_hash_.data(), body.data(), body.size());
+      has_saved_body_hash_ = true;
+    }
+    // Publish only authoritative disk truth, never the caller's newer editor state.
+    snapshot.link_save_->PublishCache(*notebook_);
+    if (snapshot.revision_ == revision_) {
+      content_ = snapshot.link_save_->TakeBody();
+      content_loaded_ = true;
+      ++revision_;
+      snapshot.content_installed_ = true;
+      modified_ = snapshot.result_ != VXCORE_OK;
+      state_ = snapshot.result_ == VXCORE_OK                         ? VXCORE_BUFFER_NORMAL
+               : snapshot.result_ == VXCORE_ERR_FILE_CHANGED_OUTSIDE ? VXCORE_BUFFER_FILE_CHANGED
+                                                                     : VXCORE_BUFFER_SAVE_FAILED;
+      if (snapshot.result_ == VXCORE_OK) UpdateProtectedTimestamp(ResolveFullPath());
+    }
+  } else {
+    state_ = snapshot.result_ == VXCORE_OK ? VXCORE_BUFFER_NORMAL : VXCORE_BUFFER_SAVE_FAILED;
+    if (snapshot.result_ == VXCORE_OK && snapshot.revision_ == revision_) modified_ = false;
+  }
+  snapshot.stage_.store(BufferSaveSnapshot::Stage::Completed, std::memory_order_release);
   return snapshot.result_;
 }
 

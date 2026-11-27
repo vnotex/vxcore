@@ -37,6 +37,8 @@
 #include "encryptionkeysource.h"
 #include "event_names.h"
 #include "metadata_store.h"
+#include "note_link_save.h"
+#include "note_links.h"
 #include "notebook_manager.h"
 #include "utils/file_utils.h"
 #include "utils/logger.h"
@@ -62,6 +64,16 @@ constexpr const char *kPhaseDb = "db";
 constexpr const char *kPhaseCommitted = "committed";
 constexpr const char *kPhaseQuarantined = "quarantined";
 constexpr const char *kPhaseSourceCommitted = "sourceCommitted";
+constexpr const char *kPreserveIdentity = "preserve";
+constexpr const char *kPhaseMovePending = "moveSourcePending";
+constexpr const char *kPhaseMoveFinalized = "moveFinalized";
+constexpr const char *kPhaseMoveCleanupReady = "moveCleanupReady";
+constexpr const char *kPhaseSourceAwaitingAck = "sourceRemovedAwaitingAck";
+constexpr const char *kPhaseSourceAcknowledged = "sourceRemovalAcknowledged";
+
+bool PreservesIdentity(const nlohmann::json &journal) {
+  return journal.value("identityPolicy", std::string()) == kPreserveIdentity;
+}
 
 struct ProtectedTransferSource {
   std::filesystem::path path;
@@ -103,6 +115,11 @@ struct PreparedNodeTransferImpl : PreparedNodeTransfer {
   std::string destination_notebook_id;
   std::string destination_folder_path;
   std::string operation;
+  bool preserve_identity = false;
+  nlohmann::json resume_token;
+  bool test_fail_source_receipt = false;
+  bool test_fail_move_ack = false;
+  bool test_fail_move_cleanup = false;
   bool preserve_timestamps = false;
   bool create_missing_tags = true;
   bool test_fail_post_commit_verification = false;
@@ -343,6 +360,11 @@ bool IsSafeRelativePath(const std::string &path, bool allow_root) {
   return true;
 }
 
+std::string ManifestMemberPath(const std::string &root, const std::string &relative_path) {
+  return relative_path.empty() || relative_path == "." ? root
+                                                       : ConcatenatePaths(root, relative_path);
+}
+
 VxCoreError CreateNameComparerProbe(const fs::path &parent, fs::path &out_probe) {
   out_probe.clear();
   for (int attempt = 0; attempt < 8; ++attempt) {
@@ -570,6 +592,33 @@ VxCoreError HashPath(const fs::path &path, const std::string &label, uint64_t &h
   return VXCORE_OK;
 }
 
+VxCoreError ObjectFingerprint(const fs::path &path, std::string &out,
+                              const std::set<std::string> *excluded = nullptr) {
+  uint64_t hash = 1469598103934665603ULL;
+  const auto error = HashPath(path, "object", hash, excluded);
+  if (error == VXCORE_OK) out = HashString(hash);
+  return error;
+}
+
+VxCoreError CaptureOwnedObjects(nlohmann::json &journal, const fs::path &content,
+                                const fs::path &metadata, const char *asset_path_key) {
+  std::string hash;
+  auto error = ObjectFingerprint(content, hash);
+  if (error != VXCORE_OK) return error;
+  journal["contentHash"] = hash;
+  if (journal.at("isFolder").get<bool>()) {
+    error = ObjectFingerprint(metadata, hash);
+    if (error != VXCORE_OK) return error;
+    journal["metadataHash"] = hash;
+  }
+  for (auto &asset : journal.at("assets")) {
+    error = ObjectFingerprint(PathFromUtf8(asset.at(asset_path_key).get<std::string>()), hash);
+    if (error != VXCORE_OK) return error;
+    asset["objectHash"] = hash;
+  }
+  return VXCORE_OK;
+}
+
 VxCoreError HashSource(const PreparedNodeTransferImpl &transfer, std::string &out_hash) {
   Notebook *source = transfer.source_override ? transfer.source_override
       : transfer.notebook_manager->GetNotebook(transfer.source_notebook_id);
@@ -648,6 +697,14 @@ VxCoreError HashSource(const PreparedNodeTransferImpl &transfer, std::string &ou
       if (error != VXCORE_OK) return error;
     }
   }
+  if (transfer.preserve_identity) {
+    // Move receipts describe authoritative source bytes, not the disposable DB.
+    // Reloading the restored parent lazily synchronizes folder rows; neither
+    // that reconciliation nor a restart/cache rebuild changes the source tree.
+    out_hash = HashString(hash);
+    return VXCORE_OK;
+  }
+  // Legacy fresh-ID resume tokens include the store image in their fingerprint.
   MetadataStore *store = source->GetMetadataStore();
   if (!store && transfer.source_override && !transfer.destination_override) {
     out_hash = HashString(hash);
@@ -934,11 +991,14 @@ VxCoreError CollectFolder(BundledFolderManager *manager, Notebook *source,
   folder.relative_path = inside_relative_path;
   folder.source_config = *config;
   folder.destination_config = *config;
-  ids[config->id] = GenerateUUID();
+  if (!ids.emplace(config->id, transfer.preserve_identity ? config->id : GenerateUUID()).second ||
+      config->id.empty())
+    return VXCORE_ERR_INVALID_STATE;
   transfer.folders.push_back(folder);
 
   for (const auto &file_record : config->files) {
-    const std::string source_file_path = ConcatenatePaths(absolute_relative_path, file_record.name);
+    const std::string source_file_path =
+        ManifestMemberPath(absolute_relative_path, file_record.name);
     if (!IsRegularFile(source->GetAbsolutePath(source_file_path))) {
       return VXCORE_ERR_NODE_NOT_EXISTS;
     }
@@ -947,27 +1007,58 @@ VxCoreError CollectFolder(BundledFolderManager *manager, Notebook *source,
       return error;
     }
     IndexedFile file;
-    file.relative_path = ConcatenatePaths(inside_relative_path, file_record.name);
+    file.relative_path = ManifestMemberPath(inside_relative_path, file_record.name);
     file.source_record = file_record;
     file.destination_record = file_record;
     error = ResolveAssetsRoot(source, source_file_path, file.source_assets_root);
     if (error != VXCORE_OK) {
       return error;
     }
-    ids[file_record.id] = GenerateUUID();
+    if (!ids.emplace(file_record.id, transfer.preserve_identity ? file_record.id : GenerateUUID())
+             .second ||
+        file_record.id.empty())
+      return VXCORE_ERR_INVALID_STATE;
     transfer.files.push_back(std::move(file));
   }
   for (const auto &child : config->folders) {
     if (!IsSafeRelativePath(child, false) ||
-        !IsDirectory(source->GetAbsolutePath(ConcatenatePaths(absolute_relative_path, child)))) {
+        !IsDirectory(source->GetAbsolutePath(ManifestMemberPath(absolute_relative_path, child)))) {
       return VXCORE_ERR_NODE_NOT_EXISTS;
     }
     error =
-        CollectFolder(manager, source, transfer, ConcatenatePaths(absolute_relative_path, child),
-                      ConcatenatePaths(inside_relative_path, child), ids);
+        CollectFolder(manager, source, transfer, ManifestMemberPath(absolute_relative_path, child),
+                      ManifestMemberPath(inside_relative_path, child), ids);
     if (error != VXCORE_OK) {
       return error;
     }
+  }
+  return VXCORE_OK;
+}
+
+void RemapCopiedLinks(FileRecord &record, const std::unordered_map<std::string, std::string> &ids) {
+  if (!record.metadata.is_object() || !record.metadata.contains(kJsonKeyLinks)) return;
+  auto &links = record.metadata[kJsonKeyLinks];
+  if (!links.is_array()) return;  // Invalid metadata is preserved, never silently repaired.
+  for (auto &link : links) {
+    if (!link.is_object() || !link.contains(kJsonKeyTargetId) ||
+        !link[kJsonKeyTargetId].is_string())
+      continue;
+    const auto found = ids.find(link[kJsonKeyTargetId].get<std::string>());
+    if (found != ids.end()) link[kJsonKeyTargetId] = found->second;
+  }
+}
+
+VxCoreError CheckDestinationIds(BundledFolderManager *manager,
+                                const PreparedNodeTransferImpl &transfer) {
+  std::vector<std::string> inventory;
+  const auto error = manager->CollectAllNodeIds(inventory);
+  if (error != VXCORE_OK) return error;
+  const std::unordered_set<std::string> existing(inventory.begin(), inventory.end());
+  for (const auto &file : transfer.files) {
+    if (existing.count(file.destination_record.id)) return VXCORE_ERR_ALREADY_EXISTS;
+  }
+  for (const auto &folder : transfer.folders) {
+    if (existing.count(folder.destination_config.id)) return VXCORE_ERR_ALREADY_EXISTS;
   }
   return VXCORE_OK;
 }
@@ -982,6 +1073,7 @@ void ApplyIdentities(PreparedNodeTransferImpl &transfer,
     }
     for (auto &record : folder.destination_config.files) {
       record.id = ids.at(record.id);
+      if (!transfer.preserve_identity) RemapCopiedLinks(record, ids);
       if (!transfer.preserve_timestamps) {
         record.created_utc = timestamp;
         record.modified_utc = timestamp;
@@ -990,6 +1082,7 @@ void ApplyIdentities(PreparedNodeTransferImpl &transfer,
   }
   for (auto &file : transfer.files) {
     file.destination_record.id = ids.at(file.source_record.id);
+    if (!transfer.preserve_identity) RemapCopiedLinks(file.destination_record, ids);
     if (!transfer.preserve_timestamps) {
       file.destination_record.created_utc = timestamp;
       file.destination_record.modified_utc = timestamp;
@@ -1035,8 +1128,9 @@ nlohmann::json ToManifest(const PreparedNodeTransferImpl &transfer) {
   }
   manifest["folders"] = nlohmann::json::array();
   for (const auto &folder : transfer.folders) {
-    manifest["folders"].push_back(
-        {{"relativePath", folder.relative_path}, {"source", folder.source_config.ToJson()}});
+    manifest["folders"].push_back({{"relativePath", folder.relative_path},
+                                   {"source", folder.source_config.ToJson()},
+                                   {"destination", folder.destination_config.ToJson()}});
   }
   return manifest;
 }
@@ -1216,7 +1310,7 @@ VxCoreError FingerprintDestination(Notebook *notebook, BundledFolderManager *man
   std::set<std::string> excluded;
   if (is_folder) {
     for (const auto &file : files) {
-      const auto destination_file = ConcatenatePaths(path, file.relative_path);
+      const auto destination_file = ManifestMemberPath(path, file.relative_path);
       const auto parent = PathFromUtf8(notebook->GetAbsolutePath(SplitPath(destination_file).first));
       excluded.insert(CleanFsPath(parent / PathFromUtf8(notebook->GetConfig().assets_folder)));
     }
@@ -1244,7 +1338,7 @@ VxCoreError FingerprintDestination(Notebook *notebook, BundledFolderManager *man
   }
   for (const auto &file : files) {
     std::string destination_file_path =
-        is_folder ? ConcatenatePaths(path, file.relative_path) : path;
+        is_folder ? ManifestMemberPath(path, file.relative_path) : path;
     std::string assets_root;
     error = ResolveAssetsRoot(notebook, destination_file_path, assets_root);
     if (error != VXCORE_OK) {
@@ -1378,6 +1472,308 @@ bool IsDecimalIndex(const std::string &value) {
                                        [](unsigned char ch) { return std::isdigit(ch) != 0; });
 }
 
+bool ValidTransactionId(const std::string &id, bool removal = false) {
+  const size_t start = removal ? 7 : 0;
+  return id.size() == start + 36 && (!removal || id.rfind("remove-", 0) == 0) &&
+         std::all_of(id.begin() + start, id.end(),
+                     [](unsigned char ch) { return std::isxdigit(ch) || ch == '-'; });
+}
+
+VxCoreError ReadResume(const nlohmann::json &token, PreparedNodeTransferImpl &transfer) {
+  try {
+    if (!token.is_object() || !PreservesIdentity(token) ||
+        !ValidTransactionId(token.value("destinationTransferId", std::string())) ||
+        !ValidTransactionId(token.value("sourceRecoveryId", std::string()), true) ||
+        !token.contains("files") || !token["files"].is_array() || !token.contains("folders") ||
+        !token["folders"].is_array())
+      return VXCORE_ERR_INVALID_STATE;
+    transfer.source_notebook_id = token.at("sourceNotebookId").get<std::string>();
+    transfer.destination_notebook_id = token.at("destinationNotebookId").get<std::string>();
+    transfer.source_relative_path = token.at("sourceRelativePath").get<std::string>();
+    const auto path = token.at("destinationRelativePath").get<std::string>();
+    transfer.destination_folder_path = SplitPath(path).first;
+    transfer.source_recovery_id = token.at("sourceRecoveryId").get<std::string>();
+    transfer.source_fingerprint = token.at("sourceFingerprint").get<std::string>();
+    transfer.destination_node_id = token.at("destinationNodeId").get<std::string>();
+    transfer.is_folder = token.at("isFolder").get<bool>();
+    if (transfer.source_notebook_id.empty() || transfer.destination_notebook_id.empty() ||
+        transfer.source_notebook_id == transfer.destination_notebook_id ||
+        !IsSafeRelativePath(transfer.source_relative_path, false) ||
+        !IsSafeRelativePath(path, false) || transfer.source_fingerprint.empty() ||
+        token.at("destinationFingerprint").get<std::string>().empty())
+      return VXCORE_ERR_INVALID_STATE;
+    std::set<std::string> ids;
+    std::set<std::string> paths;
+    for (const auto &entry : token["folders"]) {
+      IndexedFolder folder;
+      folder.relative_path = entry.at("relativePath").get<std::string>();
+      folder.source_config = FolderConfig::FromJson(entry.at("source"));
+      folder.destination_config = FolderConfig::FromJson(entry.at("destination"));
+      if (!IsSafeRelativePath(folder.relative_path, true) || folder.source_config.id.empty() ||
+          folder.source_config.id != folder.destination_config.id ||
+          !ids.insert(folder.source_config.id).second || !paths.insert(folder.relative_path).second)
+        return VXCORE_ERR_INVALID_STATE;
+      transfer.folders.push_back(std::move(folder));
+    }
+    for (const auto &entry : token["files"]) {
+      IndexedFile file;
+      file.relative_path = entry.at("relativePath").get<std::string>();
+      file.source_record = FileRecord::FromJson(entry.at("source"));
+      file.destination_record = FileRecord::FromJson(entry.at("destination"));
+      file.source_assets_root = entry.at("sourceAssetsRoot").get<std::string>();
+      if (!IsSafeRelativePath(file.relative_path, false) || file.source_record.id.empty() ||
+          file.source_record.id != file.destination_record.id ||
+          !ids.insert(file.source_record.id).second || !paths.insert(file.relative_path).second)
+        return VXCORE_ERR_INVALID_STATE;
+      transfer.files.push_back(std::move(file));
+    }
+    if ((transfer.is_folder &&
+         (transfer.folders.empty() || transfer.folders.front().relative_path != ".")) ||
+        (!transfer.is_folder && (!transfer.folders.empty() || transfer.files.size() != 1)))
+      return VXCORE_ERR_INVALID_STATE;
+    const auto root_id = transfer.is_folder ? transfer.folders.front().source_config.id
+                                            : transfer.files.front().source_record.id;
+    if (transfer.destination_node_id != root_id || token.at("sourceNodeId") != root_id)
+      return VXCORE_ERR_INVALID_STATE;
+    if (transfer.is_folder) {
+      std::unordered_map<std::string, const IndexedFolder *> folders;
+      std::unordered_map<std::string, const IndexedFile *> files;
+      for (const auto &folder : transfer.folders)
+        folders.emplace(CleanPath(folder.relative_path), &folder);
+      for (const auto &file : transfer.files) files.emplace(CleanPath(file.relative_path), &file);
+      size_t file_count = 0, folder_count = 1;
+      for (const auto &folder : transfer.folders) {
+        if (folder.source_config.folders != folder.destination_config.folders ||
+            folder.source_config.files.size() != folder.destination_config.files.size())
+          return VXCORE_ERR_INVALID_STATE;
+        for (const auto &name : folder.source_config.folders) {
+          const auto child =
+              folders.find(CleanPath(ManifestMemberPath(folder.relative_path, name)));
+          if (child == folders.end() || child->second->source_config.name != name)
+            return VXCORE_ERR_INVALID_STATE;
+          ++folder_count;
+        }
+        for (size_t i = 0; i < folder.source_config.files.size(); ++i) {
+          const auto &record = folder.source_config.files[i];
+          const auto child =
+              files.find(CleanPath(ManifestMemberPath(folder.relative_path, record.name)));
+          if (child == files.end() || child->second->source_record.ToJson() != record.ToJson() ||
+              child->second->destination_record.ToJson() !=
+                  folder.destination_config.files[i].ToJson())
+            return VXCORE_ERR_INVALID_STATE;
+          ++file_count;
+        }
+      }
+      if (file_count != transfer.files.size() || folder_count != transfer.folders.size())
+        return VXCORE_ERR_INVALID_STATE;
+    }
+    transfer.preserve_identity = true;
+    transfer.operation = "move";
+    transfer.resume_token = token;
+    return VXCORE_OK;
+  } catch (...) {
+    return VXCORE_ERR_INVALID_STATE;
+  }
+}
+
+nlohmann::json SourceReceipt(const nlohmann::json &journal) {
+  return {{"resumeToken", journal.at("resumeToken")},
+          {"receiptId", journal.at("resumeToken").at("sourceRecoveryId")},
+          {"sourceParentConfigBytes", journal.at("sourceParentConfigBytes")},
+          {"committedSourceParentConfigBytes", journal.at("committedSourceParentConfigBytes")}};
+}
+
+bool ValidReceipt(const nlohmann::json &receipt, const nlohmann::json &token) {
+  try {
+    if (!receipt.is_object() || receipt.at("resumeToken") != token ||
+        receipt.at("receiptId") != token.at("sourceRecoveryId"))
+      return false;
+    const auto before = FolderConfig::FromJson(
+        nlohmann::json::parse(receipt.at("sourceParentConfigBytes").get<std::string>()));
+    const auto after = FolderConfig::FromJson(
+        nlohmann::json::parse(receipt.at("committedSourceParentConfigBytes").get<std::string>()));
+    if (before.id.empty() || before.id != after.id) return false;
+    FolderConfig expected = before;
+    const auto name = SplitPath(token.at("sourceRelativePath").get<std::string>()).second;
+    if (token.at("isFolder").get<bool>()) {
+      if (std::count(expected.folders.begin(), expected.folders.end(), name) != 1) return false;
+      expected.folders.erase(std::find(expected.folders.begin(), expected.folders.end(), name));
+    } else {
+      const auto id = token.at("sourceNodeId").get<std::string>();
+      auto found = std::find_if(expected.files.begin(), expected.files.end(),
+                                [&](const FileRecord &f) { return f.id == id && f.name == name; });
+      if (found == expected.files.end()) return false;
+      expected.files.erase(found);
+    }
+    expected.modified_utc = after.modified_utc;
+    return expected.ToJson() == after.ToJson();
+  } catch (...) {
+    return false;
+  }
+}
+
+VxCoreError ValidatePreservedJournal(Notebook *notebook, const fs::path &entry,
+                                     const nlohmann::json &journal) {
+  try {
+    PreparedNodeTransferImpl transfer;
+    const auto &token = journal.at("resumeToken");
+    if (ReadResume(token, transfer) != VXCORE_OK) return VXCORE_ERR_INVALID_STATE;
+    const bool destination = journal.at("kind") == kKindDestination;
+    if (notebook->GetId() !=
+            (destination ? transfer.destination_notebook_id : transfer.source_notebook_id) ||
+        PathToUtf8(entry.filename()) !=
+            token.at(destination ? "destinationTransferId" : "sourceRecoveryId") ||
+        journal.at(destination ? "destinationPath" : "sourceRelativePath") !=
+            token.at(destination ? "destinationRelativePath" : "sourceRelativePath") ||
+        journal.at("isFolder") != token.at("isFolder"))
+      return VXCORE_ERR_INVALID_STATE;
+    std::set<std::string> expected, actual;
+    for (const auto &file : transfer.files) expected.insert(file.source_record.id);
+    for (const auto &folder : transfer.folders) expected.insert(folder.source_config.id);
+    for (const auto &id : journal.at("ids")) {
+      if (!id.is_string() || !actual.insert(id.get<std::string>()).second)
+        return VXCORE_ERR_INVALID_STATE;
+    }
+    if (actual != expected) return VXCORE_ERR_INVALID_STATE;
+    const auto phase = journal.at("phase").get<std::string>();
+    if (destination && journal.at("destinationFingerprint") != token.at("destinationFingerprint"))
+      return VXCORE_ERR_INVALID_STATE;
+    if (phase == kPhaseMoveFinalized || phase == kPhaseMoveCleanupReady) {
+      if (!ValidReceipt(journal.at("sourceRemovalReceipt"), token)) return VXCORE_ERR_INVALID_STATE;
+    }
+    if (phase == kPhaseMoveCleanupReady &&
+        journal.at("acknowledgedReceiptId") != token.at("sourceRecoveryId"))
+      return VXCORE_ERR_INVALID_STATE;
+    if (!destination && (!ValidReceipt(SourceReceipt(journal), token) ||
+                         ((phase == kPhaseSourceAwaitingAck || phase == kPhaseSourceAcknowledged) &&
+                          journal.at("sourceRemovalReceipt") != SourceReceipt(journal))))
+      return VXCORE_ERR_INVALID_STATE;
+    if (phase == kPhaseSourceAcknowledged &&
+        journal.at("destinationReceiptId") != token.at("destinationTransferId"))
+      return VXCORE_ERR_INVALID_STATE;
+    return VXCORE_OK;
+  } catch (...) {
+    return VXCORE_ERR_INVALID_STATE;
+  }
+}
+
+VxCoreError ValidateDestinationProof(Notebook *notebook, const nlohmann::json &journal,
+                                     bool fingerprint) {
+  PreparedNodeTransferImpl transfer;
+  auto error = ReadResume(journal.at("resumeToken"), transfer);
+  if (error != VXCORE_OK) return error;
+  auto *manager = dynamic_cast<BundledFolderManager *>(notebook->GetFolderManager());
+  manager->ClearCache();
+  std::vector<NoteLinkNode> inventory;
+  error = manager->CollectNodeInventory(inventory);
+  if (error != VXCORE_OK) return error;
+  const auto path = journal.at("destinationPath").get<std::string>();
+  const auto check = [&](const std::string &id, const std::string &expected, bool folder) {
+    size_t count = 0;
+    for (const auto &node : inventory) {
+      if (node.id == id) {
+        if (CleanPath(node.path) != CleanPath(expected) || node.is_folder != folder) return false;
+        ++count;
+      }
+    }
+    return count == 1;
+  };
+  for (const auto &file : transfer.files) {
+    if (!check(file.source_record.id,
+               transfer.is_folder ? ManifestMemberPath(path, file.relative_path) : path, false))
+      return VXCORE_ERR_INVALID_STATE;
+  }
+  for (const auto &folder : transfer.folders) {
+    const std::string folder_path = ManifestMemberPath(path, folder.relative_path);
+    if (!check(folder.source_config.id, folder_path, true)) return VXCORE_ERR_INVALID_STATE;
+  }
+  if (fingerprint) {
+    std::string actual;
+    error =
+        FingerprintDestination(notebook, manager, path, transfer.is_folder, transfer.files, actual);
+    if (error != VXCORE_OK) return error;
+    if (actual != journal.at("destinationFingerprint")) return VXCORE_ERR_INVALID_STATE;
+  }
+  return VXCORE_OK;
+}
+
+VxCoreError ValidateRemovedSource(Notebook *notebook, const nlohmann::json &journal) {
+  auto *manager = dynamic_cast<BundledFolderManager *>(notebook->GetFolderManager());
+  manager->ClearCache();
+  std::vector<std::string> ids;
+  auto error = manager->CollectAllNodeIds(ids);
+  if (error != VXCORE_OK) return error;
+  for (const auto &id : journal.at("ids")) {
+    if (std::find(ids.begin(), ids.end(), id.get<std::string>()) != ids.end())
+      return VXCORE_ERR_INVALID_STATE;
+  }
+  const auto after = FolderConfig::FromJson(
+      nlohmann::json::parse(journal.at("committedSourceParentConfigBytes").get<std::string>()));
+  FolderConfig *parent = nullptr;
+  error =
+      manager->TransferGetFolderConfig(journal.at("sourceParentPath").get<std::string>(), &parent);
+  return error != VXCORE_OK
+             ? error
+             : (!parent || parent->id != after.id ? VXCORE_ERR_INVALID_STATE : VXCORE_OK);
+}
+
+VxCoreError ValidateOwnedObjects(const fs::path &entry, const nlohmann::json &journal,
+                                 bool destination) {
+  try {
+    std::set<std::string> excluded;
+    if (destination) {
+      for (const auto &asset : journal.at("assets")) {
+        if (!asset.value("backup", false))
+          excluded.insert(
+              CleanFsPath(PathFromUtf8(asset.at("target").get<std::string>()).parent_path()));
+      }
+    }
+    const auto check = [&](const fs::path &private_path, const fs::path &live_path,
+                           const nlohmann::json &expected, bool content) -> VxCoreError {
+      bool private_exists = false, live_exists = false;
+      if (!PathExistsChecked(private_path, private_exists) ||
+          !PathExistsChecked(live_path, live_exists))
+        return VXCORE_ERR_IO;
+      // A still-staged destination proves that no publication of this object
+      // occurred. An occupied live path is an unrelated contender, never ours.
+      if (destination && private_exists) return VXCORE_OK;
+      if (!destination && private_exists && live_exists) return VXCORE_ERR_INVALID_STATE;
+      if (!private_exists && !live_exists) return VXCORE_OK;
+      std::string actual;
+      const auto error = ObjectFingerprint(private_exists ? private_path : live_path, actual,
+                                           destination && content ? &excluded : nullptr);
+      return error != VXCORE_OK ? error
+                                : (expected == actual ? VXCORE_OK : VXCORE_ERR_INVALID_STATE);
+    };
+    auto error =
+        check(destination ? entry / kContentName
+                          : PathFromUtf8(journal.at("contentQuarantine").get<std::string>()),
+              PathFromUtf8(
+                  journal.at(destination ? "contentTarget" : "contentSource").get<std::string>()),
+              journal.at("contentHash"), true);
+    if (error != VXCORE_OK) return error;
+    if (journal.at("isFolder").get<bool>()) {
+      error = check(
+          destination ? entry / kMetadataName
+                      : PathFromUtf8(journal.at("metadataQuarantine").get<std::string>()),
+          PathFromUtf8(
+              journal.at(destination ? "metadataTarget" : "metadataSource").get<std::string>()),
+          journal.at("metadataHash"), false);
+      if (error != VXCORE_OK) return error;
+    }
+    for (const auto &asset : journal.at("assets")) {
+      error =
+          check(PathFromUtf8(asset.at(destination ? "staged" : "quarantine").get<std::string>()),
+                PathFromUtf8(asset.at(destination ? "target" : "source").get<std::string>()),
+                asset.at("objectHash"), false);
+      if (error != VXCORE_OK) return error;
+    }
+    return VXCORE_OK;
+  } catch (...) {
+    return VXCORE_ERR_INVALID_STATE;
+  }
+}
+
 VxCoreError ValidateRecoveryJournal(Notebook *notebook, BundledFolderManager *manager,
                                     const fs::path &transfer_root, const fs::path &entry,
                                     const nlohmann::json &journal) {
@@ -1391,6 +1787,14 @@ VxCoreError ValidateRecoveryJournal(Notebook *notebook, BundledFolderManager *ma
     return VXCORE_ERR_INVALID_STATE;
   }
   const std::string kind = journal.value("kind", std::string());
+  if (journal.contains("identityPolicy") && !PreservesIdentity(journal))
+    return VXCORE_ERR_INVALID_STATE;
+  const bool preserve = PreservesIdentity(journal);
+  if (!preserve && journal.contains("resumeToken") && journal["resumeToken"].is_object() &&
+      PreservesIdentity(journal["resumeToken"]))
+    return VXCORE_ERR_INVALID_STATE;
+  if (preserve && ValidatePreservedJournal(notebook, entry, journal) != VXCORE_OK)
+    return VXCORE_ERR_INVALID_STATE;
   if (kind == kKindDestination) {
     const std::string destination_path = journal.value("destinationPath", std::string());
     const std::string parent_path = journal.value("destinationParentPath", std::string());
@@ -1400,7 +1804,9 @@ VxCoreError ValidateRecoveryJournal(Notebook *notebook, BundledFolderManager *ma
     }
     const std::string phase = journal.value("phase", std::string());
     if (phase != kPhaseInit && phase != kPhasePublished && phase != kPhaseDb &&
-        phase != kPhaseCommitted) {
+        !(preserve ? (phase == kPhaseMovePending || phase == kPhaseMoveFinalized ||
+                      phase == kPhaseMoveCleanupReady)
+                   : phase == kPhaseCommitted)) {
       return VXCORE_ERR_INVALID_STATE;
     }
     const fs::path expected_content = PathFromUtf8(notebook->GetAbsolutePath(destination_path));
@@ -1426,7 +1832,7 @@ VxCoreError ValidateRecoveryJournal(Notebook *notebook, BundledFolderManager *ma
     for (const auto &asset : journal["assets"]) {
       const std::string relative_path = asset.value("relativePath", std::string());
       const std::string file_path =
-          is_folder ? ConcatenatePaths(destination_path, relative_path) : destination_path;
+          is_folder ? ManifestMemberPath(destination_path, relative_path) : destination_path;
       const std::string slot = asset.value("slot", std::string());
       const fs::path expected_staged = entry / kAssetsName / slot;
       if (!asset.is_object() || !IsSafeRelativePath(relative_path, false) ||
@@ -1450,7 +1856,9 @@ VxCoreError ValidateRecoveryJournal(Notebook *notebook, BundledFolderManager *ma
     return VXCORE_ERR_INVALID_STATE;
   }
   const std::string phase = journal.value("phase", std::string());
-  if (phase != kPhaseInit && phase != kPhaseQuarantined && phase != kPhaseSourceCommitted) {
+  if (phase != kPhaseInit && phase != kPhaseQuarantined &&
+      !(preserve ? (phase == kPhaseSourceAwaitingAck || phase == kPhaseSourceAcknowledged)
+                 : phase == kPhaseSourceCommitted)) {
     return VXCORE_ERR_INVALID_STATE;
   }
   const fs::path expected_content = PathFromUtf8(notebook->GetAbsolutePath(source_path));
@@ -1486,7 +1894,7 @@ VxCoreError ValidateRecoveryJournal(Notebook *notebook, BundledFolderManager *ma
   for (const auto &asset : journal["assets"]) {
     const std::string relative_path = asset.value("relativePath", std::string());
     const std::string file_path =
-        is_folder ? ConcatenatePaths(source_path, relative_path) : source_path;
+        is_folder ? ManifestMemberPath(source_path, relative_path) : source_path;
     const std::string slot = asset.value("slot", std::string());
     const fs::path expected_quarantine = entry / "quarantine" / kAssetsName / slot;
     if (!asset.is_object() || !IsSafeRelativePath(relative_path, false) || !IsDecimalIndex(slot) ||
@@ -1587,7 +1995,7 @@ SourceRemovalOutcome RemoveSource(PreparedNodeTransferImpl &transfer, std::strin
           {{"source", PathToUtf8(source_asset)},
            {"relativePath", file.relative_path},
            {"filePath", transfer.is_folder
-                            ? ConcatenatePaths(transfer.source_relative_path, file.relative_path)
+                            ? ManifestMemberPath(transfer.source_relative_path, file.relative_path)
                             : transfer.source_relative_path},
            {"id", file.source_record.id},
            {"slot", std::to_string(i)},
@@ -1605,10 +2013,33 @@ SourceRemovalOutcome RemoveSource(PreparedNodeTransferImpl &transfer, std::strin
       }
     }
   }
+  FolderConfig updated = original_parent;
+  if (transfer.is_folder) {
+    auto it = std::find(updated.folders.begin(), updated.folders.end(), split.second);
+    if (it == updated.folders.end())
+      return recovery_required(VXCORE_ERR_INVALID_STATE, "Source is no longer indexed");
+    updated.folders.erase(it);
+  } else {
+    auto it = std::find_if(updated.files.begin(), updated.files.end(), [&](const FileRecord &file) {
+      return file.id == transfer.files.front().source_record.id;
+    });
+    if (it == updated.files.end())
+      return recovery_required(VXCORE_ERR_INVALID_STATE, "Source is no longer indexed");
+    updated.files.erase(it);
+  }
+  updated.modified_utc = GetCurrentTimestampMillis();
+  if (transfer.preserve_identity) {
+    journal["identityPolicy"] = kPreserveIdentity;
+    journal["resumeToken"] = transfer.resume_token;
+    journal["committedSourceParentConfigBytes"] = updated.ToJson().dump(2);
+    error = CaptureOwnedObjects(journal, content_source, metadata_source, "source");
+    if (error != VXCORE_OK)
+      return recovery_required(error, "Source object proof could not be captured");
+  }
   const fs::path journal_path = journal_dir / kJournalName;
   auto save_phase = [&](const char *phase) {
     journal["phase"] = phase;
-    return WriteDurable(journal_path, journal.dump(2));
+    return ReplaceDurable(journal_path, journal.dump(2));
   };
   auto prove_restored = [&](VxCoreError failure) {
     manager->TransferInvalidateCache(transfer.source_relative_path);
@@ -1669,28 +2100,31 @@ SourceRemovalOutcome RemoveSource(PreparedNodeTransferImpl &transfer, std::strin
     return prove_restored(VXCORE_ERR_IO);
   }
 
-  FolderConfig updated = original_parent;
-  if (transfer.is_folder) {
-    auto it = std::find(updated.folders.begin(), updated.folders.end(), split.second);
-    if (it == updated.folders.end()) {
-      restore_paths();
-      return prove_restored(VXCORE_ERR_INVALID_STATE);
-    }
-    updated.folders.erase(it);
-  } else {
-    auto it = std::find_if(updated.files.begin(), updated.files.end(), [&](const FileRecord &file) {
-      return file.id == transfer.files[0].source_record.id;
-    });
-    if (it == updated.files.end()) {
-      restore_paths();
-      return prove_restored(VXCORE_ERR_INVALID_STATE);
-    }
-    updated.files.erase(it);
-  }
-  updated.modified_utc = GetCurrentTimestampMillis();
   if (!ReplaceDurable(source_parent_config_path, updated.ToJson().dump(2))) {
     restore_paths();
     return prove_restored(VXCORE_ERR_IO);
+  }
+  if (transfer.preserve_identity) {
+    // The authoritative commit is irreversible after its positive receipt. A
+    // cache failure must not resurrect the source or discard its last proof.
+    journal["sourceRemovalReceipt"] = SourceReceipt(journal);
+    if (!save_phase(kPhaseSourceAwaitingAck))
+      return recovery_required(VXCORE_ERR_IO,
+                               "Source removed; receipt publication requires recovery");
+    manager->TransferInvalidateCache(transfer.source_relative_path);
+    manager->TransferInvalidateCache(split.first);
+    if (transfer.test_fail_source_receipt || transfer.test_fail_source_rollback_parent) {
+      source->RebuildCache();
+      return recovery_required(VXCORE_ERR_DATABASE,
+                               "Source receipt retained; cache reconciliation is required");
+    }
+    const auto store_error = DeleteJournalStoreIds(source, journal, false);
+    if (store_error != VXCORE_OK) {
+      source->RebuildCache();
+      return recovery_required(store_error,
+                               "Source receipt retained; cache reconciliation is required");
+    }
+    return {SourceRemovalState::Removed, VXCORE_OK};
   }
   if (!save_phase(kPhaseSourceCommitted)) {
     ReplaceDurable(source_parent_config_path, source_parent_bytes);
@@ -1737,6 +2171,134 @@ SourceRemovalOutcome RemoveSource(PreparedNodeTransferImpl &transfer, std::strin
     // Source deletion is already durable. Cache cleanup cannot change that fact.
   }
   return {SourceRemovalState::Removed, VXCORE_OK};
+}
+
+VxCoreError FinishPreservedMove(PreparedNodeTransferImpl &transfer, bool remove_live_source,
+                                std::string &out_error) {
+  auto *destination = transfer.notebook_manager->GetNotebook(transfer.destination_notebook_id);
+  if (!destination) return VXCORE_ERR_NOT_FOUND;
+  auto *destination_manager = dynamic_cast<BundledFolderManager *>(destination->GetFolderManager());
+  if (!destination_manager) return VXCORE_ERR_UNSUPPORTED;
+  if (destination->CheckWritable() != VXCORE_OK) return destination->CheckWritable();
+  const auto destination_root = PathFromUtf8(destination->GetMetadataFolder()) / kTransferDirName;
+  const auto destination_dir =
+      destination_root /
+      PathFromUtf8(transfer.resume_token.at("destinationTransferId").get<std::string>());
+  nlohmann::json journal;
+  if (LoadJsonFile(destination_dir / kJournalName, journal) != VXCORE_OK ||
+      ValidateRecoveryJournal(destination, destination_manager, destination_root, destination_dir,
+                              journal) != VXCORE_OK ||
+      journal.at("resumeToken") != transfer.resume_token) {
+    out_error = "The durable destination move receipt is missing or conflicts with this request";
+    return VXCORE_ERR_INVALID_STATE;
+  }
+  auto phase = journal.at("phase").get<std::string>();
+  bool finalized = phase == kPhaseMoveFinalized || phase == kPhaseMoveCleanupReady;
+  auto error = ValidateDestinationProof(destination, journal, !finalized);
+  if (error != VXCORE_OK) {
+    out_error =
+        "The published destination does not match the move's recorded identities or fingerprint";
+    return error;
+  }
+  if (phase == kPhaseDb) {
+    std::string bytes;
+    if (ReadFile(PathFromUtf8(
+                     destination_manager->TransferGetConfigPath(transfer.destination_folder_path)),
+                 bytes) != VXCORE_OK ||
+        bytes != journal.at("committedParentConfigBytes"))
+      return VXCORE_ERR_INVALID_STATE;
+    journal["phase"] = kPhaseMovePending;
+    if (!ReplaceDurable(destination_dir / kJournalName, journal.dump(2))) return VXCORE_ERR_IO;
+    phase = kPhaseMovePending;
+  }
+  if (!finalized && phase != kPhaseMovePending) return VXCORE_ERR_INVALID_STATE;
+  if (phase == kPhaseMoveCleanupReady)
+    return CleanupJournalDir(destination_dir) ? VXCORE_OK : VXCORE_ERR_IO;
+
+  auto *source = transfer.notebook_manager->GetNotebook(transfer.source_notebook_id);
+  if (!source) {
+    if (finalized) return VXCORE_OK;  // Local positive proof is already canonical.
+    out_error = "Open the source notebook explicitly to resume this move";
+    return VXCORE_ERR_NOT_FOUND;
+  }
+  if (source->CheckWritable() != VXCORE_OK) return source->CheckWritable();
+  auto *source_manager = dynamic_cast<BundledFolderManager *>(source->GetFolderManager());
+  if (!source_manager) return VXCORE_ERR_UNSUPPORTED;
+  const auto source_root = PathFromUtf8(source->GetMetadataFolder()) / kTransferDirName;
+  const auto source_dir = source_root / PathFromUtf8(transfer.source_recovery_id);
+  const auto source_path = source_dir / kJournalName;
+  bool source_receipt_exists = false;
+  if (!PathExistsChecked(source_path, source_receipt_exists)) return VXCORE_ERR_IO;
+  nlohmann::json source_journal;
+  if (source_receipt_exists) {
+    if (LoadJsonFile(source_path, source_journal) != VXCORE_OK ||
+        ValidateRecoveryJournal(source, source_manager, source_root, source_dir, source_journal) !=
+            VXCORE_OK ||
+        source_journal.at("resumeToken") != transfer.resume_token)
+      return VXCORE_ERR_INVALID_STATE;
+    const auto source_phase = source_journal.at("phase").get<std::string>();
+    if (source_phase != kPhaseSourceAwaitingAck && source_phase != kPhaseSourceAcknowledged) {
+      if (finalized) return VXCORE_ERR_INVALID_STATE;
+      error = NodeTransfer::Recover(source, nullptr);
+      if (error != VXCORE_OK) return error;
+      if (!PathExistsChecked(source_path, source_receipt_exists)) return VXCORE_ERR_IO;
+      if (source_receipt_exists && LoadJsonFile(source_path, source_journal) != VXCORE_OK)
+        return VXCORE_ERR_IO;
+    }
+  }
+  if (!finalized && !source_receipt_exists) {
+    // Absence is never proof: only a validated live source may start removal.
+    if (!remove_live_source) return VXCORE_ERR_INVALID_STATE;
+    source_manager->ClearCache();
+    for (const auto &file : transfer.files) {
+      std::string expected;
+      const auto path = transfer.is_folder
+                            ? ManifestMemberPath(transfer.source_relative_path, file.relative_path)
+                            : transfer.source_relative_path;
+      if (ResolveAssetsRoot(source, path, expected) != VXCORE_OK ||
+          !CanonicallyEqual(PathFromUtf8(expected), PathFromUtf8(file.source_assets_root)))
+        return VXCORE_ERR_INVALID_STATE;
+    }
+    const auto removal = RemoveSource(transfer, out_error);
+    if (removal.state != SourceRemovalState::Removed) return removal.error;
+    if (LoadJsonFile(source_path, source_journal) != VXCORE_OK) return VXCORE_ERR_INVALID_STATE;
+    source_receipt_exists = true;
+  }
+  if (source_receipt_exists) {
+    if (ValidateRecoveryJournal(source, source_manager, source_root, source_dir, source_journal) !=
+            VXCORE_OK ||
+        source_journal.at("resumeToken") != transfer.resume_token ||
+        (source_journal.at("phase") != kPhaseSourceAwaitingAck &&
+         source_journal.at("phase") != kPhaseSourceAcknowledged) ||
+        ValidateRemovedSource(source, source_journal) != VXCORE_OK)
+      return VXCORE_ERR_INVALID_STATE;
+    error = ValidateOwnedObjects(source_dir, source_journal, false);
+    if (error != VXCORE_OK) return error;
+    error = DeleteJournalStoreIds(source, source_journal, false);
+    if (error != VXCORE_OK) error = source->RebuildCache();
+    if (error != VXCORE_OK) return error;
+    const auto receipt = SourceReceipt(source_journal);
+    if (finalized && journal.at("sourceRemovalReceipt") != receipt) return VXCORE_ERR_INVALID_STATE;
+    if (!finalized) {
+      journal["sourceRemovalReceipt"] = receipt;
+      journal["phase"] = kPhaseMoveFinalized;
+      if (!ReplaceDurable(destination_dir / kJournalName, journal.dump(2))) return VXCORE_ERR_IO;
+      finalized = true;
+    }
+    if (transfer.test_fail_move_ack) return VXCORE_ERR_IO;
+    source_journal["phase"] = kPhaseSourceAcknowledged;
+    source_journal["destinationReceiptId"] = transfer.resume_token.at("destinationTransferId");
+    if (!ReplaceDurable(source_path, source_journal.dump(2))) return VXCORE_ERR_IO;
+  }
+  // A missing source journal is acceptable only AFTER the destination has its
+  // own positive receipt. Source-open cleanup may already have consumed the ack.
+  if (!finalized) return VXCORE_ERR_INVALID_STATE;
+  journal["phase"] = kPhaseMoveCleanupReady;
+  journal["acknowledgedReceiptId"] = transfer.source_recovery_id;
+  if (!ReplaceDurable(destination_dir / kJournalName, journal.dump(2))) return VXCORE_ERR_IO;
+  if (transfer.test_fail_move_cleanup) return VXCORE_ERR_IO;
+  if (source_receipt_exists && !CleanupJournalDir(source_dir)) return VXCORE_ERR_IO;
+  return CleanupJournalDir(destination_dir) ? VXCORE_OK : VXCORE_ERR_IO;
 }
 
 }  // namespace
@@ -1852,6 +2414,7 @@ VxCoreError NodeTransfer::Prepare(
   transfer->destination_notebook_id = destination_notebook_id;
   transfer->destination_folder_path = clean_destination;
   transfer->operation = operation;
+  transfer->preserve_identity = operation == "move";
   transfer->preserve_timestamps = timestamp_policy == "preserve";
   transfer->create_missing_tags = options.value("createMissingTags", true);
   const std::string configured_test_fault = options.value("testFault", std::string());
@@ -1861,7 +2424,9 @@ VxCoreError NodeTransfer::Prepare(
       configured_test_fault != "sourceRollbackContent" &&
       configured_test_fault != "sourceRollbackParent" &&
       configured_test_fault != "sourceQuarantineException" &&
-      configured_test_fault != "destinationPublicationRace") {
+      configured_test_fault != "destinationPublicationRace" &&
+      configured_test_fault != "sourceReceipt" && configured_test_fault != "moveAck" &&
+      configured_test_fault != "moveCleanup") {
     return VXCORE_ERR_INVALID_PARAM;
   }
   transfer->test_fail_post_commit_verification =
@@ -1882,6 +2447,11 @@ VxCoreError NodeTransfer::Prepare(
       ConfigManager::IsTestMode() && configured_test_fault == "sourceQuarantineException";
   transfer->test_destination_publication_race =
       ConfigManager::IsTestMode() && configured_test_fault == "destinationPublicationRace";
+  transfer->test_fail_source_receipt =
+      ConfigManager::IsTestMode() && configured_test_fault == "sourceReceipt";
+  transfer->test_fail_move_ack = ConfigManager::IsTestMode() && configured_test_fault == "moveAck";
+  transfer->test_fail_move_cleanup =
+      ConfigManager::IsTestMode() && configured_test_fault == "moveCleanup";
   transfer->source_name = SplitPath(clean_source).second;
   transfer->staging_dir = ConcatenatePaths(
       ConcatenatePaths(destination->GetMetadataFolder(), kTransferDirName), GenerateUUID());
@@ -1906,7 +2476,8 @@ VxCoreError NodeTransfer::Prepare(
     if (error != VXCORE_OK) {
       return error;
     }
-    ids[source_file->id] = GenerateUUID();
+    if (source_file->id.empty()) return VXCORE_ERR_INVALID_STATE;
+    ids[source_file->id] = transfer->preserve_identity ? source_file->id : GenerateUUID();
     transfer->files.push_back(std::move(file));
   } else {
     FolderConfig *source_folder = nullptr;
@@ -1929,6 +2500,13 @@ VxCoreError NodeTransfer::Prepare(
     }
   }
   ApplyIdentities(*transfer, ids, GetCurrentTimestampMillis());
+  error = CheckDestinationIds(destination_manager, *transfer);
+  if (error != VXCORE_OK) return error;
+  if (!source_override) {
+    std::vector<std::string> source_ids;
+    error = source_manager->CollectAllNodeIds(source_ids);
+    if (error != VXCORE_OK) return error;
+  }
   for (auto &file : transfer->files) {
     if (file.source_record.CheckProtectionMetadata() == VXCORE_OK) continue;
     if (!source->GetEncryption() || !destination->GetEncryption()) {
@@ -1943,8 +2521,8 @@ VxCoreError NodeTransfer::Prepare(
     }
     file.protection = std::make_unique<ProtectedTransferSource>();
     auto &protection = *file.protection;
-    const auto source_path = transfer->is_folder
-        ? ConcatenatePaths(clean_source, file.relative_path) : clean_source;
+    const auto source_path =
+        transfer->is_folder ? ManifestMemberPath(clean_source, file.relative_path) : clean_source;
     protection.path = PathFromUtf8(source->GetAbsolutePath(source_path));
     error = EncryptionKeySource::Read(protection.path,
         PathFromUtf8(source->GetMetadataFolder()), protection.descriptor);
@@ -2179,6 +2757,20 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
     Discard(std::move(prepared));
     return error == VXCORE_OK ? VXCORE_ERR_INVALID_STATE : error;
   }
+  error = CheckDestinationIds(manager, *transfer);
+  if (error != VXCORE_OK) {
+    Discard(std::move(prepared));
+    return error;
+  }
+  if (transfer->preserve_identity) {
+    std::vector<std::string> source_ids;
+    auto *source_manager = dynamic_cast<BundledFolderManager *>(source->GetFolderManager());
+    error = source_manager ? source_manager->CollectAllNodeIds(source_ids) : VXCORE_ERR_UNSUPPORTED;
+    if (error != VXCORE_OK) {
+      Discard(std::move(prepared));
+      return error;
+    }
+  }
   const FolderConfig original_parent = *parent;
   std::string name;
   error = SelectDestinationName(manager, transfer->destination_folder_path, transfer->source_name,
@@ -2248,7 +2840,7 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
   for (size_t i = 0; i < transfer->files.size(); ++i) {
     const auto &file = transfer->files[i];
     const std::string file_path = transfer->is_folder
-                                      ? ConcatenatePaths(destination_path, file.relative_path)
+                                      ? ManifestMemberPath(destination_path, file.relative_path)
                                       : destination_path;
     std::string assets_root;
     error = ResolveAssetsRoot(destination, file_path, assets_root);
@@ -2317,6 +2909,7 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
       {"parentConfigBytes", old_parent_bytes},
       {"committedParentConfigBytes", committed_parent_bytes},
       {"notebookConfigBytes", old_notebook_bytes},
+      {"committedNotebookConfigBytes", updated_notebook_config.ToJson().dump(2)},
       {"createdTags", nlohmann::json::array()},
       {"destinationFingerprint", destination_fingerprint},
       {"assets", asset_targets},
@@ -2364,6 +2957,9 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
   if (transfer->operation == "move") {
     transfer->source_recovery_id = "remove-" + GenerateUUID();
     const nlohmann::json resume_token = {
+        {"identityPolicy", kPreserveIdentity},
+        {"destinationTransferId", PathToUtf8(staging.filename())},
+        {"sourceNodeId", transfer->destination_node_id},
         {"sourceNotebookId", transfer->source_notebook_id},
         {"sourceRelativePath", transfer->source_relative_path},
         {"destinationNotebookId", transfer->destination_notebook_id},
@@ -2375,6 +2971,14 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
         {"destinationFingerprint", destination_fingerprint},
         {"files", ToManifest(*transfer)["files"]},
         {"folders", ToManifest(*transfer)["folders"]}};
+    transfer->resume_token = resume_token;
+    journal["identityPolicy"] = kPreserveIdentity;
+    journal["resumeToken"] = resume_token;
+    error = CaptureOwnedObjects(journal, staging / kContentName, staging / kMetadataName, "staged");
+    if (error != VXCORE_OK) {
+      Discard(std::move(prepared));
+      return error;
+    }
     retained_result = base_result;
     retained_result["status"] = "copiedSourceRetained";
     retained_result["resumeToken"] = resume_token;
@@ -2400,11 +3004,12 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
   out_result.retained_json = retained_json.release();
   out_result.recovery_json = recovery_json.release();
   auto save_phase = [&](const char *phase) {
-    if (transfer->test_fail_commit_journal && phase == kPhaseCommitted) {
+    if (transfer->test_fail_commit_journal &&
+        (phase == kPhaseCommitted || phase == kPhaseMovePending)) {
       return false;
     }
     journal["phase"] = phase;
-    return WriteDurable(journal_path, journal.dump(2));
+    return ReplaceDurable(journal_path, journal.dump(2));
   };
   if (!save_phase(kPhaseInit)) {
     Discard(std::move(prepared));
@@ -2510,7 +3115,7 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
   out_events.swap(destination_events);
   out_result.outcome = NodeTransferCommitOutcome::DestinationCommitted;
   bool recovery_deferred = false;
-  if (!save_phase(kPhaseCommitted)) {
+  if (!save_phase(transfer->preserve_identity ? kPhaseMovePending : kPhaseCommitted)) {
     recovery_deferred = true;
     VXCORE_LOG_ERROR(
         "NodeTransfer: destination parent commit is durable but journal advancement failed; "
@@ -2537,7 +3142,8 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
   if (error == VXCORE_OK && verified_destination_fingerprint != destination_fingerprint) {
     error = VXCORE_ERR_INVALID_STATE;
   }
-  if (error == VXCORE_OK && !recovery_deferred && !CleanupJournalDir(staging)) {
+  if (!transfer->preserve_identity && error == VXCORE_OK && !recovery_deferred &&
+      !CleanupJournalDir(staging)) {
     VXCORE_LOG_WARN("NodeTransfer: committed destination cleanup deferred to recovery: %s",
                     transfer->staging_dir.c_str());
   }
@@ -2559,6 +3165,11 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
       }
     } else {
       out_error = "Destination committed, but recovery is required before source removal";
+      out_result.outcome = NodeTransferCommitOutcome::RecoveryRequired;
+      return VXCORE_OK;
+    }
+    error = FinishPreservedMove(*transfer, false, out_error);
+    if (error != VXCORE_OK) {
       out_result.outcome = NodeTransferCommitOutcome::RecoveryRequired;
       return VXCORE_OK;
     }
@@ -2586,6 +3197,40 @@ VxCoreError NodeTransfer::FinalizeMove(NotebookManager *notebook_manager,
   if (!notebook_manager || !resume_token.is_object()) {
     return VXCORE_ERR_INVALID_PARAM;
   }
+  if (PreservesIdentity(resume_token)) {
+    PreparedNodeTransferImpl preserved;
+    preserved.notebook_manager = notebook_manager;
+    auto error = ReadResume(resume_token, preserved);
+    if (error != VXCORE_OK) return error;
+    nlohmann::json result = {
+        {"status", "moved"},
+        {"sourceNotebookId", preserved.source_notebook_id},
+        {"sourceRelativePath", preserved.source_relative_path},
+        {"destinationNotebookId", preserved.destination_notebook_id},
+        {"destinationRelativePath", resume_token.at("destinationRelativePath")},
+        {"destinationNodeId", preserved.destination_node_id},
+        {"isFolder", preserved.is_folder},
+        {"createdTagPaths", nlohmann::json::array()}};
+    auto prepared_result = PrepareResultString(result, event_batch_id);
+    if (!prepared_result) return VXCORE_ERR_OUT_OF_MEMORY;
+    nlohmann::json prepared_events = nlohmann::json::array();
+    AppendEvent(prepared_events, events::kFolderConfigChanged,
+                {{kJsonKeyNotebookId, preserved.source_notebook_id},
+                 {"path", SplitPath(preserved.source_relative_path).first}});
+    AppendEvent(prepared_events,
+                preserved.is_folder ? events::kFolderDeleted : events::kFileDeleted,
+                {{kJsonKeyNotebookId, preserved.source_notebook_id},
+                 {"path", preserved.source_relative_path}});
+    AppendEvent(prepared_events, events::kFolderConfigChanged,
+                {{kJsonKeyNotebookId, preserved.destination_notebook_id},
+                 {"path", preserved.destination_folder_path}});
+    error = FinishPreservedMove(preserved, true, out_error);
+    if (error != VXCORE_OK) return error;
+    SelectPreparedResult(out_result_json, prepared_result);
+    out_events.swap(prepared_events);
+    return VXCORE_OK;
+  }
+  if (resume_token.contains("identityPolicy")) return VXCORE_ERR_INVALID_PARAM;
   auto transfer = std::make_unique<PreparedNodeTransferImpl>();
   transfer->notebook_manager = notebook_manager;
   transfer->source_notebook_id = resume_token.value("sourceNotebookId", std::string());
@@ -2614,7 +3259,7 @@ VxCoreError NodeTransfer::FinalizeMove(NotebookManager *notebook_manager,
     file.destination_record = FileRecord::FromJson(entry["destination"]);
     file.source_assets_root = entry.value("sourceAssetsRoot", std::string());
     if (!IsSafeRelativePath(file.relative_path, false) || file.source_record.id.empty() ||
-        file.destination_record.id.empty()) {
+        file.destination_record.id.empty() || file.source_record.id == file.destination_record.id) {
       return VXCORE_ERR_INVALID_PARAM;
     }
     transfer->files.push_back(std::move(file));
@@ -2631,6 +3276,9 @@ VxCoreError NodeTransfer::FinalizeMove(NotebookManager *notebook_manager,
     }
     transfer->folders.push_back(std::move(folder));
   }
+  if (transfer->is_folder && !transfer->folders.empty() &&
+      transfer->folders.front().source_config.id == transfer->destination_node_id)
+    return VXCORE_ERR_INVALID_PARAM;
   Notebook *source = notebook_manager->GetNotebook(transfer->source_notebook_id);
   Notebook *destination = notebook_manager->GetNotebook(transfer->destination_notebook_id);
   if (!source || !destination) {
@@ -2643,7 +3291,7 @@ VxCoreError NodeTransfer::FinalizeMove(NotebookManager *notebook_manager,
   }
   for (const auto &file : transfer->files) {
     const std::string source_file_path =
-        transfer->is_folder ? ConcatenatePaths(transfer->source_relative_path, file.relative_path)
+        transfer->is_folder ? ManifestMemberPath(transfer->source_relative_path, file.relative_path)
                             : transfer->source_relative_path;
     std::string expected_assets_root;
     if (ResolveAssetsRoot(source, source_file_path, expected_assets_root) != VXCORE_OK ||
@@ -2792,6 +3440,11 @@ VxCoreError NodeTransfer::Recover(Notebook *notebook, int *out_recovered_count) 
     if (LoadJsonFile(journal_path, journals[i]) != VXCORE_OK || !journals[i].is_object()) {
       return VXCORE_ERR_INVALID_STATE;
     }
+    if (journals[i].value("kind", std::string()) == "linkSave") {
+      const auto error = NoteLinkSave::ValidateRecovery(notebook, entry, journals[i]);
+      if (error != VXCORE_OK) return error;
+      continue;
+    }
     const VxCoreError validation_error =
         ValidateRecoveryJournal(notebook, manager, root, entry, journals[i]);
     if (validation_error != VXCORE_OK) {
@@ -2821,6 +3474,41 @@ VxCoreError NodeTransfer::Recover(Notebook *notebook, int *out_recovered_count) 
         }
       }
     }
+    if (PreservesIdentity(journals[i])) {
+      const auto &journal = journals[i];
+      const bool destination = journal.at("kind") == kKindDestination;
+      const auto phase = journal.at("phase").get<std::string>();
+      if (destination && (phase == kPhaseMovePending || phase == kPhaseMoveFinalized ||
+                          phase == kPhaseMoveCleanupReady || destination_committed[i])) {
+        const auto error = ValidateDestinationProof(
+            notebook, journal, phase != kPhaseMoveFinalized && phase != kPhaseMoveCleanupReady);
+        if (error != VXCORE_OK) return error;
+      }
+      if (!destination && (phase == kPhaseSourceAwaitingAck || phase == kPhaseSourceAcknowledged)) {
+        const auto error = ValidateRemovedSource(notebook, journal);
+        if (error != VXCORE_OK) return error;
+      }
+      if ((!destination) || (phase != kPhaseMovePending && phase != kPhaseMoveFinalized &&
+                             phase != kPhaseMoveCleanupReady && !destination_committed[i])) {
+        const auto error = ValidateOwnedObjects(entry, journal, destination);
+        if (error != VXCORE_OK) return error;
+      }
+      if (destination && !destination_committed[i] &&
+          (phase == kPhaseInit || phase == kPhasePublished || phase == kPhaseDb)) {
+        std::string current;
+        if (ReadFile(PathFromUtf8(manager->TransferGetConfigPath(
+                         journal.at("destinationParentPath").get<std::string>())),
+                     current) != VXCORE_OK)
+          return VXCORE_ERR_IO;
+        if (current != journal.at("parentConfigBytes")) return VXCORE_ERR_INVALID_STATE;
+        if (ReadFile(PathFromUtf8(notebook->GetMetadataFolder()) / "config.json", current) !=
+            VXCORE_OK)
+          return VXCORE_ERR_IO;
+        if (current != journal.at("notebookConfigBytes") &&
+            current != journal.at("committedNotebookConfigBytes"))
+          return VXCORE_ERR_INVALID_STATE;
+      }
+    }
   }
 
   int recovered = encryption_recovered;
@@ -2832,9 +3520,69 @@ VxCoreError NodeTransfer::Recover(Notebook *notebook, int *out_recovered_count) 
       }
       continue;
     }
-    const nlohmann::json &journal = journals[i];
+    nlohmann::json &journal = journals[i];
     const std::string kind = journal.value("kind", std::string());
     const std::string phase = journal.value("phase", std::string());
+    if (kind == "linkSave") {
+      const auto error = NoteLinkSave::Recover(notebook, entry, journal);
+      if (error != VXCORE_OK) return error;
+      ++recovered;
+      continue;  // Link saves own their journal lifecycle.
+    }
+    if (PreservesIdentity(journal)) {
+      if (kind == kKindDestination) {
+        if (phase == kPhaseMovePending || (phase == kPhaseDb && destination_committed[i])) {
+          const auto error = ValidateDestinationProof(notebook, journal, true);
+          if (error != VXCORE_OK) return error;
+          if (phase == kPhaseDb) {
+            journal["phase"] = kPhaseMovePending;
+            if (!ReplaceDurable(entry / kJournalName, journal.dump(2))) return VXCORE_ERR_IO;
+          }
+          ++recovered;
+          continue;  // Published twins remain pending, even on destination-only open.
+        }
+        if (phase == kPhaseMoveFinalized) {
+          const auto error = ValidateDestinationProof(notebook, journal, false);
+          if (error != VXCORE_OK) return error;
+          ++recovered;
+          continue;  // Keep destination-local proof until explicit peer acknowledgment.
+        }
+        if (phase == kPhaseMoveCleanupReady) {
+          const auto error = ValidateDestinationProof(notebook, journal, false);
+          if (error != VXCORE_OK) return error;
+          if (!CleanupJournalDir(entry)) return VXCORE_ERR_IO;
+          ++recovered;
+          continue;  // Terminal local cleanup never follows peer paths.
+        }
+      } else if (kind == kKindSourceRemoval) {
+        bool committed = phase == kPhaseSourceAwaitingAck || phase == kPhaseSourceAcknowledged;
+        if (!committed) {
+          std::string current;
+          if (ReadFile(PathFromUtf8(manager->TransferGetConfigPath(
+                           journal.at("sourceParentPath").get<std::string>())),
+                       current) != VXCORE_OK)
+            return VXCORE_ERR_IO;
+          if (current == journal.at("committedSourceParentConfigBytes")) {
+            journal["sourceRemovalReceipt"] = SourceReceipt(journal);
+            journal["phase"] = kPhaseSourceAwaitingAck;
+            if (!ReplaceDurable(entry / kJournalName, journal.dump(2))) return VXCORE_ERR_IO;
+            committed = true;
+          } else if (current != journal.at("sourceParentConfigBytes")) {
+            return VXCORE_ERR_INVALID_STATE;
+          }
+        }
+        if (committed) {
+          auto error = ValidateRemovedSource(notebook, journal);
+          if (error != VXCORE_OK) return error;
+          error = DeleteJournalStoreIds(notebook, journal, false);
+          if (error != VXCORE_OK) error = notebook->RebuildCache();
+          if (error != VXCORE_OK) return error;
+          if (phase == kPhaseSourceAcknowledged && !CleanupJournalDir(entry)) return VXCORE_ERR_IO;
+          ++recovered;
+          continue;  // Awaiting-ack receipt MUST survive opening the source notebook.
+        }
+      }
+    }
     if (kind == kKindDestination) {
       if (!destination_committed[i]) {
         bool staged_exists = false;
@@ -2931,6 +3679,96 @@ VxCoreError NodeTransfer::Recover(Notebook *notebook, int *out_recovered_count) 
   if (out_recovered_count) {
     *out_recovered_count = recovered;
   }
+  return VXCORE_OK;
+}
+
+VxCoreError NodeTransfer::FindPendingMove(Notebook *notebook, const std::string &node_id,
+                                          nlohmann::json &out_resume_token,
+                                          NotebookManager *notebook_manager) {
+  out_resume_token = nlohmann::json::object();
+  if (node_id.empty()) return VXCORE_ERR_INVALID_PARAM;
+  NodeTransferPendingMoves moves;
+  const auto error = CollectPendingMoves(notebook, moves, notebook_manager);
+  if (error != VXCORE_OK) return error;
+  const auto found = moves.node_token_indices.find(node_id);
+  if (found != moves.node_token_indices.end())
+    out_resume_token = std::move(moves.resume_tokens[found->second]);
+  return VXCORE_OK;
+}
+
+VxCoreError NodeTransfer::CollectPendingMoves(Notebook *notebook,
+                                              NodeTransferPendingMoves &out_moves,
+                                              NotebookManager *notebook_manager) {
+  out_moves = {};
+  if (!notebook) return VXCORE_ERR_INVALID_PARAM;
+  NodeTransferPendingMoves collected;
+  auto *manager = dynamic_cast<BundledFolderManager *>(notebook->GetFolderManager());
+  if (!manager) return VXCORE_ERR_UNSUPPORTED;
+  const auto root = PathFromUtf8(notebook->GetMetadataFolder()) / kTransferDirName;
+  bool exists = false;
+  if (!PathExistsChecked(root, exists)) return VXCORE_ERR_IO;
+  if (!exists) return VXCORE_OK;
+  std::error_code ec;
+  for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+    if (it->path().filename() == "encryption") continue;
+    const auto path = it->path() / kJournalName;
+    if (!PathExistsChecked(path, exists)) return VXCORE_ERR_IO;
+    if (!exists) continue;
+    nlohmann::json journal;
+    if (LoadJsonFile(path, journal) != VXCORE_OK || !journal.is_object())
+      return VXCORE_ERR_INVALID_STATE;
+    if (journal.value("kind", std::string()) == "linkSave") continue;
+    const auto error = ValidateRecoveryJournal(notebook, manager, root, it->path(), journal);
+    if (error != VXCORE_OK) return error;
+    if (!PreservesIdentity(journal)) continue;
+    const auto phase = journal.at("phase").get<std::string>();
+    if (phase == kPhaseMoveFinalized || phase == kPhaseMoveCleanupReady) {
+      const auto proof_error = ValidateDestinationProof(notebook, journal, false);
+      if (proof_error != VXCORE_OK) return proof_error;
+      continue;
+    }
+    if (phase == kPhaseSourceAcknowledged) continue;
+    if (phase == kPhaseSourceAwaitingAck && notebook_manager) {
+      const auto &token = journal.at("resumeToken");
+      auto *peer =
+          notebook_manager->GetNotebook(token.at("destinationNotebookId").get<std::string>());
+      if (peer) {
+        const auto peer_root = PathFromUtf8(peer->GetMetadataFolder()) / kTransferDirName;
+        const auto peer_dir =
+            peer_root / PathFromUtf8(token.at("destinationTransferId").get<std::string>());
+        nlohmann::json peer_journal;
+        bool peer_exists = false;
+        if (!PathExistsChecked(peer_dir / kJournalName, peer_exists)) return VXCORE_ERR_IO;
+        if (peer_exists) {
+          auto *peer_manager = dynamic_cast<BundledFolderManager *>(peer->GetFolderManager());
+          if (!peer_manager || LoadJsonFile(peer_dir / kJournalName, peer_journal) != VXCORE_OK ||
+              ValidateRecoveryJournal(peer, peer_manager, peer_root, peer_dir, peer_journal) !=
+                  VXCORE_OK ||
+              peer_journal.at("resumeToken") != token)
+            return VXCORE_ERR_INVALID_STATE;
+          if (peer_journal.at("phase") == kPhaseMoveFinalized ||
+              peer_journal.at("phase") == kPhaseMoveCleanupReady) {
+            if (peer_journal.at("sourceRemovalReceipt") != SourceReceipt(journal) ||
+                ValidateDestinationProof(peer, peer_journal, false) != VXCORE_OK)
+              return VXCORE_ERR_INVALID_STATE;
+            continue;
+          }
+        }
+      }
+    }
+    if (journal.at("kind") == kKindDestination && phase == kPhaseMovePending) {
+      const auto proof_error = ValidateDestinationProof(notebook, journal, false);
+      if (proof_error != VXCORE_OK) return proof_error;
+    }
+    const size_t index = collected.resume_tokens.size();
+    for (const auto &id : journal.at("ids")) {
+      const auto inserted = collected.node_token_indices.emplace(id.get<std::string>(), index);
+      if (!inserted.second) return VXCORE_ERR_INVALID_STATE;
+    }
+    collected.resume_tokens.push_back(std::move(journal.at("resumeToken")));
+  }
+  if (ec) return VXCORE_ERR_IO;
+  out_moves = std::move(collected);
   return VXCORE_OK;
 }
 

@@ -13,6 +13,19 @@ struct LinkInfo {
   bool is_image;             // true for ![](url), false for [](url)
 };
 
+// Coordinates refer to the exact UTF-8 parse snapshot and are half-open.
+// Reference destinations identify the effective definition shared by all uses.
+struct NoteLinkSpan {
+  std::string url;
+  size_t source_start = std::string::npos;
+  size_t source_end = std::string::npos;
+  size_t destination_start = std::string::npos;
+  size_t destination_end = std::string::npos;
+  bool is_image = false;
+  bool is_reference = false;
+  int line_number = 0;
+};
+
 class IFileTypeHandler {
  public:
   virtual ~IFileTypeHandler() = default;

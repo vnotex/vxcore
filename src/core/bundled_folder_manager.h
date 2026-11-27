@@ -8,6 +8,7 @@
 
 #include "folder.h"
 #include "folder_manager.h"
+#include "note_links.h"
 #include "vxcore/vxcore_types.h"
 
 namespace vxcore {
@@ -131,6 +132,14 @@ class BundledFolderManager : public FolderManager {
   // notebooks populate it lazily, so the store cannot prove an id's absence.
   // This is the authoritative id oracle used to reject import collisions.
   VxCoreError CollectAllNodeIds(std::vector<std::string> &out_ids);
+  VxCoreError CollectNodeInventory(std::vector<NoteLinkNode> &out_nodes);
+  static VxCoreError CollectNodeInventoryAtRoot(const std::string &notebook_id,
+                                                const std::string &root,
+                                                const std::string &metadata_root,
+                                                std::vector<NoteLinkNode> &out_nodes);
+  // Owner-thread publication after body/config durability. Cache errors never
+  // roll back authoritative bytes; graph readers rebuild before exposing rows.
+  VxCoreError CompleteNoteLinkSave(const std::string &path);
 
   // Attaches a STAGED imported folder bundle to @dest_folder_path under @name.
   // See vxcore_folder_attach_imported() in the public header for the full
@@ -236,9 +245,9 @@ class BundledFolderManager : public FolderManager {
   // Get the parent folder's ID (UUID) for a given folder path
   std::string GetParentFolderId(const std::string &folder_path);
 
-  // Recursively process a copied folder tree: regenerate UUIDs, rename assets, rewrite content
-  VxCoreError ProcessCopiedFolderTree(const std::string &dest_path, const std::string &parent_id,
-                                      const std::string &new_name = "");
+  // Ordinary note targets are identities, not legacy assets to move alongside a source.
+  VxCoreError FilterIndexedRelativeLinks(std::vector<std::string> &paths,
+                                         const std::string &source_directory);
 
   // Check if a file's content exists on disk at the expected location.
   // Returns true IFF the on-disk content path is a regular file.

@@ -4,12 +4,19 @@
 #include <cstdint>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 namespace vxcore {
 
 std::string GenerateUUID();
 
 int64_t GetCurrentTimestampMillis();
+
+// Strict decoding for ordinary on-disk text. BOMs take precedence; malformed
+// UTF-16 never falls back to another encoding. Does not normalize line endings.
+bool DecodeText(const std::string &input, const std::vector<std::string> &encodings,
+                std::string &output);
+bool DecodeUtf8Scalar(const std::string &text, size_t *offset, uint32_t *scalar);
 
 template <typename EnumT>
 bool HasFlag(EnumT flags, EnumT flag) {

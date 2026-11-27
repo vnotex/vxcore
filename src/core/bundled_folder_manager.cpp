@@ -123,6 +123,7 @@ StoreFileRecord ToStoreFileRecord(const FileRecord &file, const std::string &fol
   record.modified_utc = file.modified_utc;
   record.metadata = file.metadata.dump();
   record.tags = file.tags;
+  record.attachments = file.attachments;
   return record;
 }
 
@@ -175,6 +176,12 @@ bool SyncFilesToStore(MetadataStore *store, const std::string &folder_id,
       // Also update tags
       if (!store->SetFileTags(file.id, file.tags)) {
         VXCORE_LOG_WARN("SyncFilesToStore: Failed to update file tags: id=%s", file.id.c_str());
+        return false;
+      }
+      if (it->second->attachments != file.attachments &&
+          !store->SetFileAttachments(file.id, file.attachments)) {
+        VXCORE_LOG_WARN("SyncFilesToStore: Failed to update file attachments: id=%s",
+                        file.id.c_str());
         return false;
       }
     } else {
@@ -808,6 +815,10 @@ VxCoreError BundledFolderManager::RenameFolder(const std::string &folder_path,
 VxCoreError BundledFolderManager::MoveFolder(const std::string &src_path,
                                              const std::string &dest_parent_path) {
   if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  std::vector<std::string> identities;
+  const auto identity_error = CollectAllNodeIds(identities);
+  if (identity_error != VXCORE_OK) return identity_error;
+  ClearCache();
   VXCORE_LOG_INFO("MoveFolder: src_path=%s, dest_parent_path=%s", src_path.c_str(),
                   dest_parent_path.c_str());
 
@@ -917,149 +928,6 @@ VxCoreError BundledFolderManager::MoveFolder(const std::string &src_path,
   return VXCORE_OK;
 }
 
-VxCoreError BundledFolderManager::ProcessCopiedFolderTree(const std::string &dest_path,
-                                                          const std::string &parent_id,
-                                                          const std::string &new_name) {
-  // Load the folder config from the just-copied vx.json (contains old UUIDs)
-  std::unique_ptr<FolderConfig> config;
-  VxCoreError error = LoadFolderConfig(dest_path, config);
-  if (error != VXCORE_OK) {
-    VXCORE_LOG_ERROR("ProcessCopiedFolderTree: failed to load config at %s", dest_path.c_str());
-    return error;
-  }
-
-  // Regenerate folder UUID
-  config->id = GenerateUUID();
-  int64_t now = GetCurrentTimestampMillis();
-  config->created_utc = now;
-  config->modified_utc = now;
-
-  // Update folder name if provided (top-level copy uses new destination name)
-  if (!new_name.empty()) {
-    config->name = new_name;
-  }
-
-  const std::string content_path = GetContentPath(dest_path);
-  const std::string &assets_folder_name = notebook_->GetConfig().assets_folder;
-  ContentProcessor processor;
-
-  // Drop index entries whose content did not make it to the destination. The
-  // content tree is copied by CopyTreeSkipReparsePoints, which SKIPS symlinks /
-  // junctions; the config subtree is copied verbatim, so without this pruning a
-  // symlinked-but-indexed entry would leave the copied vx.json referencing a
-  // path that does not exist on disk (the phantom state CopyFolder reports
-  // elsewhere as VXCORE_ERR_NODE_NOT_EXISTS) while still returning VXCORE_OK.
-  config->files.erase(
-      std::remove_if(config->files.begin(), config->files.end(),
-                     [&](const FileRecord &file) {
-                       if (PathExists(ConcatenatePaths(content_path, file.name))) {
-                         return false;
-                       }
-                       VXCORE_LOG_WARN(
-                           "ProcessCopiedFolderTree: dropping index entry with no copied "
-                           "content: %s/%s",
-                           dest_path.c_str(), file.name.c_str());
-                       return true;
-                     }),
-      config->files.end());
-
-  config->folders.erase(
-      std::remove_if(config->folders.begin(), config->folders.end(),
-                     [&](const std::string &subfolder_name) {
-                       if (IsDirectory(ConcatenatePaths(content_path, subfolder_name))) {
-                         return false;
-                       }
-                       VXCORE_LOG_WARN(
-                           "ProcessCopiedFolderTree: dropping subfolder entry with no copied "
-                           "content: %s/%s",
-                           dest_path.c_str(), subfolder_name.c_str());
-                       return true;
-                     }),
-      config->folders.end());
-
-  // Process each file: regenerate UUID, rename assets dir, rewrite content
-  for (auto &file : config->files) {
-    std::string old_uuid = file.id;
-    file.id = GenerateUUID();
-    file.created_utc = now;
-    file.modified_utc = now;
-
-    // Rename vx_assets/<old_uuid> → vx_assets/<new_uuid> if it exists
-    std::string old_assets_abs =
-        ConcatenatePaths(ConcatenatePaths(content_path, assets_folder_name), old_uuid);
-    std::string new_assets_abs =
-        ConcatenatePaths(ConcatenatePaths(content_path, assets_folder_name), file.id);
-    fs::path old_assets_fs = PathFromUtf8(old_assets_abs);
-    std::error_code assets_ec;
-    if (fs::exists(old_assets_fs, assets_ec) && fs::is_directory(old_assets_fs, assets_ec)) {
-      try {
-        fs::rename(old_assets_fs, PathFromUtf8(new_assets_abs));
-      } catch (const std::exception &e) {
-        VXCORE_LOG_WARN("Failed to rename assets dir: %s", e.what());
-      }
-    }
-
-    // Rewrite asset links in supported file types
-    std::string ext;
-    size_t dot_pos = file.name.find_last_of('.');
-    if (dot_pos != std::string::npos && dot_pos + 1 < file.name.size()) {
-      ext = file.name.substr(dot_pos + 1);
-    }
-
-    IFileTypeHandler *handler = processor.GetHandler(ext);
-    if (handler) {
-      fs::path file_fs_path = PathFromUtf8(ConcatenatePaths(content_path, file.name));
-      std::string content;
-      VxCoreError read_err = ReadFile(file_fs_path, content);
-      if (read_err == VXCORE_OK) {
-        std::string old_relative_assets = ConcatenatePaths(assets_folder_name, old_uuid);
-        std::string new_relative_assets = ConcatenatePaths(assets_folder_name, file.id);
-        std::string rewritten =
-            handler->RewriteAssetLinks(content, old_relative_assets, new_relative_assets);
-        if (rewritten != content) {
-          WriteFile(file_fs_path, rewritten);
-        }
-      }
-    }
-  }
-
-  // Save updated config
-  error = SaveFolderConfig(dest_path, *config);
-  if (error != VXCORE_OK) {
-    return error;
-  }
-
-  // Write-through to MetadataStore
-  if (auto *store = notebook_->GetMetadataStore()) {
-    StoreFolderRecord folder_record = ToStoreFolderRecord(*config, parent_id);
-    if (!store->CreateFolder(folder_record)) {
-      VXCORE_LOG_WARN("ProcessCopiedFolderTree: failed to create folder in store: id=%s",
-                      config->id.c_str());
-    }
-
-    for (const auto &file : config->files) {
-      StoreFileRecord file_record = ToStoreFileRecord(file, config->id);
-      if (!store->CreateFile(file_record)) {
-        VXCORE_LOG_WARN("ProcessCopiedFolderTree: failed to create file in store: id=%s",
-                        file.id.c_str());
-      }
-    }
-  }
-
-  // Recurse into subfolders
-  std::string folder_id = config->id;
-  for (const auto &subfolder_name : config->folders) {
-    std::string sub_path = ConcatenatePaths(dest_path, subfolder_name);
-    error = ProcessCopiedFolderTree(sub_path, folder_id);
-    if (error != VXCORE_OK) {
-      VXCORE_LOG_WARN("ProcessCopiedFolderTree: failed on subfolder %s", sub_path.c_str());
-      return error;
-    }
-  }
-
-  CacheConfig(dest_path, std::move(config));
-  return VXCORE_OK;
-}
 
 VxCoreError BundledFolderManager::ContainsEncryptedNotes(const std::string &folder_path,
                                                          bool &out_contains,
@@ -1105,112 +973,20 @@ VxCoreError BundledFolderManager::CopyFolder(const std::string &src_path,
                                              const std::string &dest_parent_path,
                                              const std::string &new_name,
                                              std::string &out_folder_id) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
-  const auto clean_src_path = GetCleanRelativePath(src_path);
-  const auto clean_dest_parent_path = GetCleanRelativePath(dest_parent_path);
-
-  const auto [src_parent_path, src_folder_name] = SplitPath(clean_src_path);
-  const std::string src_content_path = GetContentPath(clean_src_path);
-  const std::string folder_name = new_name.empty() ? src_folder_name : new_name;
-  const fs::path src_content_path_fs = PathFromUtf8(src_content_path);
-
-  VXCORE_LOG_INFO("Copying folder: src=%s, dest=%s, new_name=%s", clean_src_path.c_str(),
-                  clean_dest_parent_path.c_str(), folder_name.c_str());
-
-  if (!fs::exists(src_content_path_fs)) {
-    // Distinguish a phantom (indexed in metadata but content deleted on disk)
-    // from a genuinely-unindexed path. Only the phantom case gets the dedicated
-    // NODE_NOT_EXISTS code (so the UI can offer to remove it from the index);
-    // an unknown path stays NOT_FOUND.
-    FolderConfig *existing_config = nullptr;
-    if (GetFolderConfig(clean_src_path, &existing_config) == VXCORE_OK && existing_config) {
-      return VXCORE_ERR_NODE_NOT_EXISTS;
-    }
-    return VXCORE_ERR_NOT_FOUND;
+  if (notebook_->CheckWritable() != VXCORE_OK) return notebook_->CheckWritable();
+  ClearCache();
+  const auto source = GetCleanRelativePath(src_path);
+  const auto destination = GetCleanRelativePath(dest_parent_path);
+  const auto name = new_name.empty() ? PathFilename(source) : new_name;
+  nlohmann::json pending_events;
+  // One transfer implementation owns the complete old-to-new UUID map, including
+  // forward references into descendants, assets and protected-copy key handling.
+  const auto error = NodeTransfer::CopyWithinNotebook(notebook_, source, destination, name,
+                                                      out_folder_id, pending_events);
+  for (const auto &event : pending_events) {
+    EmitEvent(event.at("name").get_ref<const std::string &>().c_str(), event.at("data"));
   }
-
-  const std::string dest_path = ConcatenatePaths(clean_dest_parent_path, folder_name);
-  const std::string dest_content_path = GetContentPath(dest_path);
-  const fs::path dest_content_path_fs = PathFromUtf8(dest_content_path);
-
-  if (fs::exists(dest_content_path_fs)) {
-    return VXCORE_ERR_ALREADY_EXISTS;
-  }
-
-  FolderConfig *dest_parent_config = nullptr;
-  VxCoreError error = GetFolderConfig(clean_dest_parent_path, &dest_parent_config);
-  if (error != VXCORE_OK) {
-    return error;
-  }
-
-  auto dest_it = std::find(dest_parent_config->folders.begin(), dest_parent_config->folders.end(),
-                           folder_name);
-  if (dest_it != dest_parent_config->folders.end()) {
-    return VXCORE_ERR_ALREADY_EXISTS;
-  }
-
-  FolderConfig *src_config = nullptr;
-  error = GetFolderConfig(clean_src_path, &src_config);
-  if (error != VXCORE_OK) {
-    return error;
-  }
-  bool encrypted = false;
-  error = ContainsEncryptedNotes(clean_src_path, encrypted, false);
-  if (error != VXCORE_OK) return error;
-  if (encrypted) {
-    nlohmann::json events;
-    error = NodeTransfer::CopyWithinNotebook(notebook_, clean_src_path, clean_dest_parent_path,
-                                            folder_name, out_folder_id, events);
-    for (const auto &event : events) {
-      EmitEvent(event.at("name").get_ref<const std::string &>().c_str(), event.at("data"));
-    }
-    return error;
-  }
-
-  // Recursive copy that never follows symlinks/junctions and never escapes the
-  // source tree. fs::copy(recursive) follows reparse points; copy_options::
-  // skip_symlinks is also insufficient on MSVC, which classifies junctions as
-  // file_type::junction rather than file_type::symlink.
-  if (!CopyTreeSkipReparsePoints(src_content_path_fs, dest_content_path_fs)) {
-    return VXCORE_ERR_IO;
-  }
-
-  // Copy the config subtree (metadata/contents/src/ → metadata/contents/dest/)
-  // so that ProcessCopiedFolderTree can load configs for all subfolders
-  try {
-    fs::path src_config_dir = PathFromUtf8(GetConfigPath(clean_src_path)).parent_path();
-    fs::path dest_config_dir = PathFromUtf8(GetConfigPath(dest_path)).parent_path();
-    if (!CopyTreeSkipReparsePoints(src_config_dir, dest_config_dir)) {
-      return VXCORE_ERR_IO;
-    }
-  } catch (const std::exception &) {
-    return VXCORE_ERR_IO;
-  }
-
-  // Process the entire copied tree recursively: regenerate UUIDs, rename assets, rewrite content
-  VxCoreError process_err = ProcessCopiedFolderTree(dest_path, dest_parent_config->id, folder_name);
-  if (process_err != VXCORE_OK) {
-    return process_err;
-  }
-
-  // Get the processed folder's new ID
-  FolderConfig *processed_config = nullptr;
-  error = GetFolderConfig(dest_path, &processed_config);
-  if (error != VXCORE_OK) {
-    return error;
-  }
-  out_folder_id = processed_config->id;
-
-  // Update parent config with new folder name
-  dest_parent_config->folders.push_back(folder_name);
-  dest_parent_config->modified_utc = GetCurrentTimestampMillis();
-  error = SaveFolderConfig(clean_dest_parent_path, *dest_parent_config);
-  if (error != VXCORE_OK) {
-    return error;
-  }
-
-  VXCORE_LOG_INFO("Folder copied successfully: id=%s", out_folder_id.c_str());
-  return VXCORE_OK;
+  return error;
 }
 
 VxCoreError BundledFolderManager::CreateFile(const std::string &folder_path,
@@ -1671,6 +1447,10 @@ VxCoreError BundledFolderManager::RenameFile(const std::string &file_path,
 VxCoreError BundledFolderManager::MoveFile(const std::string &src_file_path,
                                            const std::string &dest_folder_path) {
   if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  std::vector<std::string> identities;
+  const auto identity_error = CollectAllNodeIds(identities);
+  if (identity_error != VXCORE_OK) return identity_error;
+  ClearCache();
   const auto clean_src_file_path = GetCleanRelativePath(src_file_path);
   const auto clean_dest_folder_path = GetCleanRelativePath(dest_folder_path);
 
@@ -1795,6 +1575,8 @@ VxCoreError BundledFolderManager::MoveFile(const std::string &src_file_path,
       if (read_err == VXCORE_OK) {
         auto relative_paths =
             handler->DiscoverRelativeLinks(content, notebook_->GetConfig().assets_folder);
+        if (FilterIndexedRelativeLinks(relative_paths, src_content_path) != VXCORE_OK)
+          relative_paths.clear();  // An uncertain inventory never authorizes moving a target note.
         if (!relative_paths.empty()) {
           std::string src_dir = PathToGenericUtf8(PathFromUtf8(src_content_path));
           std::string dest_dir = PathToGenericUtf8(PathFromUtf8(dest_content_path));
@@ -1862,6 +1644,7 @@ VxCoreError BundledFolderManager::CopyFile(const std::string &src_file_path,
                                            const std::string &dest_folder_path,
                                            const std::string &new_name, std::string &out_file_id) {
   if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  ClearCache();
   const auto clean_src_file_path = GetCleanRelativePath(src_file_path);
   const auto clean_dest_folder_path = GetCleanRelativePath(dest_folder_path);
 
@@ -1891,6 +1674,9 @@ VxCoreError BundledFolderManager::CopyFile(const std::string &src_file_path,
     }
     return error;
   }
+  std::vector<NoteLinkBinding> copy_bindings;
+  error = NoteLinks::ReadBindings(file->metadata, copy_bindings);
+  if (error != VXCORE_OK) return error;
 
   FolderConfig *dest_config = nullptr;
   error = GetFolderConfig(clean_dest_folder_path, &dest_config);
@@ -1927,6 +1713,11 @@ VxCoreError BundledFolderManager::CopyFile(const std::string &src_file_path,
   new_file.name = target_name;
   new_file.created_utc = GetCurrentTimestampMillis();
   new_file.modified_utc = new_file.created_utc;
+  for (auto &binding : copy_bindings) {
+    if (binding.target_id == file->id) binding.target_id = new_file.id;
+  }
+  error = NoteLinks::MergeBindings(new_file.metadata, copy_bindings);
+  if (error != VXCORE_OK) return error;
 
   out_file_id = new_file.id;
 
@@ -1980,6 +1771,8 @@ VxCoreError BundledFolderManager::CopyFile(const std::string &src_file_path,
         if (re_read_err == VXCORE_OK) {
           auto relative_paths =
               handler->DiscoverRelativeLinks(updated_content, notebook_->GetConfig().assets_folder);
+          if (FilterIndexedRelativeLinks(relative_paths, src_content_path) != VXCORE_OK)
+            relative_paths.clear();
           if (!relative_paths.empty()) {
             std::string src_dir = PathToGenericUtf8(PathFromUtf8(src_content_path));
             std::string dest_dir = PathToGenericUtf8(PathFromUtf8(dest_content_path));
@@ -2567,6 +2360,108 @@ VxCoreError BundledFolderManager::CollectAllNodeIds(std::vector<std::string> &ou
       static_cast<size_t>(-1), false);
   if (error != VXCORE_OK) return error;
   return ImportUniqueIds(out_ids) ? VXCORE_OK : VXCORE_ERR_INVALID_STATE;
+}
+
+VxCoreError BundledFolderManager::CollectNodeInventory(std::vector<NoteLinkNode> &out_nodes) {
+  return CollectNodeInventoryAtRoot(notebook_->GetId(), notebook_->GetRootFolder(),
+                                    PathToUtf8(PathFromUtf8(GetConfigPath(".")).parent_path()),
+                                    out_nodes);
+}
+
+VxCoreError BundledFolderManager::CollectNodeInventoryAtRoot(const std::string &notebook_id,
+                                                             const std::string &root,
+                                                             const std::string &metadata_root,
+                                                             std::vector<NoteLinkNode> &out_nodes) {
+  out_nodes.clear();
+  std::vector<ImportFolderRecord> folders;
+  std::vector<std::string> ids;
+  const auto error = ImportScan(PathFromUtf8(root), PathFromUtf8(metadata_root), ".", "", folders,
+                                ids, 0, static_cast<size_t>(-1));
+  if (error != VXCORE_OK) return error;
+  out_nodes.reserve(ids.size());
+  for (auto &folder : folders) {
+    out_nodes.push_back(
+        {notebook_id, folder.config.id, folder.path, true, std::move(folder.config.metadata)});
+    for (auto &file : folder.config.files) {
+      out_nodes.push_back({notebook_id, file.id,
+                           CleanPath(ConcatenatePaths(folder.path, file.name)), false,
+                           std::move(file.metadata)});
+    }
+  }
+  return VXCORE_OK;
+}
+
+VxCoreError BundledFolderManager::FilterIndexedRelativeLinks(std::vector<std::string> &paths,
+                                                             const std::string &source_directory) {
+  if (paths.empty()) return VXCORE_OK;
+  std::vector<NoteLinkNode> inventory;
+  const auto error = CollectNodeInventory(inventory);
+  if (error != VXCORE_OK) return error;
+  std::unordered_set<std::string> indexed;
+  for (const auto &node : inventory) {
+    indexed.insert(CleanFsPath(PathFromUtf8(notebook_->GetRootFolder()) / PathFromUtf8(node.path)));
+  }
+  paths.erase(std::remove_if(paths.begin(), paths.end(),
+                             [&](const std::string &path) {
+                               return indexed.count(CleanFsPath(PathFromUtf8(source_directory) /
+                                                                PathFromUtf8(path))) != 0;
+                             }),
+              paths.end());
+  return VXCORE_OK;
+}
+
+VxCoreError BundledFolderManager::CompleteNoteLinkSave(const std::string &path) {
+  VxCoreError result = VXCORE_OK;
+  try {
+    const auto parent = SplitPath(path).first;
+    InvalidateCache(parent);
+    std::unique_ptr<FolderConfig> config;
+    result = LoadFolderConfig(parent, config);
+    auto *store = notebook_->GetMetadataStore();
+    if (result == VXCORE_OK && store) {
+      const auto *file = FindFileRecord(*config, PathFilename(path));
+      if (!file)
+        result = VXCORE_ERR_NOT_FOUND;
+      else if (!store->GetFolder(config->id)) {
+        // Only a cold/missing ancestor cache needs a full metadata rebuild.
+        result = SyncMetadataStoreFromConfigs();
+      } else if (!store->BeginTransaction())
+        result = VXCORE_ERR_DATABASE;
+      else {
+        struct CacheTransaction {
+          MetadataStore *store;
+          bool committed = false;
+          ~CacheTransaction() {
+            if (!committed) {
+              try {
+                store->RollbackTransaction();
+              } catch (...) {
+              }
+            }
+          }
+        } transaction{store};
+        const bool updated = store->CreateFile(ToStoreFileRecord(*file, config->id));
+        transaction.committed = updated && store->CommitTransaction();
+        if (!transaction.committed) result = VXCORE_ERR_DATABASE;
+      }
+      if (result == VXCORE_OK) CacheConfig(parent, std::move(config));
+    } else if (!store)
+      result = VXCORE_ERR_DATABASE;
+    if (result != VXCORE_OK) InvalidateCache(parent);
+    EmitEvent(events::kFolderConfigChanged,
+              {{kJsonKeyNotebookId, notebook_->GetId()}, {"path", parent}});
+    EmitEvent(events::kFileMetadataUpdated,
+              {{kJsonKeyNotebookId, notebook_->GetId()}, {"path", path}});
+  } catch (...) {
+    // The authorized body/config publication is already durable. Cache failure
+    // is not permission to roll back it or leave the editor falsely dirty.
+    try {
+      ClearCache();
+    } catch (...) {
+    }
+    result = VXCORE_ERR_DATABASE;
+  }
+  return result;
 }
 
 VxCoreError BundledFolderManager::AttachImportedFolder(const std::string &dest_folder_path,
@@ -4932,6 +4827,9 @@ bool EncryptionTransformConfig(FolderConfig &config, const EncryptionJson &journ
       return false;
     }
   } else {
+    // The existing journal before-image restores links on rollback. Successful
+    // protect and completion recovery erase only this reserved plaintext member.
+    record->metadata.erase(kJsonKeyLinks);
     record->metadata[kJsonKeyEncrypted] = true;
     record->metadata[kJsonKeyEditorType] = journal.at("editorType");
   }

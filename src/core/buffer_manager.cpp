@@ -22,6 +22,28 @@
 
 namespace vxcore {
 
+namespace {
+bool IsUtf8Snapshot(const std::string &text) {
+  size_t offset = 0;
+  while (offset < text.size()) {
+    uint32_t scalar = 0;
+    if (!DecodeUtf8Scalar(text, &offset, &scalar)) return false;
+  }
+  return true;
+}
+
+bool IsLinkedMarkdown(const Buffer &buffer, const FileTypesConfig &types) {
+  if (!buffer.GetNotebook() || buffer.GetNotebook()->GetType() != NotebookType::Bundled ||
+      buffer.IsVirtual() || buffer.IsEncrypted() || !buffer.GetProvider() ||
+      buffer.GetProvider()->GetFileId().empty())
+    return false;
+  auto suffix = PathToUtf8(PathFromUtf8(buffer.GetFilePath()).extension());
+  if (!suffix.empty()) suffix.erase(0, 1);
+  const auto *type = types.GetBySuffix(suffix);
+  return type && type == types.GetByName("Markdown");
+}
+}  // namespace
+
 static std::optional<StoreFileRecord> TrySyncAndGetFile(Notebook *notebook, MetadataStore *store,
                                                         const std::string &file_path) {
   auto *folder_mgr = notebook->GetFolderManager();
@@ -448,6 +470,37 @@ std::vector<Buffer *> BufferManager::ListBuffers() {
   return result;
 }
 
+VxCoreError BufferManager::PrepareNoteLinkSave(const std::string &id, const void *body,
+                                               size_t body_size, const std::string &utf8,
+                                               const nlohmann::json &draft,
+                                               const nlohmann::json &expected,
+                                               std::unique_ptr<BufferSaveSnapshot> &out_snapshot) {
+  out_snapshot.reset();
+  auto *buffer = GetBuffer(id);
+  if (!buffer) return VXCORE_ERR_BUFFER_NOT_FOUND;
+  if (!IsLinkedMarkdown(*buffer, config_manager_->GetConfig().file_types)) {
+    return VXCORE_ERR_UNSUPPORTED;
+  }
+  if (!IsUtf8Snapshot(utf8)) return VXCORE_ERR_INVALID_PARAM;
+  return buffer->PrepareNoteLinkSave(*notebook_manager_, body, body_size, utf8, draft, expected,
+                                     out_snapshot);
+}
+
+VxCoreError BufferManager::CompleteSave(const std::string &id, BufferSaveSnapshot &snapshot) {
+  auto *buffer = GetBuffer(id);
+  if (!buffer) return VXCORE_ERR_BUFFER_NOT_FOUND;
+  const auto error = buffer->CompleteSave(snapshot);
+  bool installed = false, body_durable = false, metadata_durable = false;
+  if (error == VXCORE_OK &&
+      snapshot.GetStatus(installed, body_durable, metadata_durable) == VXCORE_OK && body_durable &&
+      metadata_durable) {
+    if (installed && !buffer->IsModified()) buffer->DiscardBackup();
+    EmitEvent(events::kFileSaved,
+              {{kJsonKeyNotebookId, buffer->GetNotebookId()}, {"path", buffer->GetFilePath()}});
+  }
+  return error;
+}
+
 VxCoreError BufferManager::SaveBuffer(const std::string &id) {
   auto *buffer = GetBuffer(id);
   if (!buffer) {
@@ -460,6 +513,33 @@ VxCoreError BufferManager::SaveBuffer(const std::string &id) {
 
   if (buffer->IsVirtual() && !buffer->IsMemoryBacked()) return VXCORE_OK;
   if (buffer->IsMemoryBacked()) return buffer->SaveContent({});
+
+  if (IsLinkedMarkdown(*buffer, config_manager_->GetConfig().file_types)) {
+    const auto &body = buffer->GetContent();
+    std::string utf8(body.begin(), body.end());
+    std::string metadata_json;
+    auto error = buffer->GetNotebook()->GetFolderManager()->GetFileMetadata(buffer->GetFilePath(),
+                                                                            metadata_json);
+    if (error != VXCORE_OK) return error;
+    const auto metadata = nlohmann::json::parse(metadata_json);
+    const auto bindings = metadata.value(kJsonKeyLinks, nlohmann::json::array());
+    bool decoded = IsUtf8Snapshot(utf8);
+    if (!decoded) {
+      std::string converted;
+      decoded = DecodeText(utf8, config_manager_->GetConfig().search.encodings, converted);
+      if (decoded) utf8 = std::move(converted);
+    }
+    if (decoded) {
+      std::unique_ptr<BufferSaveSnapshot> snapshot;
+      error = PrepareNoteLinkSave(id, body.data(), body.size(), utf8, bindings, bindings, snapshot);
+      if (error != VXCORE_OK) return error;
+      snapshot->Execute();
+      return CompleteSave(id, *snapshot);
+    }
+    // The legacy raw-byte ABI has no caller codec. Unsupported encodings must
+    // use the explicit paired API rather than leave established bindings stale.
+    if (!bindings.empty()) return VXCORE_ERR_UNSUPPORTED;
+  }
 
   // Resolve full path for saving
   std::string full_path = buffer->ResolveFullPath();
@@ -670,7 +750,9 @@ VxCoreError BufferManager::RecoverBackup(const std::string &id) {
       return error;
     }
   }
-  VxCoreError err = buffer->RecoverBackup();
+  const bool linked = IsLinkedMarkdown(*buffer, config_manager_->GetConfig().file_types);
+  VxCoreError err = buffer->RecoverBackup(!linked);
+  if (err == VXCORE_OK && linked) err = SaveBuffer(id);
   if (buffer->IsEncrypted()) {
     UpdateProtectedRegistration(*buffer);
   }

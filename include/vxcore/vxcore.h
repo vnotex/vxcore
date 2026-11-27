@@ -262,8 +262,8 @@ VXCORE_API VxCoreError vxcore_encryption_get_status(VxCoreContextHandle context,
 // close/recreate them only after success. The UUID is preserved; ".vne" is appended.
 // source_sha256 is the required lowercase SHA-256 of the original on-disk note,
 // checked before conversion. Core selects the editor from the configured FileType.
-// body is preserved byte-for-byte. Assets, attachments, comments and their metadata
-// are ordinary plaintext and are neither scanned nor changed. No plaintext staging.
+// body is preserved byte-for-byte. Assets, attachments and unrelated metadata stay
+// unchanged; successful protection erases plaintext outgoing metadata.links/index.
 // A failure after preparation returns ENCRYPTION_RECOVERY_REQUIRED and blocks further
 // notebook mutation/sync until keyless startup recovery completes. Outputs are NULL
 // on failure; successful strings are released with vxcore_string_free().
@@ -809,6 +809,13 @@ VXCORE_API VxCoreError vxcore_node_transfer_commit(VxCoreContextHandle context,
                                                    VxCoreNodeTransferHandle transfer,
                                                    char **out_result_json);
 
+// Retrieves durable pending-move intent without finalizing or opening a notebook.
+// Empty object means no pending move. Free JSON with vxcore_string_free().
+VXCORE_API VxCoreError vxcore_node_transfer_get_pending(VxCoreContextHandle context,
+                                                        const char *notebook_id,
+                                                        const char *node_id,
+                                                        char **out_resume_token_json);
+
 // Dispatches one commit/finalize event batch synchronously, in mutation order,
 // then consumes it. Call only after releasing notebook IO gates. Subscribers
 // run on the calling thread and may re-enter vxcore. Returns NOT_FOUND if the
@@ -1223,10 +1230,22 @@ VXCORE_API VxCoreError vxcore_buffer_open_memory(VxCoreContextHandle context, co
 // free must not race execute/complete. Completion does not free the handle.
 VXCORE_API VxCoreError vxcore_buffer_prepare_save(VxCoreContextHandle context, const char *id,
                                                   VxCoreBufferSaveHandle *out_handle);
+// Ordinary bundled Markdown paired body/metadata snapshot. Both JSON arguments
+// are complete arrays of {url,targetId}; expected is the authoritative baseline.
+// utf8 is the decoded exact raw body snapshot, never a newer editor revision.
+VXCORE_API VxCoreError vxcore_buffer_prepare_note_link_save(
+    VxCoreContextHandle context, const char *id, const void *body, size_t body_size,
+    const char *utf8, size_t utf8_size, const char *draft_bindings_json,
+    const char *expected_bindings_json, VxCoreBufferSaveHandle *out_handle);
 VXCORE_API VxCoreError vxcore_buffer_execute_save(VxCoreBufferSaveHandle handle);
 VXCORE_API VxCoreError vxcore_buffer_complete_save(VxCoreContextHandle context, const char *id,
                                                    VxCoreBufferSaveHandle handle);
 VXCORE_API void vxcore_buffer_save_free(VxCoreBufferSaveHandle handle);
+// Read only after execution/completion. All outputs required and reset on error.
+VXCORE_API VxCoreError vxcore_buffer_save_status(VxCoreBufferSaveHandle handle,
+                                                 bool *out_content_installed,
+                                                 bool *out_body_durable,
+                                                 bool *out_metadata_durable);
 
 // Close a buffer by ID.
 VXCORE_API VxCoreError vxcore_buffer_close(VxCoreContextHandle context, const char *id);

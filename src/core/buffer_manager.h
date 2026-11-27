@@ -61,6 +61,11 @@ class BufferManager {
 
   // Save buffer to disk
   VxCoreError SaveBuffer(const std::string &id);
+  VxCoreError PrepareNoteLinkSave(const std::string &id, const void *body, size_t body_size,
+                                  const std::string &utf8, const nlohmann::json &draft,
+                                  const nlohmann::json &expected,
+                                  std::unique_ptr<BufferSaveSnapshot> &out_snapshot);
+  VxCoreError CompleteSave(const std::string &id, BufferSaveSnapshot &snapshot);
 
   // Reload buffer from disk
   VxCoreError ReloadBuffer(const std::string &id);

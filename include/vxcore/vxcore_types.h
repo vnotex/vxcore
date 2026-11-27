@@ -65,6 +65,8 @@ typedef enum {
   VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED = 35,
   // The local sync state cannot be inspected for encryption-key conflicts.
   VXCORE_ERR_ENCRYPTION_SYNC_STATE = 36,
+  // An incomplete/conflicting note-body/link-metadata transaction needs guarded recovery.
+  VXCORE_ERR_NOTE_LINK_RECOVERY_REQUIRED = 37,
   VXCORE_ERR_UNKNOWN = 999
 } VxCoreError;
 

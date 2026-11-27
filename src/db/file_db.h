@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "core/metadata_store.h"
+
 // Forward declare sqlite3
 struct sqlite3;
 
@@ -133,6 +135,9 @@ class FileDb {
   // Updates file metadata, returns true on success
   bool UpdateFile(int64_t file_id, const std::string& name, int64_t modified_utc,
                   const std::vector<std::string>& tags);
+  // UPDATE, not REPLACE: metadata changes preserve tags, attachments and row identity.
+  bool UpdateFileMetadata(int64_t file_id, const std::string &name, int64_t modified_utc,
+                          const std::string &metadata);
 
   // Gets file attachments
   std::vector<std::string> GetFileAttachments(int64_t file_id);
@@ -145,6 +150,10 @@ class FileDb {
 
   // Lists all files in a folder
   std::vector<DbFileRecord> ListFiles(int64_t folder_id);
+
+  bool ReplaceNoteLinks(const std::string &source_id, const std::string &name,
+                        const std::string &metadata);
+  bool ReadNoteLinks(std::vector<StoreNoteLink> &out);
 
   // --- File-Tag Relationship Operations ---
 

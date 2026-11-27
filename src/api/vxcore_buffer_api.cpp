@@ -279,6 +279,47 @@ VXCORE_API VxCoreError vxcore_buffer_prepare_save(VxCoreContextHandle context, c
   });
 }
 
+VXCORE_API VxCoreError vxcore_buffer_prepare_note_link_save(
+    VxCoreContextHandle context, const char *id, const void *body, size_t body_size,
+    const char *utf8, size_t utf8_size, const char *draft_bindings_json,
+    const char *expected_bindings_json, VxCoreBufferSaveHandle *out_handle) {
+  if (out_handle) *out_handle = nullptr;
+  if (!context || !id || !out_handle || (!body && body_size) || (!utf8 && utf8_size) ||
+      !draft_bindings_json || !expected_bindings_json)
+    return VXCORE_ERR_NULL_POINTER;
+  return ResourceResult([&]() -> VxCoreError {
+    auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
+    if (!ctx->buffer_manager) return VXCORE_ERR_NOT_INITIALIZED;
+    const auto draft = nlohmann::json::parse(draft_bindings_json, nullptr, false);
+    const auto expected = nlohmann::json::parse(expected_bindings_json, nullptr, false);
+    if (draft.is_discarded() || expected.is_discarded()) return VXCORE_ERR_JSON_PARSE;
+    std::unique_ptr<vxcore::BufferSaveSnapshot> snapshot;
+    const auto error = ctx->buffer_manager->PrepareNoteLinkSave(
+        id, body, body_size, std::string(utf8 ? utf8 : "", utf8_size), draft, expected, snapshot);
+    if (error == VXCORE_OK) {
+      *out_handle = reinterpret_cast<VxCoreBufferSaveHandle>(snapshot.release());
+    }
+    return error;
+  });
+}
+
+VXCORE_API VxCoreError vxcore_buffer_save_status(VxCoreBufferSaveHandle handle,
+                                                 bool *out_content_installed,
+                                                 bool *out_body_durable,
+                                                 bool *out_metadata_durable) {
+  if (out_content_installed) *out_content_installed = false;
+  if (out_body_durable) *out_body_durable = false;
+  if (out_metadata_durable) *out_metadata_durable = false;
+  if (!handle || !out_content_installed || !out_body_durable || !out_metadata_durable) {
+    return VXCORE_ERR_NULL_POINTER;
+  }
+  if (out_content_installed == out_body_durable || out_content_installed == out_metadata_durable ||
+      out_body_durable == out_metadata_durable)
+    return VXCORE_ERR_INVALID_PARAM;
+  return reinterpret_cast<vxcore::BufferSaveSnapshot *>(handle)->GetStatus(
+      *out_content_installed, *out_body_durable, *out_metadata_durable);
+}
+
 VXCORE_API VxCoreError vxcore_buffer_execute_save(VxCoreBufferSaveHandle handle) {
   if (!handle) return VXCORE_ERR_NULL_POINTER;
   return ResourceResult([&]() { return reinterpret_cast<vxcore::BufferSaveSnapshot *>(handle)->Execute(); });
@@ -290,9 +331,8 @@ VXCORE_API VxCoreError vxcore_buffer_complete_save(VxCoreContextHandle context, 
   return ResourceResult([&]() -> VxCoreError {
     auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
     if (!ctx->buffer_manager) return VXCORE_ERR_NOT_INITIALIZED;
-    auto *buffer = ctx->buffer_manager->GetBuffer(id);
-    if (!buffer) return VXCORE_ERR_BUFFER_NOT_FOUND;
-    return buffer->CompleteSave(*reinterpret_cast<vxcore::BufferSaveSnapshot *>(handle));
+    return ctx->buffer_manager->CompleteSave(
+        id, *reinterpret_cast<vxcore::BufferSaveSnapshot *>(handle));
   });
 }
 

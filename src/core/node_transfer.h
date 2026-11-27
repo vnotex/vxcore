@@ -6,6 +6,8 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "vxcore/vxcore_types.h"
 
@@ -44,6 +46,11 @@ struct PreparedNodeTransfer {
   virtual ~PreparedNodeTransfer();
 };
 
+struct NodeTransferPendingMoves {
+  std::vector<nlohmann::json> resume_tokens;
+  std::unordered_map<std::string, size_t> node_token_indices;
+};
+
 using NodeTransferProgress =
     std::function<bool(const std::string &phase, uint64_t completed_bytes, uint64_t total_bytes)>;
 
@@ -70,6 +77,14 @@ class NodeTransfer {
                                   nlohmann::json &out_events, std::string &out_error);
 
   static VxCoreError Recover(Notebook *notebook, int *out_recovered_count);
+
+  // Validated durable move description; empty object means no pending identity.
+  // Does not open peers or mutate journals. Invalid/conflicting proof fails closed.
+  static VxCoreError FindPendingMove(Notebook *notebook, const std::string &node_id,
+                                     nlohmann::json &out_resume_token,
+                                     NotebookManager *notebook_manager = nullptr);
+  static VxCoreError CollectPendingMoves(Notebook *notebook, NodeTransferPendingMoves &out_moves,
+                                         NotebookManager *notebook_manager = nullptr);
 
   static void Discard(std::unique_ptr<PreparedNodeTransfer> transfer);
 

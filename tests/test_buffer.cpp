@@ -5596,8 +5596,19 @@ int assert_encrypted_body_roundtrip(EncryptionFixture &fixture, const char *file
                                     const std::string &path, const std::string &body,
                                     const std::string &saved, const std::string &backup) {
   const auto context = fixture.context.value;
+  const auto relative =
+      std::filesystem::relative(utf8_to_fs_path(path), utf8_to_fs_path(fixture.path))
+          .generic_u8string();
+  // This helper exercises a known protected path, not global UUID discovery.
+  // Prove the authoritative local identity without auditing unrelated folders.
+  EncryptionTestString record;
+  ASSERT_EQ(
+      vxcore_node_get_config(context, fixture.notebook_id.value, relative.c_str(), &record.value),
+      VXCORE_OK);
+  ASSERT_EQ(nlohmann::json::parse(record.value).at("id"), std::string(file_id));
   EncryptionTestString buffer;
-  ASSERT_EQ(vxcore_buffer_open_by_node_id(context, file_id, &buffer.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_open(context, fixture.notebook_id.value, relative.c_str(), &buffer.value),
+            VXCORE_OK);
   const void *data = nullptr;
   size_t size = 0;
   ASSERT_EQ(vxcore_buffer_get_content_raw(context, buffer.value, &data, &size), VXCORE_OK);
@@ -5624,12 +5635,17 @@ int assert_encrypted_body_roundtrip(EncryptionFixture &fixture, const char *file
   ASSERT_EQ(std::string(static_cast<const char *>(data), size), backup);
   ASSERT_EQ(vxcore_buffer_close(context, buffer.value), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_lock_all(context), VXCORE_OK);
-  const auto relative = std::filesystem::relative(utf8_to_fs_path(path),
-      utf8_to_fs_path(fixture.path)).generic_u8string();
   ASSERT_EQ(vxcore_encryption_unlock_note(context, fixture.notebook_id.value, relative.c_str(),
       kEncryptionPassword.data(), kEncryptionPassword.size()), VXCORE_OK);
   EncryptionTestString reopened;
-  ASSERT_EQ(vxcore_buffer_open_by_node_id(context, file_id, &reopened.value), VXCORE_OK);
+  EncryptionTestString reopened_record;
+  ASSERT_EQ(vxcore_node_get_config(context, fixture.notebook_id.value, relative.c_str(),
+                                   &reopened_record.value),
+            VXCORE_OK);
+  ASSERT_EQ(nlohmann::json::parse(reopened_record.value).at("id"), std::string(file_id));
+  ASSERT_EQ(
+      vxcore_buffer_open(context, fixture.notebook_id.value, relative.c_str(), &reopened.value),
+      VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_get_content_raw(context, reopened.value, &data, &size), VXCORE_OK);
   ASSERT_EQ(std::string(static_cast<const char *>(data), size), backup);
   ASSERT_EQ(vxcore_buffer_close(context, reopened.value), VXCORE_OK);
@@ -5660,6 +5676,11 @@ int test_encryption_setup_ignores_unrelated_folder_corruption() {
                                           hash.c_str(), &protected_path.value), VXCORE_OK);
   ASSERT_EQ(std::string(protected_path.value), "source.md.vne");
   ASSERT_EQ(read_file_content(unrelated), malformed);
+  // Global identity lookup must still fail closed when its authoritative
+  // inventory is incomplete; explicit current-path crypto IO is independent.
+  EncryptionTestString unresolved;
+  ASSERT_NE(vxcore_buffer_open_by_node_id(context, file.value, &unresolved.value), VXCORE_OK);
+  ASSERT_NULL(unresolved.value);
   ASSERT_EQ(assert_encrypted_body_roundtrip(fixture, file.value,
       fixture.path + "/source.md.vne", body, "saved protected body", "backup protected body"), 0);
   ASSERT_EQ(read_file_content(unrelated), malformed);
@@ -6022,7 +6043,7 @@ int test_encryption_note_through_aliased_parent() {
   ASSERT_FALSE(path_exists(source_path));
   ASSERT_FALSE(path_exists(source_path + ".vswp"));
   const auto protected_absolute = source_path + ".vne";
-  // Opening by the original ID verifies that protection preserved the UUID.
+  // The roundtrip checks the known path's authoritative record retains the original UUID.
   ASSERT_EQ(
       assert_encrypted_body_roundtrip(fixture, source.value, protected_absolute, protected_body,
                                       "protected saved\r\n", "protected backup\r\n"),
@@ -7756,7 +7777,10 @@ int test_encrypted_note_transfer_plaintext_assets() {
     ASSERT_EQ(committed["status"], copy ? "copied" : "moved");
     const auto id = committed["destinationNodeId"].get<std::string>();
     const auto relative = committed["destinationRelativePath"].get<std::string>();
-    ASSERT_NE(id, std::string(file.value));
+    if (copy)
+      ASSERT_NE(id, std::string(file.value));
+    else
+      ASSERT_EQ(id, std::string(file.value));
     ASSERT_EQ(relative, folder + "/source.md.vne");
     if (copy) copied_id = id;
     else {
@@ -9175,6 +9199,604 @@ int test_attachment_metadata_failures_preserve_bytes_and_disk_truth() {
   return 0;
 }
 
+namespace {
+struct LinkSaveFixture {
+  EncryptionFixture notebook;
+  EncryptionTestString source, target, buffer;
+
+  int Init() {
+    ASSERT_EQ(notebook.error, VXCORE_OK);
+    ASSERT_EQ(vxcore_file_create(Context(), Book(), ".", "source.md", &source.value), VXCORE_OK);
+    ASSERT_EQ(vxcore_file_create(Context(), Book(), ".", "target.md", &target.value), VXCORE_OK);
+    ASSERT_EQ(vxcore_node_update_metadata(Context(), Book(), "source.md",
+                                          R"({"color":"blue","plugin":{"retained":[1,2]}})"),
+              VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_open(Context(), Book(), "source.md", &buffer.value), VXCORE_OK);
+    return 0;
+  }
+  VxCoreContextHandle Context() const { return notebook.context.value; }
+  const char *Book() const { return notebook.notebook_id.value; }
+  std::string BodyPath() const { return notebook.path + "/source.md"; }
+  std::string ConfigPath() const { return notebook.path + "/vx_notebook/contents/vx.json"; }
+  std::string TransferPath() const { return notebook.path + "/vx_notebook/vx_transfer"; }
+  nlohmann::json Metadata() const {
+    const auto config = nlohmann::json::parse(read_file_content(ConfigPath()));
+    for (const auto &file : config.at("files")) {
+      if (file.at("id") == source.value) return file.value("metadata", nlohmann::json::object());
+    }
+    return nullptr;
+  }
+  nlohmann::json Bindings() const { return Metadata().value("links", nlohmann::json::array()); }
+  VxCoreError Prepare(MemorySaveHandle &save, const std::string &body, const std::string &utf8,
+                      const nlohmann::json &draft) {
+    const auto expected = Bindings().dump();
+    const auto bindings = draft.dump();
+    return vxcore_buffer_prepare_note_link_save(Context(), buffer.value, body.data(), body.size(),
+                                                utf8.data(), utf8.size(), bindings.c_str(),
+                                                expected.c_str(), &save.value);
+  }
+  int Save(const std::string &body, const std::string &utf8, const nlohmann::json &draft) {
+    MemorySaveHandle save;
+    ASSERT_EQ(Prepare(save, body, utf8, draft), VXCORE_OK);
+    VxCoreError executed = VXCORE_ERR_UNKNOWN;
+    std::thread worker([&]() { executed = vxcore_buffer_execute_save(save.value); });
+    worker.join();
+    ASSERT_EQ(executed, VXCORE_OK);
+    bool installed = true, body_durable = false, metadata_durable = false;
+    ASSERT_EQ(vxcore_buffer_save_status(save.value, &installed, &body_durable, &metadata_durable),
+              VXCORE_OK);
+    ASSERT_FALSE(installed);
+    ASSERT_TRUE(body_durable);
+    ASSERT_TRUE(metadata_durable);
+    ASSERT_EQ(vxcore_buffer_complete_save(Context(), buffer.value, save.value), VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_save_status(save.value, &installed, &body_durable, &metadata_durable),
+              VXCORE_OK);
+    ASSERT_TRUE(installed);
+    ASSERT_EQ(read_file_content(BodyPath()), body);
+    ASSERT_EQ(Metadata().at("color"), "blue");
+    ASSERT_EQ(Metadata().at("plugin"), nlohmann::json({{"retained", {1, 2}}}));
+    return 0;
+  }
+  int Fault(const std::string &fault) {
+    auto config = nlohmann::json::parse(read_file_content(notebook.config_path()));
+    config["metadata"]["testNoteLinkSaveFault"] = fault;
+    ASSERT_EQ(vxcore_notebook_update_config(Context(), Book(), config.dump().c_str()), VXCORE_OK);
+    return 0;
+  }
+  int SaveSibling() {
+    EncryptionTestString sibling;
+    ASSERT_EQ(vxcore_buffer_open(Context(), Book(), "target.md", &sibling.value), VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_set_content_raw(Context(), sibling.value, "sibling", 7), VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_save(Context(), sibling.value), VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_close(Context(), sibling.value), VXCORE_OK);
+    return 0;
+  }
+  VxCoreError Reopen(bool read_only = false) {
+    auto error = vxcore_notebook_close(Context(), Book());
+    if (error != VXCORE_OK) return error;
+    vxcore_string_free(buffer.value);
+    buffer.value = nullptr;
+    vxcore_string_free(notebook.notebook_id.value);
+    notebook.notebook_id.value = nullptr;
+    return vxcore_notebook_open_ex(Context(), notebook.path.c_str(),
+                                   read_only ? R"({"readOnly":true})" : "{}",
+                                   &notebook.notebook_id.value);
+  }
+};
+
+nlohmann::json OneBinding(const std::string &url, const std::string &id) {
+  return nlohmann::json::array({{{"url", url}, {"targetId", id}}});
+}
+}  // namespace
+
+int test_note_link_ordinary_save_and_backup_registration() {
+  LinkSaveFixture fixture;
+  ASSERT_EQ(fixture.Init(), 0);
+  const std::string body =
+      "[one](target.md#anchor) and [two][ref]\r\n\r\n[ref]: target.md#anchor\r\n";
+  ASSERT_EQ(vxcore_buffer_set_content_raw(fixture.Context(), fixture.buffer.value, body.data(),
+                                          body.size()),
+            VXCORE_OK);
+  const auto before = read_file_content(fixture.ConfigPath());
+  ASSERT_EQ(vxcore_buffer_write_backup(fixture.Context(), fixture.buffer.value), VXCORE_OK);
+  ASSERT_EQ(read_file_content(fixture.ConfigPath()), before);
+  ASSERT_EQ(vxcore_buffer_save(fixture.Context(), fixture.buffer.value), VXCORE_OK);
+  ASSERT_EQ(read_file_content(fixture.BodyPath()), body);
+  ASSERT_EQ(fixture.Bindings(), OneBinding("target.md#anchor", fixture.target.value));
+  ASSERT_EQ(fixture.Metadata().at("color"), "blue");
+  const std::string last = "[last](target.md#anchor)\n";
+  ASSERT_EQ(fixture.Save(last, last, fixture.Bindings()), 0);
+  ASSERT_EQ(fixture.Bindings().size(), size_t(1));
+  ASSERT_EQ(fixture.Save("no links\n", "no links\n", fixture.Bindings()), 0);
+  ASSERT_TRUE(fixture.Bindings().empty());
+  ASSERT_EQ(vxcore_buffer_set_content_raw(fixture.Context(), fixture.buffer.value, body.data(),
+                                          body.size()),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_write_backup(fixture.Context(), fixture.buffer.value), VXCORE_OK);
+  ASSERT_TRUE(fixture.Bindings().empty());
+  ASSERT_EQ(vxcore_buffer_recover_backup(fixture.Context(), fixture.buffer.value), VXCORE_OK);
+  ASSERT_EQ(fixture.Bindings(), OneBinding("target.md#anchor", fixture.target.value));
+  return 0;
+}
+
+int test_note_link_exact_encoded_snapshot_undo_redo() {
+  LinkSaveFixture fixture;
+  ASSERT_EQ(fixture.Init(), 0);
+  const std::string missing_id = "12345678-1234-4234-8234-123456789abc";
+  const auto old_binding = OneBinding("missing.md?q=1#old", missing_id);
+  const auto new_binding = OneBinding("relocated.md?q=1#old", missing_id);
+  const std::string old_body = "[label](missing.md?q=1#old)\r\n";
+  const std::string new_body = "[label](relocated.md?q=1#old)\r\n";
+  ASSERT_EQ(fixture.Save(old_body, old_body, old_binding), 0);
+  ASSERT_EQ(fixture.Save(new_body, new_body, new_binding), 0);
+  ASSERT_EQ(fixture.Bindings(), new_binding);
+  // The previous committed config no longer knows the old key. Undo carries
+  // its captured UUID even though both old and new target paths are unresolved.
+  ASSERT_EQ(fixture.Save(old_body, old_body, old_binding), 0);
+  ASSERT_EQ(fixture.Bindings(), old_binding);
+  ASSERT_EQ(fixture.Reopen(), VXCORE_OK);
+  ASSERT_EQ(fixture.Bindings(), old_binding);
+  ASSERT_EQ(
+      vxcore_buffer_open(fixture.Context(), fixture.Book(), "source.md", &fixture.buffer.value),
+      VXCORE_OK);
+  std::string encoded("\xFF\xFE", 2);
+  for (char c : new_body) {
+    encoded.push_back(c);
+    encoded.push_back('\0');
+  }
+  ASSERT_EQ(fixture.Save(encoded, new_body, new_binding), 0);
+  ASSERT_EQ(fixture.Bindings(), new_binding);
+  const auto revision = memory_buffer_facts(fixture.Context(), fixture.buffer.value).at("revision");
+  ASSERT_EQ(fixture.Save(encoded, new_body, new_binding), 0);
+  ASSERT_EQ(memory_buffer_facts(fixture.Context(), fixture.buffer.value).at("revision").get<int>(),
+            revision.get<int>() + 1);
+  ASSERT_EQ(vxcore_buffer_save(fixture.Context(), fixture.buffer.value), VXCORE_OK);
+  ASSERT_EQ(read_file_content(fixture.BodyPath()), encoded);
+  ASSERT_EQ(fixture.Bindings(), new_binding);
+  return 0;
+}
+
+int test_note_link_snapshot_supersession_and_single_use() {
+  LinkSaveFixture fixture;
+  ASSERT_EQ(fixture.Init(), 0);
+  std::string body = "[saved](target.md)\n";
+  const auto original = body;
+  const auto before = read_file_content(fixture.ConfigPath());
+  {
+    MemorySaveHandle skipped;
+    ASSERT_EQ(fixture.Prepare(skipped, body, body, {}), VXCORE_ERR_INVALID_PARAM);
+    ASSERT_EQ(fixture.Prepare(skipped, body, body, nlohmann::json::array()), VXCORE_OK);
+  }
+  ASSERT_EQ(read_file_content(fixture.ConfigPath()), before);
+  ASSERT_TRUE(read_file_content(fixture.BodyPath()).empty());
+  MemorySaveHandle save;
+  ASSERT_EQ(fixture.Prepare(save, body, body, nlohmann::json::array()), VXCORE_OK);
+  body = "newer unrelated editor bytes";
+  ASSERT_EQ(vxcore_buffer_set_content_raw(fixture.Context(), fixture.buffer.value, body.data(),
+                                          body.size()),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_complete_save(fixture.Context(), fixture.buffer.value, save.value),
+            VXCORE_ERR_INVALID_STATE);
+  ASSERT_EQ(vxcore_buffer_execute_save(save.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_execute_save(save.value), VXCORE_ERR_INVALID_STATE);
+  VxCoreError wrong_owner = VXCORE_OK;
+  std::thread other_thread([&]() {
+    wrong_owner = vxcore_buffer_complete_save(fixture.Context(), fixture.buffer.value, save.value);
+  });
+  other_thread.join();
+  ASSERT_EQ(wrong_owner, VXCORE_ERR_INVALID_STATE);
+  ASSERT_EQ(vxcore_buffer_complete_save(fixture.Context(), fixture.buffer.value, save.value),
+            VXCORE_OK);
+  bool installed = true, body_durable = false, metadata_durable = false;
+  ASSERT_EQ(vxcore_buffer_save_status(save.value, &installed, &body_durable, &metadata_durable),
+            VXCORE_OK);
+  ASSERT_FALSE(installed);
+  ASSERT_TRUE(body_durable && metadata_durable);
+  ASSERT_EQ(read_file_content(fixture.BodyPath()), original);
+  ASSERT_EQ(fixture.Bindings(), OneBinding("target.md", fixture.target.value));
+  ASSERT_EQ(memory_buffer_facts(fixture.Context(), fixture.buffer.value).at("modified"), true);
+  const void *data = nullptr;
+  size_t size = 0;
+  ASSERT_EQ(vxcore_buffer_get_content_raw(fixture.Context(), fixture.buffer.value, &data, &size),
+            VXCORE_OK);
+  ASSERT_EQ(std::string(static_cast<const char *>(data), size), body);
+  ASSERT_EQ(vxcore_buffer_complete_save(fixture.Context(), fixture.buffer.value, save.value),
+            VXCORE_ERR_INVALID_STATE);
+  return 0;
+}
+
+int test_note_link_save_foreign_preconditions() {
+  for (const bool change_body : {false, true}) {
+    LinkSaveFixture fixture;
+    ASSERT_EQ(fixture.Init(), 0);
+    const std::string body = "[saved](target.md)\n";
+    MemorySaveHandle save;
+    ASSERT_EQ(fixture.Prepare(save, body, body, nlohmann::json::array()), VXCORE_OK);
+    const auto changed_path = change_body ? fixture.BodyPath() : fixture.ConfigPath();
+    std::string foreign = "foreign body";
+    if (!change_body) {
+      auto config = nlohmann::json::parse(read_file_content(changed_path));
+      config["id"] = "12345678-1234-4234-8234-123456789abc";
+      foreign = config.dump(2);
+    }
+    create_test_file(changed_path, foreign);
+    ASSERT_EQ(vxcore_buffer_execute_save(save.value), VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+    ASSERT_EQ(vxcore_buffer_complete_save(fixture.Context(), fixture.buffer.value, save.value),
+              VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+    ASSERT_EQ(read_file_content(changed_path), foreign);
+    ASSERT_TRUE(fixture.Bindings().empty());
+    ASSERT_EQ(memory_buffer_facts(fixture.Context(), fixture.buffer.value).at("modified"), true);
+  }
+  LinkSaveFixture fixture;
+  ASSERT_EQ(fixture.Init(), 0);
+  ASSERT_EQ(fixture.Save("[link](target.md)", "[link](target.md)", nlohmann::json::array()), 0);
+  MemorySaveHandle conflicting;
+  ASSERT_EQ(vxcore_buffer_prepare_note_link_save(fixture.Context(), fixture.buffer.value,
+                                                 "[link](target.md)", 17, "[link](target.md)", 17,
+                                                 "[]", "[]", &conflicting.value),
+            VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+  ASSERT_NULL(conflicting.value);
+  ASSERT_EQ(fixture.Prepare(conflicting, "[link](target.md)", "[link](target.md)",
+                            OneBinding("target.md", "12345678-1234-4234-8234-123456789abc")),
+            VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+  ASSERT_NULL(conflicting.value);
+  MemorySaveHandle admitted;
+  ASSERT_EQ(fixture.Prepare(admitted, "[link](target.md)", "[link](target.md)", fixture.Bindings()),
+            VXCORE_OK);
+  auto external_config = nlohmann::json::parse(read_file_content(fixture.ConfigPath()));
+  for (auto &file : external_config["files"]) {
+    if (file["id"] == fixture.source.value) {
+      file["metadata"]["links"] = OneBinding("target.md", "12345678-1234-4234-8234-123456789abc");
+    }
+  }
+  const auto external_bytes = external_config.dump(2);
+  create_test_file(fixture.ConfigPath(), external_bytes);
+  ASSERT_EQ(vxcore_buffer_execute_save(admitted.value), VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+  ASSERT_EQ(vxcore_buffer_complete_save(fixture.Context(), fixture.buffer.value, admitted.value),
+            VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+  ASSERT_EQ(read_file_content(fixture.ConfigPath()), external_bytes);
+  ASSERT_EQ(read_file_content(fixture.BodyPath()), "[link](target.md)");
+  create_test_file(fixture.BodyPath(), "modified since last successful snapshot");
+  ASSERT_EQ(fixture.Prepare(conflicting, "new", "new", fixture.Bindings()),
+            VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+  ASSERT_NULL(conflicting.value);
+  return 0;
+}
+
+int test_note_link_journal_failures_and_restart_recovery() {
+  for (const std::string fault : {"journal", "body", "config", "afterConfig", "cleanup"}) {
+    LinkSaveFixture fixture;
+    ASSERT_EQ(fixture.Init(), 0);
+    ASSERT_EQ(fixture.Fault(fault), 0);
+    const std::string body = "[authorized](target.md#restart)\r\n";
+    MemorySaveHandle save;
+    ASSERT_EQ(fixture.Prepare(save, body, body, nlohmann::json::array()), VXCORE_OK);
+    const auto expected = fault == "cleanup" ? VXCORE_OK : VXCORE_ERR_IO;
+    ASSERT_EQ(vxcore_buffer_execute_save(save.value), expected);
+    ASSERT_EQ(vxcore_buffer_complete_save(fixture.Context(), fixture.buffer.value, save.value),
+              expected);
+    bool installed = false, body_durable = false, metadata_durable = false;
+    ASSERT_EQ(vxcore_buffer_save_status(save.value, &installed, &body_durable, &metadata_durable),
+              VXCORE_OK);
+    ASSERT_TRUE(installed);
+    ASSERT_EQ(body_durable, fault == "config" || fault == "afterConfig" || fault == "cleanup");
+    ASSERT_EQ(metadata_durable, fault == "afterConfig" || fault == "cleanup");
+    ASSERT_EQ(
+        memory_buffer_facts(fixture.Context(), fixture.buffer.value).at("modified").get<bool>(),
+        fault != "cleanup");
+    // Admission is owner-only and may overlap another source's worker phase.
+    // A visible sibling journal must not reject Prepare or publish skipped work.
+    {
+      EncryptionTestString sibling;
+      ASSERT_EQ(vxcore_buffer_open(fixture.Context(), fixture.Book(), "target.md", &sibling.value),
+                VXCORE_OK);
+      MemorySaveHandle waiting;
+      ASSERT_EQ(vxcore_buffer_prepare_note_link_save(fixture.Context(), sibling.value, "waiting", 7,
+                                                     "waiting", 7, "[]", "[]", &waiting.value),
+                VXCORE_OK);
+    }
+    ASSERT_EQ(fixture.Reopen(), VXCORE_OK);
+    if (fault == "journal") {
+      ASSERT_TRUE(read_file_content(fixture.BodyPath()).empty());
+      ASSERT_TRUE(fixture.Bindings().empty());
+    } else {
+      ASSERT_EQ(read_file_content(fixture.BodyPath()), body);
+      ASSERT_EQ(fixture.Bindings(), OneBinding("target.md#restart", fixture.target.value));
+    }
+    ASSERT_EQ(fixture.Metadata().at("color"), "blue");
+    if (fault == "cleanup") {
+      ASSERT_FALSE(std::filesystem::is_empty(utf8_to_fs_path(fixture.TransferPath())));
+      ASSERT_EQ(fixture.Fault(""), 0);
+      ASSERT_EQ(fixture.SaveSibling(), 0);
+    }
+    ASSERT_TRUE(std::filesystem::is_empty(utf8_to_fs_path(fixture.TransferPath())));
+  }
+  return 0;
+}
+
+int test_note_link_recovery_refuses_foreign_bytes() {
+  for (const bool change_body : {false, true}) {
+    LinkSaveFixture fixture;
+    ASSERT_EQ(fixture.Init(), 0);
+    ASSERT_EQ(fixture.Fault("config"), 0);
+    MemorySaveHandle save;
+    ASSERT_EQ(
+        fixture.Prepare(save, "[link](target.md)", "[link](target.md)", nlohmann::json::array()),
+        VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_execute_save(save.value), VXCORE_ERR_IO);
+    ASSERT_EQ(vxcore_buffer_complete_save(fixture.Context(), fixture.buffer.value, save.value),
+              VXCORE_ERR_IO);
+    // A prepared journal remains an explicit recovery interlock, not a generic
+    // invalid-state failure or permission to retry over the uncertain pair.
+    MemorySaveHandle blocked;
+    ASSERT_EQ(fixture.Prepare(blocked, "retry", "retry", fixture.Bindings()), VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_execute_save(blocked.value), VXCORE_ERR_NOTE_LINK_RECOVERY_REQUIRED);
+    const auto changed_path = change_body ? fixture.BodyPath() : fixture.ConfigPath();
+    std::string foreign = "external replacement, not this transaction";
+    if (!change_body) {
+      auto config = nlohmann::json::parse(read_file_content(changed_path));
+      config["metadata"]["foreign"] = "preserve";
+      foreign = config.dump();
+    }
+    create_test_file(changed_path, foreign);
+    const auto journal_before = snapshot_attachment_test_tree(fixture.TransferPath());
+    ASSERT_EQ(fixture.Reopen(), VXCORE_ERR_NOTE_LINK_RECOVERY_REQUIRED);
+    ASSERT_EQ(read_file_content(changed_path), foreign);
+    ASSERT_EQ(snapshot_attachment_test_tree(fixture.TransferPath()), journal_before);
+  }
+  return 0;
+}
+
+int test_note_link_readonly_and_real_journal_obstruction() {
+  LinkSaveFixture fixture;
+  ASSERT_EQ(fixture.Init(), 0);
+  MemorySaveHandle save;
+  ASSERT_EQ(vxcore_notebook_set_read_only(fixture.Context(), fixture.Book(), true), VXCORE_OK);
+  ASSERT_EQ(
+      fixture.Prepare(save, "[link](target.md)", "[link](target.md)", nlohmann::json::array()),
+      VXCORE_ERR_READ_ONLY);
+  ASSERT_NULL(save.value);
+  ASSERT_EQ(vxcore_notebook_set_read_only(fixture.Context(), fixture.Book(), false), VXCORE_OK);
+  ASSERT_EQ(vxcore_sync_set_apply_in_progress(fixture.Context(), fixture.Book(), 1), VXCORE_OK);
+  ASSERT_EQ(
+      fixture.Prepare(save, "[link](target.md)", "[link](target.md)", nlohmann::json::array()),
+      VXCORE_ERR_SYNC_IN_PROGRESS);
+  ASSERT_NULL(save.value);
+  ASSERT_EQ(vxcore_sync_set_apply_in_progress(fixture.Context(), fixture.Book(), 0), VXCORE_OK);
+  ASSERT_EQ(
+      fixture.Prepare(save, "[link](target.md)", "[link](target.md)", nlohmann::json::array()),
+      VXCORE_OK);
+  // A real filesystem obstruction, independent of test-mode fault injection.
+  std::filesystem::remove_all(utf8_to_fs_path(fixture.TransferPath()));
+  create_test_file(fixture.TransferPath(), "occupied by unrelated bytes");
+  ASSERT_NE(vxcore_buffer_execute_save(save.value), VXCORE_OK);
+  ASSERT_NE(vxcore_buffer_complete_save(fixture.Context(), fixture.buffer.value, save.value),
+            VXCORE_OK);
+  ASSERT_TRUE(read_file_content(fixture.BodyPath()).empty());
+  ASSERT_TRUE(fixture.Bindings().empty());
+  ASSERT_EQ(read_file_content(fixture.TransferPath()), "occupied by unrelated bytes");
+  return 0;
+}
+
+int test_note_link_recovery_validates_all_journals_first() {
+  LinkSaveFixture fixture;
+  ASSERT_EQ(fixture.Init(), 0);
+  ASSERT_EQ(fixture.Fault("body"), 0);
+  const auto original_config = read_file_content(fixture.ConfigPath());
+  MemorySaveHandle save;
+  ASSERT_EQ(
+      fixture.Prepare(save, "[link](target.md)", "[link](target.md)", nlohmann::json::array()),
+      VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_execute_save(save.value), VXCORE_ERR_IO);
+  const auto invalid =
+      utf8_to_fs_path(fixture.TransferPath()) / "00000000-0000-4000-8000-000000000001";
+  ASSERT_TRUE(std::filesystem::create_directory(invalid));
+  create_test_file(fs_path_to_utf8(invalid / "journal.json"), R"({"kind":"linkSave"})");
+  const auto journals = snapshot_attachment_test_tree(fixture.TransferPath());
+  ASSERT_EQ(fixture.Reopen(), VXCORE_ERR_NOTE_LINK_RECOVERY_REQUIRED);
+  ASSERT_EQ(read_file_content(fixture.ConfigPath()), original_config);
+  ASSERT_TRUE(read_file_content(fixture.BodyPath()).empty());
+  ASSERT_EQ(snapshot_attachment_test_tree(fixture.TransferPath()), journals);
+  return 0;
+}
+
+int test_note_link_sibling_saves_merge_latest_metadata() {
+  for (const bool interrupt_second : {false, true}) {
+    LinkSaveFixture fixture;
+    ASSERT_EQ(fixture.Init(), 0);
+    ASSERT_EQ(vxcore_tag_create(fixture.Context(), fixture.Book(), "concurrent"), VXCORE_OK);
+    EncryptionTestString target_buffer;
+    ASSERT_EQ(
+        vxcore_buffer_open(fixture.Context(), fixture.Book(), "target.md", &target_buffer.value),
+        VXCORE_OK);
+    const std::string source_body = "[target](target.md)\n";
+    const std::string target_body = "[source](source.md)\n";
+    MemorySaveHandle first, second;
+    // Both jobs are admitted against the same folder before either executes.
+    ASSERT_EQ(fixture.Prepare(first, source_body, source_body, nlohmann::json::array()), VXCORE_OK);
+    ASSERT_EQ(fixture.Fault(interrupt_second ? "config" : ""), 0);
+    ASSERT_EQ(vxcore_buffer_prepare_note_link_save(
+                  fixture.Context(), target_buffer.value, target_body.data(), target_body.size(),
+                  target_body.data(), target_body.size(), "[]", "[]", &second.value),
+              VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_execute_save(first.value), VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_complete_save(fixture.Context(), fixture.buffer.value, first.value),
+              VXCORE_OK);
+
+    // Independent edits after admission must become the second journal's exact
+    // before-image, including changes to its own source's non-link metadata.
+    auto latest = nlohmann::json::parse(read_file_content(fixture.ConfigPath()));
+    latest["metadata"]["external"] = "retained";
+    for (auto &file : latest["files"]) {
+      if (file["id"] == fixture.source.value) {
+        file["metadata"]["color"] = "green";
+        file["extraRecordField"] = true;
+      } else if (file["id"] == fixture.target.value) {
+        file["metadata"]["color"] = "orange";
+        file["metadata"]["plugin"] = {{"untouched", true}};
+        file["tags"] = nlohmann::json::array({"concurrent"});
+      }
+    }
+    create_test_file(fixture.ConfigPath(), latest.dump(2));
+    const auto expected = interrupt_second ? VXCORE_ERR_IO : VXCORE_OK;
+    ASSERT_EQ(vxcore_buffer_execute_save(second.value), expected);
+    ASSERT_EQ(vxcore_buffer_complete_save(fixture.Context(), target_buffer.value, second.value),
+              expected);
+    ASSERT_EQ(fixture.Reopen(), VXCORE_OK);
+    const auto persisted = nlohmann::json::parse(read_file_content(fixture.ConfigPath()));
+    ASSERT_EQ(persisted.at("metadata").at("external"), "retained");
+    bool found_source = false, found_target = false;
+    for (const auto &file : persisted.at("files")) {
+      if (file.at("id") == fixture.source.value) {
+        found_source = true;
+        ASSERT_EQ(file.at("metadata").at("links"), OneBinding("target.md", fixture.target.value));
+        ASSERT_EQ(file.at("metadata").at("color"), "green");
+        ASSERT_EQ(file.at("extraRecordField"), true);
+      } else if (file.at("id") == fixture.target.value) {
+        found_target = true;
+        ASSERT_EQ(file.at("metadata").at("links"), OneBinding("source.md", fixture.source.value));
+        ASSERT_EQ(file.at("metadata").at("color"), "orange");
+        ASSERT_EQ(file.at("metadata").at("plugin").at("untouched"), true);
+        ASSERT_EQ(file.at("tags"), nlohmann::json::array({"concurrent"}));
+      }
+    }
+    ASSERT_TRUE(found_source && found_target);
+    ASSERT_EQ(read_file_content(fixture.BodyPath()), source_body);
+    ASSERT_EQ(read_file_content(fixture.notebook.path + "/target.md"), target_body);
+  }
+  return 0;
+}
+
+int test_note_link_terminal_cleanup_allows_later_saves() {
+  LinkSaveFixture fixture;
+  ASSERT_EQ(fixture.Init(), 0);
+  ASSERT_EQ(fixture.Fault("cleanup"), 0);
+  const std::string first = "[first](target.md#first)\n";
+  ASSERT_EQ(fixture.Save(first, first, nlohmann::json::array()), 0);
+  ASSERT_FALSE(std::filesystem::is_empty(utf8_to_fs_path(fixture.TransferPath())));
+  const std::string second = "[second](target.md#second)\n";
+  ASSERT_EQ(fixture.Save(second, second, fixture.Bindings()), 0);
+  ASSERT_EQ(fixture.Bindings(), OneBinding("target.md#second", fixture.target.value));
+  ASSERT_EQ(fixture.Fault(""), 0);
+  EncryptionTestString sibling;
+  ASSERT_EQ(vxcore_buffer_open(fixture.Context(), fixture.Book(), "target.md", &sibling.value),
+            VXCORE_OK);
+  const std::string sibling_body = "[source](source.md)\n";
+  MemorySaveHandle save;
+  ASSERT_EQ(vxcore_buffer_prepare_note_link_save(
+                fixture.Context(), sibling.value, sibling_body.data(), sibling_body.size(),
+                sibling_body.data(), sibling_body.size(), "[]", "[]", &save.value),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_execute_save(save.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_complete_save(fixture.Context(), sibling.value, save.value), VXCORE_OK);
+  ASSERT_EQ(read_file_content(fixture.BodyPath()), second);
+  ASSERT_EQ(read_file_content(fixture.notebook.path + "/target.md"), sibling_body);
+  ASSERT_EQ(fixture.Bindings(), OneBinding("target.md#second", fixture.target.value));
+  ASSERT_TRUE(std::filesystem::is_empty(utf8_to_fs_path(fixture.TransferPath())));
+  return 0;
+}
+
+int test_note_link_terminal_receipt_ignores_later_paths() {
+  for (const bool read_only : {false, true}) {
+    LinkSaveFixture fixture;
+    ASSERT_EQ(fixture.Init(), 0);
+    ASSERT_EQ(fixture.Fault("cleanup"), 0);
+    ASSERT_EQ(fixture.Save("[link](target.md)", "[link](target.md)", nlohmann::json::array()), 0);
+    ASSERT_EQ(vxcore_buffer_close(fixture.Context(), fixture.buffer.value), VXCORE_OK);
+    vxcore_string_free(fixture.buffer.value);
+    fixture.buffer.value = nullptr;
+    ASSERT_EQ(vxcore_node_rename(fixture.Context(), fixture.Book(), "source.md", "renamed.md"),
+              VXCORE_OK);
+    const auto renamed = fixture.notebook.path + "/renamed.md";
+    const std::string later = "legitimate edit after a completed save\r\n";
+    create_test_file(renamed, later);
+    auto config = nlohmann::json::parse(read_file_content(fixture.ConfigPath()));
+    config["metadata"]["later"] = "retain";
+    for (auto &file : config["files"]) {
+      if (file["id"] == fixture.source.value) file["metadata"]["color"] = "green";
+    }
+    const auto config_bytes = config.dump(2);
+    create_test_file(fixture.ConfigPath(), config_bytes);
+    const auto journal_before = snapshot_attachment_test_tree(fixture.TransferPath());
+    ASSERT_FALSE(journal_before.empty());
+    ASSERT_EQ(fixture.Reopen(read_only), VXCORE_OK);
+    ASSERT_EQ(read_file_content(renamed), later);
+    ASSERT_FALSE(path_exists(fixture.BodyPath()));
+    ASSERT_EQ(read_file_content(fixture.ConfigPath()), config_bytes);
+    ASSERT_EQ(snapshot_attachment_test_tree(fixture.TransferPath()), journal_before);
+    if (read_only) ASSERT_EQ(fixture.Reopen(), VXCORE_OK);
+    ASSERT_EQ(snapshot_attachment_test_tree(fixture.TransferPath()), journal_before);
+    ASSERT_EQ(read_file_content(fixture.ConfigPath()), config_bytes);
+    ASSERT_EQ(fixture.Fault(""), 0);
+    ASSERT_EQ(fixture.SaveSibling(), 0);
+    ASSERT_TRUE(std::filesystem::is_empty(utf8_to_fs_path(fixture.TransferPath())));
+    ASSERT_EQ(read_file_content(renamed), later);
+    ASSERT_EQ(fixture.Metadata().at("color"), "green");
+    ASSERT_EQ(fixture.Bindings(), OneBinding("target.md", fixture.target.value));
+    ASSERT_EQ(
+        nlohmann::json::parse(read_file_content(fixture.ConfigPath())).at("metadata").at("later"),
+        "retain");
+  }
+  return 0;
+}
+
+int test_note_link_terminal_cleanup_refuses_unowned_artifacts() {
+  for (const bool changed_stage : {false, true}) {
+    LinkSaveFixture fixture;
+    ASSERT_EQ(fixture.Init(), 0);
+    ASSERT_EQ(fixture.Fault("cleanup"), 0);
+    const std::string body = "[link](target.md)";
+    ASSERT_EQ(fixture.Save(body, body, nlohmann::json::array()), 0);
+    const auto directory =
+        std::filesystem::directory_iterator(utf8_to_fs_path(fixture.TransferPath()))->path();
+    create_test_file(fs_path_to_utf8(directory / (changed_stage ? "body.new" : "foreign.bin")),
+                     "not owned by the completed save");
+    const auto before = snapshot_attachment_test_tree(fixture.TransferPath());
+    MemorySaveHandle blocked;
+    ASSERT_EQ(fixture.Prepare(blocked, "later", "later", fixture.Bindings()), VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_execute_save(blocked.value), VXCORE_ERR_NOTE_LINK_RECOVERY_REQUIRED);
+    ASSERT_EQ(snapshot_attachment_test_tree(fixture.TransferPath()), before);
+    ASSERT_EQ(fixture.Reopen(), VXCORE_ERR_NOTE_LINK_RECOVERY_REQUIRED);
+    ASSERT_EQ(snapshot_attachment_test_tree(fixture.TransferPath()), before);
+    ASSERT_EQ(read_file_content(fixture.BodyPath()), body);
+  }
+  return 0;
+}
+
+int test_note_link_terminal_cleanup_io_remains_deferred() {
+#ifdef _WIN32
+  LinkSaveFixture fixture;
+  ASSERT_EQ(fixture.Init(), 0);
+  ASSERT_EQ(fixture.Fault("cleanup"), 0);
+  ASSERT_EQ(fixture.Save("[link](target.md)", "[link](target.md)", nlohmann::json::array()), 0);
+  const auto directory =
+      std::filesystem::directory_iterator(utf8_to_fs_path(fixture.TransferPath()))->path();
+  const auto journal = directory / "journal.json";
+  struct JournalLock {
+    HANDLE handle;
+    ~JournalLock() {
+      if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    }
+  } lock{CreateFileW(journal.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                     OPEN_EXISTING, 0, nullptr)};
+  ASSERT_TRUE(lock.handle != INVALID_HANDLE_VALUE);
+  ASSERT_EQ(fixture.Fault(""), 0);
+  ASSERT_EQ(fixture.Save("later", "later", fixture.Bindings()), 0);
+  ASSERT_TRUE(std::filesystem::exists(journal));
+  ASSERT_EQ(fixture.Reopen(), VXCORE_OK);
+  ASSERT_TRUE(std::filesystem::exists(journal));
+  ASSERT_EQ(read_file_content(fixture.BodyPath()), "later");
+  ASSERT_TRUE(fixture.Bindings().empty());
+  ASSERT_TRUE(CloseHandle(lock.handle));
+  lock.handle = INVALID_HANDLE_VALUE;
+  ASSERT_EQ(fixture.Reopen(), VXCORE_OK);
+  ASSERT_TRUE(std::filesystem::exists(journal));
+  ASSERT_EQ(fixture.SaveSibling(), 0);
+  ASSERT_FALSE(std::filesystem::exists(journal));
+#endif
+  return 0;
+}
+
 int main() {
   BufferTestTempDirectory test_directory;
   ASSERT_TRUE(test_directory.valid());
@@ -9183,6 +9805,19 @@ int main() {
   vxcore_set_test_mode(1);
   vxcore_clear_test_directory();
 
+  RUN_TEST(test_note_link_ordinary_save_and_backup_registration);
+  RUN_TEST(test_note_link_exact_encoded_snapshot_undo_redo);
+  RUN_TEST(test_note_link_snapshot_supersession_and_single_use);
+  RUN_TEST(test_note_link_save_foreign_preconditions);
+  RUN_TEST(test_note_link_journal_failures_and_restart_recovery);
+  RUN_TEST(test_note_link_recovery_refuses_foreign_bytes);
+  RUN_TEST(test_note_link_readonly_and_real_journal_obstruction);
+  RUN_TEST(test_note_link_recovery_validates_all_journals_first);
+  RUN_TEST(test_note_link_sibling_saves_merge_latest_metadata);
+  RUN_TEST(test_note_link_terminal_cleanup_allows_later_saves);
+  RUN_TEST(test_note_link_terminal_receipt_ignores_later_paths);
+  RUN_TEST(test_note_link_terminal_cleanup_refuses_unowned_artifacts);
+  RUN_TEST(test_note_link_terminal_cleanup_io_remains_deferred);
   RUN_TEST(test_attachment_metadata_failures_preserve_bytes_and_disk_truth);
   RUN_TEST(test_reconfiguration_refuses_unregistered_index_conflicts);
 

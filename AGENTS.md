@@ -753,7 +753,7 @@ check. Coverage: `tests/test_buffer.cpp` (`test_buffer_external_change_content_a
 Cross-notebook transfer is a bundled-notebook storage mechanism exposed through the two-phase
 `vxcore_node_transfer_prepare()` / `vxcore_node_transfer_commit()` C API. Prepare enumerates and
 fingerprints one indexed file or folder, copies it into private `vx_notebook/vx_transfer/` staging,
-generates fresh destination IDs, and invokes progress/cancellation synchronously on the caller's
+preserves Move identities or generates fresh Copy identities, and invokes progress/cancellation on the caller's
 thread. Commit is callback-free, selects the final `Name (2)` collision-free name, journals
 content/metadata/assets/tag publication, emits destination facts only after the parent index commit,
 then optionally removes a Move source through a separate quarantine journal. Open-time recovery runs
@@ -765,7 +765,7 @@ context destruction discards any remaining prepared handles and their private st
 
 Permanent rules:
 
-- Every destination indexed node receives a fresh UUID. Copy resets timestamps; Move preserves them.
+- Move preserves every source file/folder UUID; Copy generates fresh UUIDs and remaps only copied-subtree link targets. Copy resets timestamps; Move preserves them.
 - Managed UUID asset directories, attachments, bundled `comments.json`, metadata, tags, child order,
   and hidden/unindexed subtree content travel. Unrelated relative links do not expand the snapshot.
 - Unsafe absolute, escaping, symlink, junction, or reparse-point assets paths fail closed.
@@ -776,6 +776,48 @@ Permanent rules:
   only after successful source removal. Do not add debounce, sync scheduling, or consumer policy.
 - vxcore must not know UI, Qt, clipboard state, open buffers, progress dialogs, application IO gates,
   or policy defaults. The embedding application owns those concerns and serializes both notebooks.
+
+Preserved-ID moves use recognized destination/source receipt states. `moveSourcePending` and
+`sourceRemovedAwaitingAck` skip both rollback and generic journal cleanup, and permit notebook
+open. UUID resolution remains pending until positive source-removal proof is durably copied to
+the destination. Missing paths are not completion proof. `moveFinalized`,
+`sourceRemovalAcknowledged`, and `moveCleanupReady` provide idempotent acknowledgment/cleanup;
+legacy fresh-ID journals retain their original recovery semantics. Durable resume descriptions
+replace dependence on an in-memory clipboard token. Source fingerprints must exclude disposable
+SQLite rows; rebuilding a cache cannot change the identity or restoration proof.
+
+### Metadata-backed note links
+
+`FileRecord.metadata.links` in `vx.json` owns the per-source `{url,targetId}` relationships;
+`file_links` is only a derived cache. Shared keys live in `notebook_json_keys.h`. Preserve
+unresolved UUIDs, unknown metadata, tags and attachments; never rebind an established URL by
+path or infer authoritative links during DB rebuild. Inventory/UUID lookup must detect ambiguity
+and incomplete metadata instead of selecting the first cache hit. Closed notebooks are not
+implicitly opened. Raw/external and protected-source content remain outside plaintext tracking.
+
+`note_links` uses the shared cmark extractor with exact raw inline/effective-reference spans.
+Reference coordinates include container prefixes and do not depend on `CMARK_OPT_SOURCE_SYNTAX`.
+Do not search destination text or guess the effective definition from equal URLs. Both cmark
+gitlinks must remain identical when these parser APIs change.
+
+`vxcore_buffer_prepare_note_link_save` captures exact encoded bytes, matching UTF-8 text, full
+draft bindings and an authoritative baseline. Execute is immutable disk work under caller IO
+exclusion; completion is owner-thread publication. Both body and `vx.json` must be durable before
+a successful receipt. The distinct `linkSave` journal kind is dispatched separately from transfer
+recovery. Merge into the latest validated config so sibling saves and unrelated metadata survive;
+reject changed source identity/bindings/body. Read guarded config/body bytes in binary mode on
+Windows: translated CRLF/Ctrl-Z bytes are not valid fingerprints. Cache failures cannot revoke an
+authoritative commit, and rebuilding must preserve `last_sync_utc`.
+
+A validated `committed` link-save journal is terminal housekeeping, not another active save.
+Notebook open validates and retains it without touching current note/config bytes; a later
+authorized writable save cleans it opportunistically. Cleanup IO failure is reported as deferred
+but cannot revoke durable success or block another save. Terminal validation must not compare
+current files to obsolete after-images, since legitimate later edits/renames are allowed.
+Unowned/malformed staging or an incomplete/conflicting prepared transaction remains fail-closed
+with `VXCORE_ERR_NOTE_LINK_RECOVERY_REQUIRED`; preserve the journal and resolve the file issue
+before guarded reopening. This is not a general retry scheduler or a change to other recovery kinds.
+
 
 ### Logging
 

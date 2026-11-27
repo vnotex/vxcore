@@ -1,15 +1,108 @@
 #include "core/content_processor/markdown_handler.h"
 
+#include <cmark.h>
+
 #include <algorithm>
+#include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
-
-#include <cmark.h>
 
 #include "utils/file_utils.h"
 
 namespace vxcore {
+
+std::vector<NoteLinkSpan> MarkdownHandler::DiscoverNoteLinks(const std::string &content) const {
+  std::vector<NoteLinkSpan> results;
+  if (content.empty()) {
+    return results;
+  }
+
+  std::unique_ptr<cmark_node, decltype(&cmark_node_free)> document(
+      cmark_parse_document(content.data(), content.size(), CMARK_OPT_DEFAULT), cmark_node_free);
+  if (!document) {
+    return results;
+  }
+
+  // cmark normalizes line endings internally. Its source columns are byte
+  // columns, so map them against the untouched snapshot, not the cleaned URL.
+  struct SourceLine {
+    size_t start;
+    size_t end;
+  };
+  std::vector<SourceLine> lines;
+  size_t start = 0;
+  for (size_t pos = 0; pos < content.size(); ++pos) {
+    if (content[pos] != '\r' && content[pos] != '\n') {
+      continue;
+    }
+    lines.push_back({start, pos});
+    if (content[pos] == '\r' && pos + 1 < content.size() && content[pos + 1] == '\n') {
+      ++pos;
+    }
+    start = pos + 1;
+  }
+  lines.push_back({start, content.size()});
+
+  const auto byte_offset = [&lines](int line, int column) -> size_t {
+    if (line <= 0 || static_cast<size_t>(line) > lines.size() || column <= 0) {
+      return std::string::npos;
+    }
+    const auto &source_line = lines[static_cast<size_t>(line) - 1];
+    const size_t offset = static_cast<size_t>(column) - 1;
+    if (offset >= source_line.end - source_line.start) {
+      return std::string::npos;
+    }
+    return source_line.start + offset;
+  };
+  const auto set_span = [&byte_offset](int start_line, int start_column, int end_line,
+                                       int end_column, size_t &from, size_t &to) {
+    const size_t first = byte_offset(start_line, start_column);
+    const size_t last = byte_offset(end_line, end_column);
+    if (first != std::string::npos && last != std::string::npos && first <= last) {
+      from = first;
+      to = last + 1;
+    }
+  };
+
+  std::unique_ptr<cmark_iter, decltype(&cmark_iter_free)> iter(cmark_iter_new(document.get()),
+                                                               cmark_iter_free);
+  cmark_event_type event;
+  while ((event = cmark_iter_next(iter.get())) != CMARK_EVENT_DONE) {
+    if (event != CMARK_EVENT_ENTER) {
+      continue;
+    }
+    cmark_node *node = cmark_iter_get_node(iter.get());
+    const auto type = cmark_node_get_type(node);
+    if (type != CMARK_NODE_LINK && type != CMARK_NODE_IMAGE) {
+      continue;
+    }
+    NoteLinkSpan link;
+    link.url = cmark_node_get_url(node);
+    link.is_image = type == CMARK_NODE_IMAGE;
+    link.line_number = cmark_node_get_start_line(node);
+    set_span(link.line_number, cmark_node_get_start_column(node), cmark_node_get_end_line(node),
+             cmark_node_get_end_column(node), link.source_start, link.source_end);
+
+    // Identity comes from the reference record chosen by CommonMark's own
+    // lookup. Never collect independent definitions or match them by URL text.
+    const int reference_line = cmark_node_get_reference_url_start_line(node);
+    link.is_reference = reference_line != 0;
+    if (link.is_reference) {
+      set_span(reference_line, cmark_node_get_reference_url_start_column(node),
+               cmark_node_get_reference_url_end_line(node),
+               cmark_node_get_reference_url_end_column(node), link.destination_start,
+               link.destination_end);
+    } else {
+      set_span(cmark_node_get_url_start_line(node), cmark_node_get_url_start_column(node),
+               cmark_node_get_url_end_line(node), cmark_node_get_url_end_column(node),
+               link.destination_start, link.destination_end);
+    }
+    results.push_back(std::move(link));
+  }
+  return results;
+}
 
 std::vector<LinkInfo> MarkdownHandler::DiscoverAssetLinks(
     const std::string &content,

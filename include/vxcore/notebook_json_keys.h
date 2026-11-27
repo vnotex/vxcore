@@ -121,6 +121,10 @@ inline constexpr const char *kJsonKeyModifiedUtc = "modifiedUtc";
 inline constexpr const char *kJsonKeyFiles = "files";
 inline constexpr const char *kJsonKeyFolders = "folders";
 inline constexpr const char *kJsonKeyAttachments = "attachments";
+// Authoritative per-source standard Markdown URL-to-UUID bindings.
+inline constexpr const char *kJsonKeyLinks = "links";
+inline constexpr const char *kJsonKeyUrl = "url";
+inline constexpr const char *kJsonKeyTargetId = "targetId";
 
 // ---------- Folder listing keys (vxcore_folder_list_children) ---------------
 // Transient per-child metadata emitted in folder listing JSON. These keys are

@@ -33,6 +33,12 @@ struct StoreFileRecord {
   std::vector<std::string> attachments;  // Basenames within the note's assets directory.
 };
 
+struct StoreNoteLink {
+  std::string source_id;
+  std::string url;
+  std::string target_id;
+};
+
 struct StoreTagRecord {
   std::string name;
   std::string parent_name;  // Parent tag name, empty for root tags
@@ -161,6 +167,12 @@ class MetadataStore {
 
   // Moves file to different folder
   virtual bool MoveFile(const std::string& file_id, const std::string& new_folder_id) = 0;
+
+  // Derived edges only. False means unavailable/invalid cache, never an empty graph.
+  virtual bool ReadNoteLinks(std::vector<StoreNoteLink> &out) {
+    out.clear();
+    return false;
+  }
 
   // --- Tag Definition Operations ---
   // Tags are defined at notebook level, stored in NotebookConfig
