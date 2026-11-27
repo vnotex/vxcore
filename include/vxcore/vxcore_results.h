@@ -119,6 +119,119 @@ typedef struct VxCoreTagList VxCoreTagList;
 typedef struct VxCoreTagFileResult VxCoreTagFileResult;
 typedef struct VxCoreTagCounts VxCoreTagCounts;
 
+typedef enum {
+  VXCORE_NOTE_LINK_UNIQUE = 0,
+  VXCORE_NOTE_LINK_UNAVAILABLE = 1,
+  VXCORE_NOTE_LINK_AMBIGUOUS = 2,
+  VXCORE_NOTE_LINK_PENDING_MOVE = 3,
+  VXCORE_NOTE_LINK_RECOVERY_ERROR = 4
+} VxCoreNoteLinkStatus;
+
+typedef struct {
+  VxCoreUtf8View url;
+  size_t source_start, source_end;
+  size_t destination_start, destination_end;  // SIZE_MAX means no editable span.
+  int32_t line_number;
+  uint8_t is_image, is_reference;
+} VxCoreNoteLinkSpanView;
+typedef struct {
+  const VxCoreNoteLinkSpanView *spans;
+  size_t count;
+} VxCoreNoteLinkParseView;
+typedef struct {
+  VxCoreUtf8View url, target_id;
+} VxCoreNoteLinkBindingView;
+typedef struct {
+  const VxCoreNoteLinkBindingView *bindings;
+  size_t count;
+} VxCoreNoteLinkBindingsView;
+typedef struct {
+  VxCoreNoteLinkStatus status;
+  VxCoreUtf8View notebook_id, path, target_id, pending_transfer_id;
+  uint8_t is_folder;
+} VxCoreNoteLinkLocationView;
+typedef struct {
+  VxCoreUtf8View source_notebook_id, source_id, source_path, url;
+  VxCoreNoteLinkLocationView target;
+} VxCoreNoteLinkEdgeView;
+typedef struct {
+  const VxCoreNoteLinkEdgeView *edges;
+  size_t count;
+} VxCoreNoteLinkQueryView;
+typedef struct {
+  VxCoreUtf8View source_id, path;
+  VxCoreError error;
+  uint8_t deferred, changed;
+  size_t unavailable_count;
+} VxCoreNoteLinkRefreshEntryView;
+typedef struct {
+  const VxCoreNoteLinkRefreshEntryView *entries;
+  size_t count;
+} VxCoreNoteLinkRefreshView;
+
+typedef struct VxCoreNoteLinkParseResult VxCoreNoteLinkParseResult;
+typedef struct VxCoreNoteLinkBindings VxCoreNoteLinkBindings;
+typedef struct VxCoreNoteLinkLocation VxCoreNoteLinkLocation;
+typedef struct VxCoreNoteLinkQueryResult VxCoreNoteLinkQueryResult;
+typedef struct VxCoreNoteLinkRefreshResult VxCoreNoteLinkRefreshResult;
+typedef struct VxCoreNoteLinkRefreshOperation *VxCoreNoteLinkRefreshHandle;
+
+VXCORE_API const VxCoreNoteLinkParseView *vxcore_note_link_parse_result_view(
+    const VxCoreNoteLinkParseResult *);
+VXCORE_API void vxcore_note_link_parse_result_free(VxCoreNoteLinkParseResult *);
+VXCORE_API const VxCoreNoteLinkBindingsView *vxcore_note_link_bindings_view(
+    const VxCoreNoteLinkBindings *);
+VXCORE_API void vxcore_note_link_bindings_free(VxCoreNoteLinkBindings *);
+VXCORE_API const VxCoreNoteLinkLocationView *vxcore_note_link_location_view(
+    const VxCoreNoteLinkLocation *);
+VXCORE_API void vxcore_note_link_location_free(VxCoreNoteLinkLocation *);
+VXCORE_API const VxCoreNoteLinkQueryView *vxcore_note_link_query_result_view(
+    const VxCoreNoteLinkQueryResult *);
+VXCORE_API void vxcore_note_link_query_result_free(VxCoreNoteLinkQueryResult *);
+VXCORE_API const VxCoreNoteLinkRefreshView *vxcore_note_link_refresh_result_view(
+    const VxCoreNoteLinkRefreshResult *);
+VXCORE_API void vxcore_note_link_refresh_result_free(VxCoreNoteLinkRefreshResult *);
+
+// Standard Markdown UTF-8 snapshot only; parsing itself never reads or writes files.
+VXCORE_API VxCoreError vxcore_note_links_parse(const char *utf8, size_t size,
+                                               VxCoreNoteLinkParseResult **out_result);
+VXCORE_API VxCoreError vxcore_note_links_get_bindings(VxCoreContextHandle context,
+                                                      const char *notebook_id, const char *path,
+                                                      const char *expected_source_id,
+                                                      VxCoreNoteLinkBindings **out_result);
+// Read-only admission binding: preserve known UUIDs, resolve only genuinely new
+// URL keys in this exact snapshot. known_bindings_json is a complete binding array.
+VXCORE_API VxCoreError vxcore_note_links_bind_snapshot(VxCoreContextHandle context,
+                                                       const char *notebook_id, const char *path,
+                                                       const char *expected_source_id,
+                                                       const char *utf8, size_t size,
+                                                       const char *known_bindings_json,
+                                                       VxCoreNoteLinkBindings **out_result);
+VXCORE_API VxCoreError vxcore_note_links_resolve(VxCoreContextHandle context, const char *target_id,
+                                                 VxCoreNoteLinkLocation **out_result);
+VXCORE_API VxCoreError vxcore_note_links_query(VxCoreContextHandle context, const char *node_id,
+                                               bool incoming,
+                                               VxCoreNoteLinkQueryResult **out_result);
+// Explicit metadata-only scan. Caller defers dirty/actively saving sources.
+VXCORE_API VxCoreError vxcore_note_links_refresh(VxCoreContextHandle context,
+                                                 const char *notebook_id,
+                                                 const char *const *deferred_source_ids,
+                                                 size_t deferred_count,
+                                                 VxCoreNoteLinkRefreshResult **out_result);
+// Prepare/complete belong to the context owner. Execute owns its immutable inputs,
+// may run on a worker under notebook IO exclusion, and never touches context caches.
+// Execute exactly once; complete before free. Never race execution with completion/free.
+VXCORE_API VxCoreError vxcore_note_links_prepare_refresh(VxCoreContextHandle context,
+                                                         const char *notebook_id,
+                                                         const char *const *deferred_source_ids,
+                                                         size_t deferred_count,
+                                                         VxCoreNoteLinkRefreshHandle *out_handle);
+VXCORE_API VxCoreError vxcore_note_links_execute_refresh(VxCoreNoteLinkRefreshHandle handle);
+VXCORE_API VxCoreError vxcore_note_links_complete_refresh(VxCoreContextHandle context,
+                                                          VxCoreNoteLinkRefreshHandle handle,
+                                                          VxCoreNoteLinkRefreshResult **out_result);
+VXCORE_API void vxcore_note_links_free_refresh(VxCoreNoteLinkRefreshHandle handle);
+
 // Each successful owning call publishes a valid result, including empty results.
 // A valid out_result is reset to NULL before work and stays NULL on every error.
 // The incoming *out_result is never freed; previous owners remain caller-owned.

@@ -7,9 +7,11 @@
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "buffer_manager.h"
+#include "bundled_folder_manager.h"
 #include "bundled_notebook.h"
 #include "config_manager.h"
 #include "core/event_manager.h"
@@ -17,10 +19,12 @@
 #include "core/folder_manager.h"
 #include "encryptionkeysource.h"
 #include "metadata_store.h"
+#include "node_transfer.h"
 #include "raw_notebook.h"
 #include "sync/sync_encryption_guard.h"
 #include "utils/file_utils.h"
 #include "utils/logger.h"
+#include "utils/string_utils.h"
 #include "utils/utils.h"
 
 namespace vxcore {
@@ -1481,26 +1485,203 @@ VxCoreError NotebookManager::ResolvePathToNotebook(const std::string &absolute_p
   return VXCORE_ERR_NOT_FOUND;
 }
 
+namespace {
+bool NoteLinkNodeExists(const Notebook &notebook, const NoteLinkNode &node) {
+  auto path = PathFromUtf8(notebook.GetRootFolder());
+  FileIdentity identity;
+  if (GetFileIdentity(path, identity) != VXCORE_OK || !identity.directory) return false;
+  for (const auto &part : PathFromUtf8(node.path)) {
+    if (part == ".") continue;
+    if (part == "..") return false;
+    path /= part;
+    if (GetFileIdentity(path, identity) != VXCORE_OK) return false;
+  }
+  return identity.directory == node.is_folder;
+}
+
+std::unordered_set<std::string> PendingMoveConflicts(const nlohmann::json &token,
+                                                     const std::vector<NoteLinkNode> &inventory) {
+  struct Paths {
+    std::string source, destination;
+    bool folder;
+  };
+  std::unordered_map<std::string, Paths> expected;
+  const auto source_notebook = token.at("sourceNotebookId").get<std::string>();
+  const auto destination_notebook = token.at("destinationNotebookId").get<std::string>();
+  const auto source = token.at("sourceRelativePath").get<std::string>();
+  const auto destination = token.at("destinationRelativePath").get<std::string>();
+  const bool folder = token.at("isFolder").get<bool>();
+  for (const auto *kind : {"files", "folders"}) {
+    for (const auto &entry : token.at(kind)) {
+      const auto relative = entry.at("relativePath").get<std::string>();
+      const auto id = entry.at("source").at(kJsonKeyId).get<std::string>();
+      const bool descendant = folder && relative != ".";
+      expected.emplace(
+          id, Paths{descendant ? CleanPath(ConcatenatePaths(source, relative)) : source,
+                    descendant ? CleanPath(ConcatenatePaths(destination, relative)) : destination,
+                    std::string(kind) == "folders"});
+    }
+  }
+  std::unordered_set<std::string> conflicts;
+  for (const auto &node : inventory) {
+    const auto paths = expected.find(node.id);
+    if (paths == expected.end()) continue;
+    if (node.is_folder != paths->second.folder ||
+        !((node.notebook_id == source_notebook && node.path == paths->second.source) ||
+          (node.notebook_id == destination_notebook && node.path == paths->second.destination)))
+      conflicts.insert(node.id);
+  }
+  return conflicts;
+}
+}  // namespace
+
+VxCoreError NotebookManager::ResolveNoteLinks(const std::vector<NoteLinkNode> &inventory,
+                                              std::map<std::string, NoteLinkLocation> &out) {
+  out.clear();
+  for (const auto &node : inventory) {
+    const auto inserted = out.emplace(node.id, NoteLinkLocation{});
+    auto &location = inserted.first->second;
+    if (!inserted.second) {
+      location = NoteLinkLocation{};
+      location.target_id = node.id;
+      location.status = NoteLinkStatus::Ambiguous;
+      continue;
+    }
+    location.target_id = node.id;
+    auto *notebook = GetNotebook(node.notebook_id);
+    if (!notebook || !NoteLinkNodeExists(*notebook, node)) continue;
+    location.status = NoteLinkStatus::Unique;
+    location.notebook_id = node.notebook_id;
+    location.path = node.path;
+    location.is_folder = node.is_folder;
+  }
+  for (auto *notebook : GetOpenBundledNotebooks()) {
+    NodeTransferPendingMoves pending;
+    const auto error = NodeTransfer::CollectPendingMoves(notebook, pending, this);
+    if (error != VXCORE_OK) {
+      out.clear();
+      return error;
+    }
+    std::vector<std::unordered_set<std::string>> conflicts;
+    conflicts.reserve(pending.resume_tokens.size());
+    for (const auto &token : pending.resume_tokens)
+      conflicts.push_back(PendingMoveConflicts(token, inventory));
+    for (const auto &entry : pending.node_token_indices) {
+      const auto &token = pending.resume_tokens.at(entry.second);
+      auto &location = out[entry.first];
+      location = NoteLinkLocation{};
+      location.target_id = entry.first;
+      location.status = conflicts.at(entry.second).count(entry.first) ? NoteLinkStatus::Ambiguous
+                                                                      : NoteLinkStatus::PendingMove;
+      location.notebook_id = token.value("destinationNotebookId", notebook->GetId());
+      location.pending_transfer_id = token.value("destinationTransferId", std::string());
+    }
+  }
+  return VXCORE_OK;
+}
+
+const std::vector<std::string> &NotebookManager::GetTextEncodings() const {
+  return config_manager_->GetConfig().search.encodings;
+}
+
+std::vector<Notebook *> NotebookManager::GetOpenBundledNotebooks() {
+  std::vector<Notebook *> result;
+  for (const auto &entry : notebooks_) {
+    if (entry.second->GetType() == NotebookType::Bundled) result.push_back(entry.second.get());
+  }
+  return result;
+}
+
+VxCoreError NotebookManager::CollectNodeInventory(std::vector<NoteLinkNode> &out_nodes) {
+  out_nodes.clear();
+  // Read fresh authoritative metadata on every operation. No lazy-cache watermark
+  // can certify an uncached identity or an externally replaced vx.json.
+  for (auto *notebook : GetOpenBundledNotebooks()) {
+    std::vector<NoteLinkNode> nodes;
+    auto *folders = dynamic_cast<BundledFolderManager *>(notebook->GetFolderManager());
+    if (!folders) return VXCORE_ERR_INVALID_STATE;
+    const auto error = folders->CollectNodeInventory(nodes);
+    if (error != VXCORE_OK) {
+      out_nodes.clear();
+      return error;
+    }
+    for (auto &node : nodes) {
+      if (node.is_folder) continue;
+      const auto name = PathFilename(node.path);
+      const auto dot = name.find_last_of('.');
+      const auto *type = config_manager_->GetConfig().file_types.GetBySuffix(
+          dot == std::string::npos ? name : name.substr(dot + 1));
+      node.is_markdown = type && ToLowerString(type->name) == "markdown";
+    }
+    out_nodes.insert(out_nodes.end(), std::make_move_iterator(nodes.begin()),
+                     std::make_move_iterator(nodes.end()));
+  }
+  return VXCORE_OK;
+}
+
+NoteLinkLocation NotebookManager::ResolveNoteLink(const std::string &node_id) {
+  std::vector<NoteLinkNode> nodes;
+  if (CollectNodeInventory(nodes) != VXCORE_OK) {
+    NoteLinkLocation result;
+    result.target_id = node_id;
+    result.status = NoteLinkStatus::RecoveryError;
+    return result;
+  }
+  return ResolveNoteLink(node_id, nodes);
+}
+
+NoteLinkLocation NotebookManager::ResolveNoteLink(const std::string &node_id,
+                                                  const std::vector<NoteLinkNode> &inventory) {
+  NoteLinkLocation result;
+  result.target_id = node_id;
+  if (node_id.empty()) return result;
+  for (auto *notebook : GetOpenBundledNotebooks()) {
+    nlohmann::json pending;
+    if (NodeTransfer::FindPendingMove(notebook, node_id, pending, this) != VXCORE_OK) {
+      result.status = NoteLinkStatus::RecoveryError;
+      return result;
+    }
+    if (pending.is_object() && !pending.empty()) {
+      if (PendingMoveConflicts(pending, inventory).count(node_id)) {
+        result.status = NoteLinkStatus::Ambiguous;
+        return result;
+      }
+      result.status = NoteLinkStatus::PendingMove;
+      result.notebook_id = pending.value("destinationNotebookId", notebook->GetId());
+      result.pending_transfer_id = pending.value("destinationTransferId", std::string());
+      return result;
+    }
+  }
+  const NoteLinkNode *candidate = nullptr;
+  for (const auto &node : inventory) {
+    if (node.id != node_id) continue;
+    if (candidate) {
+      result.status = NoteLinkStatus::Ambiguous;
+      return result;
+    }
+    candidate = &node;
+  }
+  if (!candidate) return result;
+  auto *notebook = GetNotebook(candidate->notebook_id);
+  if (!notebook || !NoteLinkNodeExists(*notebook, *candidate)) return result;
+  result.status = NoteLinkStatus::Unique;
+  result.notebook_id = candidate->notebook_id;
+  result.path = candidate->path;
+  result.is_folder = candidate->is_folder;
+  return result;
+}
+
 VxCoreError NotebookManager::ResolveNodeById(const std::string &node_id,
                                              std::string &out_notebook_id,
                                              std::string &out_relative_path) {
-  for (const auto &pair : notebooks_) {
-    auto *store = pair.second->GetMetadataStore();
-    if (!store) {
-      continue;
-    }
-
-    std::string path = store->GetNodePathById(node_id);
-    if (!path.empty()) {
-      out_notebook_id = pair.first;
-      out_relative_path = path;
-      VXCORE_LOG_DEBUG("Resolved node %s to notebook %s", node_id.c_str(), out_notebook_id.c_str());
-      return VXCORE_OK;
-    }
-  }
-
-  VXCORE_LOG_DEBUG("Node %s not found in any open notebook", node_id.c_str());
-  return VXCORE_ERR_NOT_FOUND;
+  out_notebook_id.clear();
+  out_relative_path.clear();
+  const auto location = ResolveNoteLink(node_id);
+  if (location.status == NoteLinkStatus::Unavailable) return VXCORE_ERR_NOT_FOUND;
+  if (location.status != NoteLinkStatus::Unique) return VXCORE_ERR_INVALID_STATE;
+  out_notebook_id = location.notebook_id;
+  out_relative_path = location.path;
+  return VXCORE_OK;
 }
 
 void NotebookManager::SetEventManager(EventManager *event_manager) {

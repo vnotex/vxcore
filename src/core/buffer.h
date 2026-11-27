@@ -1,6 +1,7 @@
 #ifndef VXCORE_BUFFER_H
 #define VXCORE_BUFFER_H
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -18,6 +19,8 @@ class Notebook;
 class StandardBufferProvider;
 class MemoryBufferProvider;
 class BufferSaveSnapshot;
+class NoteLinkSave;
+class NotebookManager;
 
 class BufferManager;
 
@@ -68,6 +71,10 @@ class Buffer {
   VxCoreError LoadContent(const std::string &full_path);
   VxCoreError SaveContent(const std::string &full_path);
   VxCoreError PrepareSave(std::unique_ptr<BufferSaveSnapshot> &out_snapshot);
+  VxCoreError PrepareNoteLinkSave(NotebookManager &manager, const void *body, size_t body_size,
+                                  const std::string &utf8, const nlohmann::json &draft,
+                                  const nlohmann::json &expected,
+                                  std::unique_ptr<BufferSaveSnapshot> &out_snapshot);
   VxCoreError CompleteSave(BufferSaveSnapshot &snapshot);
   const std::vector<uint8_t> &GetContent() const;
   void SetContent(const std::vector<uint8_t> &data);
@@ -80,11 +87,13 @@ class Buffer {
   std::string GetBackupFilePath();
   VxCoreError WriteBackup();
   bool HasBackup();
-  VxCoreError RecoverBackup();
+  // Linked recovery restores the draft first; BufferManager performs its paired save.
+  VxCoreError RecoverBackup(bool persist);
   void DiscardBackup();
 
  private:
   friend class BufferManager;  // Allow BufferManager to set ID during reload
+  friend class BufferSaveSnapshot;
 
   // Private setter for ID (used by BufferManager when restoring from session)
   void SetId(const std::string &id) { id_ = id; }
@@ -120,6 +129,8 @@ class Buffer {
   VxCoreBufferState state_;  // Buffer state (NORMAL, FILE_MISSING, etc.)
   nlohmann::json metadata_;
   std::vector<uint8_t> content_;  // Cached file content as raw bytes
+  std::array<uint8_t, 32> saved_body_hash_{};
+  bool has_saved_body_hash_ = false;
   int64_t last_modified_time_;    // File timestamp for change detection
   bool content_loaded_;           // True if content has been loaded from disk
   bool is_virtual_ = false;       // True if this buffer has no filesystem backing
@@ -131,23 +142,30 @@ class Buffer {
   std::string backup_file_path_;  // Cached backup file path (<full_path>.vswp)
 };
 
-// Created only by Buffer::PrepareSave. Execute never dereferences a Buffer or context.
+// Execute never dereferences a Buffer or context. Each factory has an explicit
+// capability: PrepareSave is memory-only; PrepareNoteLinkSave is bundled Markdown.
 class BufferSaveSnapshot {
  public:
+  ~BufferSaveSnapshot();
   VxCoreError Execute();
+  VxCoreError GetStatus(bool &installed, bool &body_durable, bool &metadata_durable) const;
 
  private:
   friend class Buffer;
-  enum class Stage { Prepared, Executing, Executed, Completed };
+  enum class Stage { Prepared, Executing, Executed, Completing, Completed };
   BufferSaveSnapshot(const Buffer &buffer, std::shared_ptr<IBufferProvider> provider);
+  BufferSaveSnapshot(const Buffer &buffer, std::unique_ptr<NoteLinkSave> save);
   const Buffer *const buffer_;
   const std::string buffer_id_;
   const std::shared_ptr<IBufferProvider> provider_;
+  const std::string file_path_;
+  std::unique_ptr<NoteLinkSave> link_save_;
   const std::vector<uint8_t> content_;
   const int revision_;
   const std::thread::id owner_thread_;
   std::atomic<Stage> stage_{Stage::Prepared};
   VxCoreError result_ = VXCORE_ERR_INVALID_STATE;
+  std::atomic<bool> content_installed_{false};
 };
 
 struct BufferRecord {

@@ -191,7 +191,7 @@ int test_file_copy_move_unicode_and_conflicts() {
       node_config(fixture.context, fixture.destination_id, "Nested/move.md");
   ASSERT_EQ(move_after["createdUtc"], move_before["createdUtc"]);
   ASSERT_EQ(move_after["modifiedUtc"], move_before["modifiedUtc"]);
-  ASSERT_NE(move_after["id"], move_before["id"]);
+  ASSERT_EQ(move_after["id"], move_before["id"]);
 
   vxcore_string_free(source_file_id);
   return 0;
@@ -978,6 +978,537 @@ int test_context_destruction_discards_prepared_handles() {
   return 0;
 }
 
+nlohmann::json pending_move(Fixture &fixture, const char *notebook, const std::string &id,
+                            VxCoreError &error) {
+  char *token = nullptr;
+  error = vxcore_node_transfer_get_pending(fixture.context, notebook, id.c_str(), &token);
+  nlohmann::json result;
+  if (error == VXCORE_OK && token) result = nlohmann::json::parse(token);
+  vxcore_string_free(token);
+  return result;
+}
+
+VxCoreError reopen_transfer_notebook(Fixture &fixture, bool source) {
+  char *&id = source ? fixture.source_id : fixture.destination_id;
+  const auto close_error = vxcore_notebook_close(fixture.context, id);
+  if (close_error != VXCORE_OK) return close_error;
+  vxcore_string_free(id);
+  id = nullptr;
+  return vxcore_notebook_open(
+      fixture.context, (source ? fixture.source_path : fixture.destination_path).c_str(), &id);
+}
+
+int test_folder_move_ids_and_copy_link_mapping() {
+  Fixture fixture("node_transfer_link_mapping");
+  ASSERT(fixture.valid());
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create_path(fixture.context, fixture.source_id, "Tree/Sub", &id),
+            VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, "Tree", "a.md", &id), VXCORE_OK);
+  const std::string a_id = id;
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, "Tree/Sub", "b.md", &id),
+            VXCORE_OK);
+  const std::string b_id = id;
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, ".", "external.md", &id),
+            VXCORE_OK);
+  const std::string external_id = id;
+  vxcore_string_free(id);
+  const std::string body = "[inside](Sub/b.md#anchor) [outside](../external.md)\r\n";
+  write_file(fixture.source_path + "/Tree/a.md", body);
+  write_file(fixture.source_path + "/Tree/Sub/b.md", "[back](../a.md)\n");
+  const auto metadata = nlohmann::json{
+      {"color", "blue"},
+      {"links", nlohmann::json::array({{{"url", "Sub/b.md#anchor"}, {"targetId", b_id}},
+                                       {{"url", "../external.md"}, {"targetId", external_id}}})}};
+  ASSERT_EQ(vxcore_node_update_metadata(fixture.context, fixture.source_id, "Tree/a.md",
+                                        metadata.dump().c_str()),
+            VXCORE_OK);
+  const auto root_before = node_config(fixture.context, fixture.source_id, "Tree");
+  const auto sub_before = node_config(fixture.context, fixture.source_id, "Tree/Sub");
+  const auto copied = transfer(fixture, "Tree", ".", kCopyOptions);
+  ASSERT_EQ(copied["status"], "copied");
+  const auto copied_a = node_config(fixture.context, fixture.destination_id, "Tree/a.md");
+  const auto copied_b = node_config(fixture.context, fixture.destination_id, "Tree/Sub/b.md");
+  ASSERT_NE(copied_a["id"], a_id);
+  ASSERT_NE(copied_b["id"], b_id);
+  ASSERT_EQ(copied_a["metadata"]["links"][0]["targetId"], copied_b["id"]);
+  ASSERT_EQ(copied_a["metadata"]["links"][1]["targetId"], external_id);
+  ASSERT_EQ(copied_a["metadata"]["color"], "blue");
+  ASSERT_EQ(read_file_bytes(fixture.destination_path + "/Tree/a.md"), body);
+  const auto moved = transfer(fixture, "Tree", ".", kMoveOptions);
+  if (moved.value("status", std::string()) != "moved") {
+    const char *message = nullptr;
+    vxcore_context_get_last_error(fixture.context, &message);
+    std::cerr << "Folder move result: " << moved.dump(2)
+              << "\nCore error: " << (message ? message : "") << std::endl;
+  }
+  ASSERT_EQ(moved["status"], "moved");
+  ASSERT_EQ(moved["destinationRelativePath"], "Tree (2)");
+  ASSERT_EQ(node_config(fixture.context, fixture.destination_id, "Tree (2)")["id"],
+            root_before["id"]);
+  ASSERT_EQ(node_config(fixture.context, fixture.destination_id, "Tree (2)/Sub")["id"],
+            sub_before["id"]);
+  ASSERT_EQ(node_config(fixture.context, fixture.destination_id, "Tree (2)/a.md")["id"], a_id);
+  ASSERT_EQ(node_config(fixture.context, fixture.destination_id, "Tree (2)/Sub/b.md")["id"], b_id);
+  ASSERT_EQ(node_config(fixture.context, fixture.destination_id, "Tree (2)/a.md")["metadata"],
+            metadata);
+  ASSERT_EQ(read_file_bytes(fixture.destination_path + "/Tree (2)/a.md"), body);
+  ASSERT_FALSE(path_exists(fixture.source_path + "/Tree"));
+  ASSERT_EQ(vxcore_folder_create_path(fixture.context, fixture.destination_id, "Other", &id),
+            VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_node_move(fixture.context, fixture.destination_id, "Tree (2)", "Other"),
+            VXCORE_OK);
+  ASSERT_EQ(node_config(fixture.context, fixture.destination_id, "Other/Tree (2)/Sub/b.md")["id"],
+            b_id);
+  ASSERT_EQ(read_file_bytes(fixture.destination_path + "/Other/Tree (2)/a.md"), body);
+  return 0;
+}
+
+int test_authoritative_uuid_collisions_preflight_and_commit() {
+  for (bool after_prepare : {false, true}) {
+    Fixture fixture(after_prepare ? "node_transfer_commit_uuid_collision"
+                                  : "node_transfer_uuid_collision");
+    ASSERT(fixture.valid());
+    char *id = nullptr;
+    ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, ".", "note.md", &id),
+              VXCORE_OK);
+    const std::string source_id = id;
+    vxcore_string_free(id);
+    write_file(fixture.source_path + "/note.md", "source\n");
+    ASSERT_EQ(vxcore_folder_create_path(fixture.context, fixture.destination_id, "Uncached", &id),
+              VXCORE_OK);
+    vxcore_string_free(id);
+    VxCoreNodeTransferHandle handle = nullptr;
+    if (after_prepare) {
+      ASSERT_EQ(vxcore_node_transfer_prepare(fixture.context, fixture.source_id, "note.md",
+                                             fixture.destination_id, ".", kMoveOptions, nullptr,
+                                             nullptr, &handle),
+                VXCORE_OK);
+    }
+    const auto config_path = fixture.destination_path + "/vx_notebook/contents/Uncached/vx.json";
+    auto config = nlohmann::json::parse(read_file_bytes(config_path));
+    config["id"] = source_id;  // Cross-type collision absent from the stale SQLite/cache inventory.
+    write_file(config_path, config.dump(2));
+    if (after_prepare) {
+      char *result = nullptr;
+      ASSERT_EQ(vxcore_node_transfer_commit(fixture.context, handle, &result),
+                VXCORE_ERR_ALREADY_EXISTS);
+      ASSERT_NULL(result);
+    } else {
+      ASSERT_EQ(vxcore_node_transfer_prepare(fixture.context, fixture.source_id, "note.md",
+                                             fixture.destination_id, ".", kMoveOptions, nullptr,
+                                             nullptr, &handle),
+                VXCORE_ERR_ALREADY_EXISTS);
+      ASSERT_NULL(handle);
+    }
+    ASSERT_EQ(read_file_bytes(fixture.source_path + "/note.md"), "source\n");
+    ASSERT_FALSE(path_exists(fixture.destination_path + "/note.md"));
+  }
+  return 0;
+}
+
+int check_move_resolution(Fixture &fixture, const std::string &id, VxCoreNoteLinkStatus expected) {
+  VxCoreNoteLinkLocation *location = nullptr;
+  ASSERT_EQ(vxcore_note_links_resolve(fixture.context, id.c_str(), &location), VXCORE_OK);
+  ASSERT_NOT_NULL(location);
+  const auto *view = vxcore_note_link_location_view(location);
+  const auto status = view->status;
+  const auto pending_size = view->pending_transfer_id.size;
+  const std::string notebook = view->notebook_id.size
+                                   ? std::string(view->notebook_id.data, view->notebook_id.size)
+                                   : std::string();
+  vxcore_note_link_location_free(location);
+  ASSERT_EQ(status, expected);
+  if (expected == VXCORE_NOTE_LINK_PENDING_MOVE) ASSERT(pending_size > 0);
+  if (expected == VXCORE_NOTE_LINK_UNIQUE) ASSERT_EQ(notebook, std::string(fixture.destination_id));
+  if (expected == VXCORE_NOTE_LINK_PENDING_MOVE || expected == VXCORE_NOTE_LINK_AMBIGUOUS) {
+    char *resolved_notebook = nullptr, *resolved_path = nullptr;
+    ASSERT_NE(
+        vxcore_node_resolve_by_id(fixture.context, id.c_str(), &resolved_notebook, &resolved_path),
+        VXCORE_OK);
+    ASSERT_NULL(resolved_notebook);
+    ASSERT_NULL(resolved_path);
+  }
+  return 0;
+}
+
+int test_pending_destination_restart_without_clipboard() {
+  for (const auto &fault : {"sourceRemoval", "commitJournal"}) {
+    Fixture fixture(std::string("node_transfer_pending_restart_") + fault);
+    ASSERT(fixture.valid());
+    char *id = nullptr;
+    ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, ".", "note.md", &id),
+              VXCORE_OK);
+    const std::string node_id = id;
+    vxcore_string_free(id);
+    write_file(fixture.source_path + "/note.md", "stable\n");
+    auto options = nlohmann::json::parse(kMoveOptions);
+    options["testFault"] = fault;
+    const auto moved = transfer(fixture, "note.md", ".", options.dump().c_str());
+    ASSERT(moved.contains("resumeToken"));
+    ASSERT_EQ(check_move_resolution(fixture, node_id, VXCORE_NOTE_LINK_PENDING_MOVE), 0);
+    const auto journal_path = fixture.destination_path + "/vx_notebook/vx_transfer/" +
+                              moved["resumeToken"]["destinationTransferId"].get<std::string>() +
+                              "/journal.json";
+    ASSERT_EQ(vxcore_notebook_close(fixture.context, fixture.source_id), VXCORE_OK);
+    ASSERT_EQ(reopen_transfer_notebook(fixture, false), VXCORE_OK);
+    ASSERT(path_exists(journal_path));
+    ASSERT_EQ(nlohmann::json::parse(read_file_bytes(journal_path))["phase"], "moveSourcePending");
+    ASSERT_EQ(check_move_resolution(fixture, node_id, VXCORE_NOTE_LINK_PENDING_MOVE), 0);
+    VxCoreError error;
+    const auto token = pending_move(fixture, fixture.destination_id, node_id, error);
+    ASSERT_EQ(error, VXCORE_OK);
+    ASSERT_EQ(token, moved["resumeToken"]);
+    char *result = nullptr;
+    ASSERT_EQ(vxcore_node_finalize_transfer_move(fixture.context, token.dump().c_str(), &result),
+              VXCORE_ERR_NOT_FOUND);
+    ASSERT_NULL(result);
+    vxcore_string_free(fixture.source_id);
+    fixture.source_id = nullptr;
+    ASSERT_EQ(
+        vxcore_notebook_open(fixture.context, fixture.source_path.c_str(), &fixture.source_id),
+        VXCORE_OK);
+    ASSERT_EQ(check_move_resolution(fixture, node_id, VXCORE_NOTE_LINK_PENDING_MOVE), 0);
+    ASSERT_EQ(vxcore_node_finalize_transfer_move(fixture.context, token.dump().c_str(), &result),
+              VXCORE_OK);
+    vxcore_string_free(result);
+    ASSERT_FALSE(path_exists(fixture.source_path + "/note.md"));
+    ASSERT_EQ(node_config(fixture.context, fixture.destination_id, "note.md")["id"], node_id);
+    ASSERT_EQ(check_move_resolution(fixture, node_id, VXCORE_NOTE_LINK_UNIQUE), 0);
+    ASSERT_FALSE(path_exists(journal_path));
+    ASSERT_FALSE(path_exists(fixture.destination_path + "/note (2).md"));
+  }
+  return 0;
+}
+
+int test_pending_folder_root_and_descendants_survive_restart() {
+  Fixture fixture("node_transfer_pending_folder_root");
+  ASSERT(fixture.valid());
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create_path(fixture.context, fixture.source_id, "Tree/Sub", &id),
+            VXCORE_OK);
+  const std::string sub_id = id;
+  vxcore_string_free(id);
+  const std::string root_id = node_config(fixture.context, fixture.source_id, "Tree")["id"];
+  ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, "Tree/Sub", "note.md", &id),
+            VXCORE_OK);
+  const std::string file_id = id;
+  vxcore_string_free(id);
+  const std::string body = "[ordinary](../../external.md#part)\n";
+  write_file(fixture.source_path + "/Tree/Sub/note.md", body);
+  ASSERT_EQ(vxcore_folder_create_path(fixture.context, fixture.destination_id, "Tree", &id),
+            VXCORE_OK);
+  vxcore_string_free(id);
+  const std::string source_config =
+      read_file_bytes(fixture.source_path + "/vx_notebook/contents/vx.json");
+  const std::string tree_config =
+      read_file_bytes(fixture.source_path + "/vx_notebook/contents/Tree/vx.json");
+  const std::string sub_config =
+      read_file_bytes(fixture.source_path + "/vx_notebook/contents/Tree/Sub/vx.json");
+  const auto moved = transfer(fixture, "Tree", ".", kMoveSourceRemovalFaultOptions);
+  if (moved.value("status", std::string()) != "copiedSourceRetained") {
+    const char *message = nullptr;
+    vxcore_context_get_last_error(fixture.context, &message);
+    std::cerr << "Folder rollback result: " << moved.dump(2)
+              << "\nCore error: " << (message ? message : "") << std::endl;
+  }
+  ASSERT_EQ(moved["status"], "copiedSourceRetained");
+  ASSERT_EQ(moved["destinationRelativePath"], "Tree (2)");
+  ASSERT_EQ(read_file_bytes(fixture.source_path + "/Tree/Sub/note.md"), body);
+  ASSERT_EQ(read_file_bytes(fixture.source_path + "/vx_notebook/contents/vx.json"), source_config);
+  ASSERT_EQ(read_file_bytes(fixture.source_path + "/vx_notebook/contents/Tree/vx.json"),
+            tree_config);
+  ASSERT_EQ(read_file_bytes(fixture.source_path + "/vx_notebook/contents/Tree/Sub/vx.json"),
+            sub_config);
+  for (const auto &node_id : {root_id, sub_id, file_id}) {
+    ASSERT_EQ(check_move_resolution(fixture, node_id, VXCORE_NOTE_LINK_PENDING_MOVE), 0);
+  }
+  ASSERT_EQ(vxcore_notebook_close(fixture.context, fixture.source_id), VXCORE_OK);
+  ASSERT_EQ(reopen_transfer_notebook(fixture, false), VXCORE_OK);
+  VxCoreError error;
+  const auto token = pending_move(fixture, fixture.destination_id, root_id, error);
+  ASSERT_EQ(error, VXCORE_OK);
+  ASSERT_EQ(token, moved["resumeToken"]);
+  vxcore_string_free(fixture.source_id);
+  fixture.source_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_open(fixture.context, fixture.source_path.c_str(), &fixture.source_id),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_notebook_rebuild_cache(fixture.context, fixture.source_id), VXCORE_OK);
+  ASSERT_EQ(read_file_bytes(fixture.source_path + "/vx_notebook/contents/vx.json"), source_config);
+  ASSERT_EQ(read_file_bytes(fixture.source_path + "/vx_notebook/contents/Tree/vx.json"),
+            tree_config);
+  ASSERT_EQ(read_file_bytes(fixture.source_path + "/vx_notebook/contents/Tree/Sub/vx.json"),
+            sub_config);
+  char *result = nullptr;
+  ASSERT_EQ(vxcore_node_finalize_transfer_move(fixture.context, token.dump().c_str(), &result),
+            VXCORE_OK);
+  vxcore_string_free(result);
+  for (const auto &node_id : {root_id, sub_id, file_id}) {
+    ASSERT_EQ(check_move_resolution(fixture, node_id, VXCORE_NOTE_LINK_UNIQUE), 0);
+  }
+  ASSERT_FALSE(path_exists(fixture.source_path + "/Tree"));
+  ASSERT_EQ(read_file_bytes(fixture.destination_path + "/Tree (2)/Sub/note.md"), body);
+  ASSERT_FALSE(path_exists(fixture.destination_path + "/Tree (3)"));
+  return 0;
+}
+
+int test_positive_receipts_survive_each_recovery_dispatch() {
+  for (const auto &fault : {"sourceReceipt", "moveAck", "moveCleanup"}) {
+    Fixture fixture(std::string("node_transfer_receipt_") + fault);
+    ASSERT(fixture.valid());
+    char *id = nullptr;
+    ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, ".", "note.md", &id),
+              VXCORE_OK);
+    const std::string node_id = id;
+    vxcore_string_free(id);
+    write_file(fixture.source_path + "/note.md", "receipt bytes\n");
+    auto options = nlohmann::json::parse(kMoveOptions);
+    options["testFault"] = fault;
+    const auto moved = transfer(fixture, "note.md", ".", options.dump().c_str());
+    ASSERT_EQ(moved["status"], "moveRecoveryRequired");
+    const auto token = moved["resumeToken"];
+    const auto source_journal = fixture.source_path + "/vx_notebook/vx_transfer/" +
+                                token["sourceRecoveryId"].get<std::string>() + "/journal.json";
+    const auto destination_journal = fixture.destination_path + "/vx_notebook/vx_transfer/" +
+                                     token["destinationTransferId"].get<std::string>() +
+                                     "/journal.json";
+    ASSERT_FALSE(path_exists(fixture.source_path + "/note.md"));
+    const auto expected_status = std::string(fault) == "sourceReceipt"
+                                     ? VXCORE_NOTE_LINK_PENDING_MOVE
+                                     : VXCORE_NOTE_LINK_UNIQUE;
+    ASSERT_EQ(check_move_resolution(fixture, node_id, expected_status), 0);
+    const bool cleanup_ready = std::string(fault) == "moveCleanup";
+    ASSERT_EQ(nlohmann::json::parse(read_file_bytes(source_journal))["phase"],
+              cleanup_ready ? "sourceRemovalAcknowledged" : "sourceRemovedAwaitingAck");
+    ASSERT_EQ(reopen_transfer_notebook(fixture, true), VXCORE_OK);
+    ASSERT_EQ(path_exists(source_journal), !cleanup_ready);
+    ASSERT_FALSE(path_exists(fixture.source_path + "/note.md"));
+    ASSERT_EQ(check_move_resolution(fixture, node_id, expected_status), 0);
+    ASSERT_EQ(vxcore_notebook_close(fixture.context, fixture.source_id), VXCORE_OK);
+    ASSERT_EQ(reopen_transfer_notebook(fixture, false), VXCORE_OK);
+    ASSERT_EQ(path_exists(destination_journal), !cleanup_ready);
+    ASSERT_EQ(node_config(fixture.context, fixture.destination_id, "note.md")["id"], node_id);
+    ASSERT_EQ(check_move_resolution(fixture, node_id, expected_status), 0);
+    if (cleanup_ready) continue;
+    ASSERT_EQ(nlohmann::json::parse(read_file_bytes(destination_journal))["phase"],
+              std::string(fault) == "moveAck" ? "moveFinalized" : "moveSourcePending");
+    if (std::string(fault) == "moveAck") {
+      char *local_result = nullptr;
+      ASSERT_EQ(
+          vxcore_node_finalize_transfer_move(fixture.context, token.dump().c_str(), &local_result),
+          VXCORE_OK);
+      vxcore_string_free(local_result);
+      ASSERT(path_exists(destination_journal));  // Closed peer cannot consume the local receipt.
+    }
+    vxcore_string_free(fixture.source_id);
+    fixture.source_id = nullptr;
+    ASSERT_EQ(
+        vxcore_notebook_open(fixture.context, fixture.source_path.c_str(), &fixture.source_id),
+        VXCORE_OK);
+    ASSERT(path_exists(source_journal));
+    ASSERT_EQ(check_move_resolution(fixture, node_id, expected_status), 0);
+    char *result = nullptr;
+    ASSERT_EQ(vxcore_node_finalize_transfer_move(fixture.context, token.dump().c_str(), &result),
+              VXCORE_OK);
+    vxcore_string_free(result);
+    ASSERT_FALSE(path_exists(source_journal));
+    ASSERT_FALSE(path_exists(destination_journal));
+    ASSERT_EQ(read_file_bytes(fixture.destination_path + "/note.md"), "receipt bytes\n");
+    ASSERT_EQ(check_move_resolution(fixture, node_id, VXCORE_NOTE_LINK_UNIQUE), 0);
+  }
+  return 0;
+}
+
+int test_missing_source_is_not_move_success_and_changed_destination_is_safe() {
+  for (bool remove_source : {false, true}) {
+    Fixture fixture(remove_source ? "node_transfer_missing_receipt"
+                                  : "node_transfer_changed_destination");
+    ASSERT(fixture.valid());
+    char *id = nullptr;
+    ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, ".", "note.md", &id),
+              VXCORE_OK);
+    vxcore_string_free(id);
+    write_file(fixture.source_path + "/note.md", "source\n");
+    const auto moved = transfer(fixture, "note.md", ".", kMoveSourceRemovalFaultOptions);
+    ASSERT_EQ(moved["status"], "copiedSourceRetained");
+    if (remove_source) {
+      ASSERT_EQ(vxcore_node_delete(fixture.context, fixture.source_id, "note.md"), VXCORE_OK);
+    } else {
+      write_file(fixture.destination_path + "/note.md", "user modified destination\n");
+    }
+    char *result = nullptr;
+    ASSERT_NE(vxcore_node_finalize_transfer_move(fixture.context,
+                                                 moved["resumeToken"].dump().c_str(), &result),
+              VXCORE_OK);
+    ASSERT_NULL(result);
+    ASSERT_EQ(read_file_bytes(fixture.destination_path + "/note.md"),
+              remove_source ? "source\n" : "user modified destination\n");
+    if (!remove_source) ASSERT_EQ(read_file_bytes(fixture.source_path + "/note.md"), "source\n");
+  }
+  return 0;
+}
+
+int test_encrypted_move_keeps_uuid_body_and_plaintext_assets() {
+  Fixture fixture("node_transfer_encrypted_identity");
+  ASSERT(fixture.valid());
+  for (const char *notebook : {fixture.source_id, fixture.destination_id}) {
+    VxCoreEncryptionSetupHandle setup = nullptr;
+    ASSERT_EQ(
+        vxcore_encryption_prepare_notebook(fixture.context, notebook, nullptr, "test", 4, &setup),
+        VXCORE_OK);
+    ASSERT_EQ(vxcore_encryption_commit_notebook(fixture.context, setup), VXCORE_OK);
+  }
+  const std::string body = "[ordinary](../other.md#part)\nsecret body\n";
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_encryption_create_note(fixture.context, fixture.source_id, ".", "secret.md",
+                                          "markdown", body.data(), body.size(), &id),
+            VXCORE_OK);
+  const std::string node_id = id;
+  vxcore_string_free(id);
+  create_directory(fixture.source_path + "/vx_assets/" + node_id);
+  write_file(fixture.source_path + "/vx_assets/" + node_id + "/asset.bin", "asset");
+  auto options = nlohmann::json::parse(kMoveOptions);
+  options["testFault"] = "sourceReceipt";
+  const auto moved = transfer(fixture, "secret.md.vne", ".", options.dump().c_str());
+  ASSERT_EQ(moved["status"], "moveRecoveryRequired");
+  ASSERT_EQ(reopen_transfer_notebook(fixture, true), VXCORE_OK);
+  ASSERT_EQ(reopen_transfer_notebook(fixture, false), VXCORE_OK);
+  char *finalized = nullptr;
+  ASSERT_EQ(vxcore_node_finalize_transfer_move(fixture.context, moved["resumeToken"].dump().c_str(),
+                                               &finalized),
+            VXCORE_OK);
+  vxcore_string_free(finalized);
+  ASSERT_EQ(vxcore_encryption_unlock_note(fixture.context, fixture.destination_id, "secret.md.vne",
+                                          "test", 4),
+            VXCORE_OK);
+  ASSERT_EQ(moved["destinationNodeId"], node_id);
+  ASSERT_FALSE(path_exists(fixture.source_path + "/secret.md.vne"));
+  ASSERT_EQ(read_file_bytes(fixture.destination_path + "/vx_assets/" + node_id + "/asset.bin"),
+            "asset");
+  ASSERT(read_file_bytes(fixture.destination_path + "/secret.md.vne").find("secret body") ==
+         std::string::npos);
+  ASSERT_EQ(vxcore_buffer_open(fixture.context, fixture.destination_id, "secret.md.vne", &id),
+            VXCORE_OK);
+  const void *bytes = nullptr;
+  size_t size = 0;
+  ASSERT_EQ(vxcore_buffer_get_content_raw(fixture.context, id, &bytes, &size), VXCORE_OK);
+  ASSERT_EQ(std::string(static_cast<const char *>(bytes), size), body);
+  ASSERT_EQ(vxcore_buffer_close(fixture.context, id), VXCORE_OK);
+  vxcore_string_free(id);
+  return 0;
+}
+
+int test_incomplete_source_receipt_is_completed_not_restored() {
+  Fixture fixture("node_transfer_receipt_publication_interrupted");
+  ASSERT(fixture.valid());
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, ".", "note.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  write_file(fixture.source_path + "/note.md", "receipt gap\n");
+  auto options = nlohmann::json::parse(kMoveOptions);
+  options["testFault"] = "sourceReceipt";
+  const auto moved = transfer(fixture, "note.md", ".", options.dump().c_str());
+  const auto token = moved["resumeToken"];
+  const auto path = fixture.source_path + "/vx_notebook/vx_transfer/" +
+                    token["sourceRecoveryId"].get<std::string>() + "/journal.json";
+  auto journal = nlohmann::json::parse(read_file_bytes(path));
+  journal["phase"] = "quarantined";
+  journal.erase("sourceRemovalReceipt");
+  write_file(path, journal.dump(2));  // Crash after parent publication, before receipt advancement.
+  ASSERT_EQ(reopen_transfer_notebook(fixture, true), VXCORE_OK);
+  ASSERT_FALSE(path_exists(fixture.source_path + "/note.md"));
+  ASSERT_EQ(nlohmann::json::parse(read_file_bytes(path))["phase"], "sourceRemovedAwaitingAck");
+  ASSERT_EQ(reopen_transfer_notebook(fixture, true), VXCORE_OK);
+  ASSERT(path_exists(path));
+  char *result = nullptr;
+  ASSERT_EQ(vxcore_node_finalize_transfer_move(fixture.context, token.dump().c_str(), &result),
+            VXCORE_OK);
+  vxcore_string_free(result);
+  ASSERT_FALSE(path_exists(path));
+  return 0;
+}
+
+int test_invalid_receipt_and_modified_rollback_tree_fail_closed() {
+  for (bool corrupt_receipt : {false, true}) {
+    Fixture fixture(corrupt_receipt ? "node_transfer_corrupt_receipt"
+                                    : "node_transfer_rollback_wrong_tree");
+    ASSERT(fixture.valid());
+    char *id = nullptr;
+    ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, ".", "note.md", &id),
+              VXCORE_OK);
+    vxcore_string_free(id);
+    write_file(fixture.source_path + "/note.md", "source bytes\n");
+    auto options = nlohmann::json::parse(kMoveOptions);
+    options["testFault"] = corrupt_receipt ? "sourceReceipt" : "sourceRemoval";
+    const auto moved = transfer(fixture, "note.md", ".", options.dump().c_str());
+    const auto token = moved["resumeToken"];
+    const auto root = corrupt_receipt ? fixture.source_path : fixture.destination_path;
+    const auto transaction =
+        token[corrupt_receipt ? "sourceRecoveryId" : "destinationTransferId"].get<std::string>();
+    const auto path = root + "/vx_notebook/vx_transfer/" + transaction + "/journal.json";
+    auto journal = nlohmann::json::parse(read_file_bytes(path));
+    if (corrupt_receipt) {
+      journal["sourceRemovalReceipt"]["receiptId"] = "different-transaction";
+    } else {
+      journal["phase"] = "published";
+      write_file(root + "/vx_notebook/contents/vx.json",
+                 journal["parentConfigBytes"].get<std::string>());
+      write_file(root + "/note.md", "unrelated replacement bytes\n");
+    }
+    write_file(path, journal.dump(2));
+    ASSERT_EQ(reopen_transfer_notebook(fixture, corrupt_receipt), VXCORE_ERR_INVALID_STATE);
+    ASSERT(path_exists(path));
+    if (corrupt_receipt) {
+      ASSERT_EQ(
+          read_file_bytes(root + "/vx_notebook/vx_transfer/" + transaction + "/quarantine/content"),
+          "source bytes\n");
+      ASSERT_EQ(read_file_bytes(fixture.destination_path + "/note.md"), "source bytes\n");
+    } else {
+      ASSERT_EQ(read_file_bytes(root + "/note.md"), "unrelated replacement bytes\n");
+      ASSERT_EQ(read_file_bytes(fixture.source_path + "/note.md"), "source bytes\n");
+    }
+  }
+  return 0;
+}
+
+int test_unrelated_third_clone_is_not_hidden_by_pending_move() {
+  Fixture fixture("node_transfer_pending_third_clone");
+  ASSERT(fixture.valid());
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, ".", "note.md", &id), VXCORE_OK);
+  const std::string node_id = id;
+  vxcore_string_free(id);
+  write_file(fixture.source_path + "/note.md", "original\n");
+  const auto moved = transfer(fixture, "note.md", ".", kMoveSourceRemovalFaultOptions);
+  ASSERT_EQ(moved["status"], "copiedSourceRetained");
+  ASSERT_EQ(check_move_resolution(fixture, node_id, VXCORE_NOTE_LINK_PENDING_MOVE), 0);
+  const auto clone_root = fixture.source_path + "/unindexed-clone-notebook";
+  char *clone_notebook = nullptr;
+  ASSERT_EQ(
+      vxcore_notebook_create(fixture.context, clone_root.c_str(), "{\"name\":\"Unrelated clone\"}",
+                             VXCORE_NOTEBOOK_BUNDLED, &clone_notebook),
+      VXCORE_OK);
+  ASSERT_EQ(vxcore_file_create(fixture.context, clone_notebook, ".", "clone.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  write_file(clone_root + "/clone.md", "unrelated clone\n");
+  const auto config_path = clone_root + "/vx_notebook/contents/vx.json";
+  auto config = nlohmann::json::parse(read_file_bytes(config_path));
+  config["files"][0]["id"] = node_id;
+  write_file(config_path, config.dump(2));
+  ASSERT_EQ(check_move_resolution(fixture, node_id, VXCORE_NOTE_LINK_AMBIGUOUS), 0);
+  ASSERT_EQ(read_file_bytes(fixture.source_path + "/note.md"), "original\n");
+  ASSERT_EQ(read_file_bytes(fixture.destination_path + "/note.md"), "original\n");
+  ASSERT_EQ(read_file_bytes(clone_root + "/clone.md"), "unrelated clone\n");
+  ASSERT_EQ(vxcore_notebook_close(fixture.context, clone_notebook), VXCORE_OK);
+  vxcore_string_free(clone_notebook);
+  ASSERT_EQ(check_move_resolution(fixture, node_id, VXCORE_NOTE_LINK_PENDING_MOVE), 0);
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -998,6 +1529,16 @@ int main() {
   RUN_TEST(test_recovery_fail_closed_and_committed_cleanup);
   RUN_TEST(test_recovery_rejects_malicious_paths_without_mutation);
   RUN_TEST(test_context_destruction_discards_prepared_handles);
+  RUN_TEST(test_folder_move_ids_and_copy_link_mapping);
+  RUN_TEST(test_authoritative_uuid_collisions_preflight_and_commit);
+  RUN_TEST(test_pending_destination_restart_without_clipboard);
+  RUN_TEST(test_pending_folder_root_and_descendants_survive_restart);
+  RUN_TEST(test_positive_receipts_survive_each_recovery_dispatch);
+  RUN_TEST(test_missing_source_is_not_move_success_and_changed_destination_is_safe);
+  RUN_TEST(test_encrypted_move_keeps_uuid_body_and_plaintext_assets);
+  RUN_TEST(test_incomplete_source_receipt_is_completed_not_restored);
+  RUN_TEST(test_invalid_receipt_and_modified_rollback_tree_fail_closed);
+  RUN_TEST(test_unrelated_third_clone_is_not_hidden_by_pending_move);
   std::cout << "All node transfer tests passed!" << std::endl;
   return 0;
 }

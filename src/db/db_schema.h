@@ -79,6 +79,18 @@ CREATE TABLE IF NOT EXISTS file_tags (
 CREATE INDEX IF NOT EXISTS idx_file_tags_tag ON file_tags(tag_id);
 )";
 
+// Derived from FileRecord.metadata.links only. Targets may be in another notebook.
+inline constexpr const char *kCreateFileLinksTable = R"(
+CREATE TABLE IF NOT EXISTS file_links (
+  source_file_uuid TEXT NOT NULL,
+  url TEXT NOT NULL,
+  target_uuid TEXT NOT NULL,
+  PRIMARY KEY (source_file_uuid, url),
+  FOREIGN KEY (source_file_uuid) REFERENCES files(uuid) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_file_links_target ON file_links(target_uuid);
+)";
+
 // Notebook metadata: key-value store for notebook-level metadata
 inline constexpr const char* kCreateNotebookMetadataTable = R"(
 CREATE TABLE IF NOT EXISTS notebook_metadata (
@@ -96,7 +108,8 @@ CREATE TABLE IF NOT EXISTS schema_version (
 
 // Table names in reverse dependency order (safe for dropping)
 // When adding a new table, add it to this array in the appropriate position
-inline constexpr const char* kTableNames[] = {
+inline constexpr const char *kTableNames[] = {
+    "file_links",         // Depends on files, never on target UUIDs
     "file_tags",          // Many-to-many relationship (depends on files, tags)
     "files",              // Depends on folders
     "tags",               // Independent
@@ -109,7 +122,8 @@ inline constexpr const char* kTableNames[] = {
 inline const std::string GetInitializationScript() {
   return std::string(kCreateFoldersTable) + "\n" + std::string(kCreateFilesTable) + "\n" +
          std::string(kCreateTagsTable) + "\n" + std::string(kCreateFileTagsTable) + "\n" +
-         std::string(kCreateNotebookMetadataTable) + "\n" + std::string(kCreateSchemaVersionTable);
+         std::string(kCreateFileLinksTable) + "\n" + std::string(kCreateNotebookMetadataTable) +
+         "\n" + std::string(kCreateSchemaVersionTable);
 }
 
 // Generate DROP TABLE statements for all tables

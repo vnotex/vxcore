@@ -7,6 +7,9 @@ namespace vxcore {
 
 class MarkdownHandler : public IFileTypeHandler {
  public:
+  // Includes resolved standard links and images, without graph URL filtering.
+  std::vector<NoteLinkSpan> DiscoverNoteLinks(const std::string &content) const;
+
   std::vector<LinkInfo> DiscoverAssetLinks(
       const std::string &content,
       const std::string &assets_folder_prefix) const override;

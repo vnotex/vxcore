@@ -4,8 +4,10 @@
 
 #include <chrono>
 #include <nlohmann/json.hpp>
+#include <utility>
 
 #include "core/folder.h"
+#include "core/note_links.h"
 #include "tag_db.h"
 
 namespace vxcore {
@@ -794,6 +796,83 @@ std::vector<DbFileRecord> FileDb::ListFiles(int64_t folder_id) {
 
   sqlite3_finalize(stmt);
   return files;
+}
+
+bool FileDb::UpdateFileMetadata(int64_t file_id, const std::string &name, int64_t modified_utc,
+                                const std::string &metadata) {
+  sqlite3_stmt *statement = nullptr;
+  if (sqlite3_prepare_v2(db_, "UPDATE files SET name=?,modified_utc=?,metadata=? WHERE id=?", -1,
+                         &statement, nullptr) != SQLITE_OK)
+    return false;
+  const bool ok =
+      sqlite3_bind_text(statement, 1, name.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+      sqlite3_bind_int64(statement, 2, modified_utc) == SQLITE_OK &&
+      sqlite3_bind_text(statement, 3, metadata.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+      sqlite3_bind_int64(statement, 4, file_id) == SQLITE_OK &&
+      sqlite3_step(statement) == SQLITE_DONE;
+  sqlite3_finalize(statement);
+  return ok;
+}
+
+bool FileDb::ReplaceNoteLinks(const std::string &source_id, const std::string &name,
+                              const std::string &metadata) {
+  auto json = nlohmann::json::parse(metadata.empty() ? "{}" : metadata, nullptr, false);
+  NoteLinkNode node{"", "", name, false, std::move(json)};
+  std::vector<NoteLinkBinding> bindings;
+  // Protected/malformed source classification never exposes plaintext edges.
+  if (NoteLinks::IsOrdinarySource(node) &&
+      NoteLinks::ReadBindings(node.metadata, bindings) != VXCORE_OK)
+    return false;
+  if (sqlite3_exec(db_, "SAVEPOINT note_link_rows", nullptr, nullptr, nullptr) != SQLITE_OK)
+    return false;
+  sqlite3_stmt *statement = nullptr;
+  bool ok = sqlite3_prepare_v2(db_, "DELETE FROM file_links WHERE source_file_uuid=?", -1,
+                               &statement, nullptr) == SQLITE_OK;
+  if (ok) {
+    ok = sqlite3_bind_text(statement, 1, source_id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+         sqlite3_step(statement) == SQLITE_DONE;
+  }
+  sqlite3_finalize(statement);
+  statement = nullptr;
+  if (ok && !bindings.empty()) {
+    ok = sqlite3_prepare_v2(
+             db_, "INSERT INTO file_links(source_file_uuid,url,target_uuid) VALUES(?,?,?)", -1,
+             &statement, nullptr) == SQLITE_OK;
+    for (const auto &binding : bindings) {
+      if (!ok) break;
+      sqlite3_reset(statement);
+      ok =
+          sqlite3_bind_text(statement, 1, source_id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+          sqlite3_bind_text(statement, 2, binding.url.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+          sqlite3_bind_text(statement, 3, binding.target_id.c_str(), -1, SQLITE_TRANSIENT) ==
+              SQLITE_OK &&
+          sqlite3_step(statement) == SQLITE_DONE;
+    }
+    sqlite3_finalize(statement);
+  }
+  if (!ok) sqlite3_exec(db_, "ROLLBACK TO note_link_rows", nullptr, nullptr, nullptr);
+  const bool released =
+      sqlite3_exec(db_, "RELEASE note_link_rows", nullptr, nullptr, nullptr) == SQLITE_OK;
+  return ok && released;
+}
+
+bool FileDb::ReadNoteLinks(std::vector<StoreNoteLink> &out) {
+  out.clear();
+  sqlite3_stmt *statement = nullptr;
+  if (sqlite3_prepare_v2(
+          db_,
+          "SELECT source_file_uuid,url,target_uuid FROM file_links ORDER BY source_file_uuid,url",
+          -1, &statement, nullptr) != SQLITE_OK)
+    return false;
+  int result;
+  while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
+    out.push_back({reinterpret_cast<const char *>(sqlite3_column_text(statement, 0)),
+                   reinterpret_cast<const char *>(sqlite3_column_text(statement, 1)),
+                   reinterpret_cast<const char *>(sqlite3_column_text(statement, 2))});
+  }
+  sqlite3_finalize(statement);
+  if (result != SQLITE_DONE) out.clear();
+  return result == SQLITE_DONE;
 }
 
 // --- File-Tag Relationship Operations ---

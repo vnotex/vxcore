@@ -17,6 +17,7 @@ set(VXCORE_SOURCES
     api/vxcore_tag_api.cpp
     api/vxcore_folder_api.cpp
     api/vxcore_node_api.cpp
+    api/vxcore_note_link_api.cpp
     api/vxcore_search_api.cpp
     api/vxcore_filetype_api.cpp
     api/vxcore_workspace_api.cpp
@@ -51,6 +52,9 @@ set(VXCORE_SOURCES
     core/folder.cpp
     core/bundled_folder_manager.cpp
     core/node_transfer.cpp
+    core/note_links.cpp
+    core/note_link_metadata.cpp
+    core/note_link_save.cpp
     core/folder_manager.cpp
     core/raw_folder_manager.cpp
     core/template_manager.cpp

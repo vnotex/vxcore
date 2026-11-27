@@ -95,6 +95,8 @@ add_vxcore_test(test_node)
 # API. Public API only; nlohmann_json is used to inspect result/config payloads.
 add_vxcore_test(test_node_transfer)
 target_link_libraries(test_node_transfer PRIVATE nlohmann_json)
+add_vxcore_test(test_note_links)
+target_link_libraries(test_note_links PRIVATE nlohmann_json sqlite3)
 
 # test_folder_share_paths: Step 1 of the share-bundled-folder plan. Covers
 # vxcore_folder_get_share_paths — the synchronous, path-only resolution of a
@@ -447,6 +449,7 @@ add_executable(test_simple_search_backend test_simple_search_backend.cpp
     ${CMAKE_SOURCE_DIR}/src/core/work_queue.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/string_utils.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/logger.cpp
+    ${CMAKE_SOURCE_DIR}/src/utils/utils.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/file_utils.cpp)
 target_include_directories(test_simple_search_backend PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(test_simple_search_backend PRIVATE nlohmann_json)
@@ -460,6 +463,7 @@ add_executable(test_db test_db.cpp
     ${CMAKE_SOURCE_DIR}/src/db/file_db.cpp
     ${CMAKE_SOURCE_DIR}/src/db/tag_db.cpp
     ${CMAKE_SOURCE_DIR}/src/core/folder.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/note_link_metadata.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/logger.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/string_utils.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/file_utils.cpp
@@ -485,6 +489,7 @@ add_executable(test_metadata_store test_metadata_store.cpp
     ${CMAKE_SOURCE_DIR}/src/db/tag_db.cpp
     ${CMAKE_SOURCE_DIR}/src/db/notebook_db.cpp
     ${CMAKE_SOURCE_DIR}/src/db/sqlite_metadata_store.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/note_link_metadata.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/logger.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/string_utils.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/file_utils.cpp)
@@ -497,6 +502,9 @@ add_test(NAME test_metadata_store COMMAND test_metadata_store)
 add_executable(test_folder_manager test_folder_manager.cpp
     ${CMAKE_SOURCE_DIR}/src/core/bundled_folder_manager.cpp
     ${CMAKE_SOURCE_DIR}/src/core/node_transfer.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/note_links.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/note_link_metadata.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/note_link_save.cpp
     ${CMAKE_SOURCE_DIR}/src/core/raw_folder_manager.cpp
     ${CMAKE_SOURCE_DIR}/src/core/folder_manager.cpp
     ${CMAKE_SOURCE_DIR}/src/core/event_manager.cpp
@@ -1075,3 +1083,14 @@ foreach(_managed_test test_jianguoyun_transport test_jianguoyun_sync)
 endforeach()
 set_tests_properties(test_jianguoyun_transport PROPERTIES TIMEOUT 300)
 set_tests_properties(test_jianguoyun_sync PROPERTIES TIMEOUT 3600)
+
+# Shared ordinary-text decoding lives in utils.cpp, including direct-compile tests.
+if(NOT WIN32)
+    get_property(_codec_test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(_codec_test_target IN LISTS _codec_test_targets)
+        get_target_property(_codec_test_sources ${_codec_test_target} SOURCES)
+        if("${_codec_test_sources}" MATCHES "/utils/utils\\.cpp")
+            target_link_libraries(${_codec_test_target} PRIVATE Iconv::Iconv)
+        endif()
+    endforeach()
+endif()

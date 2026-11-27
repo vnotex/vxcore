@@ -403,8 +403,12 @@ bool SqliteMetadataStore::CreateFile(const StoreFileRecord &file) {
       return false;
     }
   }
+  if (!file.attachments.empty() && !file_db_->SetFileAttachments(file_id, file.attachments)) {
+    last_error_ = "Failed to set file attachments: " + file_db_->GetLastError();
+    return false;
+  }
 
-  return true;
+  return file_db_->ReplaceNoteLinks(file.id, file.name, file.metadata);
 }
 
 VxCoreError SqliteMetadataStore::InsertFile(const StoreFileRecord &file) {
@@ -434,7 +438,8 @@ VxCoreError SqliteMetadataStore::InsertFile(const StoreFileRecord &file) {
     }
   }
 
-  return VXCORE_OK;
+  return file_db_->ReplaceNoteLinks(file.id, file.name, file.metadata) ? VXCORE_OK
+                                                                       : VXCORE_ERR_DATABASE;
 }
 
 bool SqliteMetadataStore::UpdateFile(const std::string &file_id, const std::string &name,
@@ -457,15 +462,18 @@ bool SqliteMetadataStore::UpdateFile(const std::string &file_id, const std::stri
     return true;  // No changes needed
   }
 
-  // Update file preserving folder_id and created_utc
-  int64_t result = file_db_->CreateOrUpdateFile(existing->uuid, existing->folder_id, name,
-                                                existing->created_utc, modified_utc, metadata);
-  if (result == -1) {
+  // Preserve associations and the row ID while refreshing authoritative metadata.
+  if (!file_db_->UpdateFileMetadata(existing->id, name, modified_utc, metadata)) {
     last_error_ = "Failed to update file: " + file_db_->GetLastError();
     return false;
   }
 
-  return true;
+  return file_db_->ReplaceNoteLinks(file_id, name, metadata);
+}
+
+bool SqliteMetadataStore::ReadNoteLinks(std::vector<StoreNoteLink> &out) {
+  out.clear();
+  return IsOpen() && file_db_->ReadNoteLinks(out);
 }
 
 bool SqliteMetadataStore::DeleteFile(const std::string &file_id) {

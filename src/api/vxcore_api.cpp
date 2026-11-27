@@ -142,6 +142,9 @@ VXCORE_API const char *vxcore_error_message(VxCoreError error) {
       return "Cannot check encryption key conflicts in the notebook's local Git sync data "
              "(vx_notebook/vx_sync). Check folder permissions and repair the local sync "
              "repository before retrying. Do not delete encryption.vne or Git history.";
+    case VXCORE_ERR_NOTE_LINK_RECOVERY_REQUIRED:
+      return "Note-link save recovery is required. Preserve the recovery journal and reopen "
+             "the notebook after resolving the file or permission issue.";
     default:
       return "Unknown error";
   }

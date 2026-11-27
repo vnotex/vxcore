@@ -18,6 +18,7 @@ A bundled notebook is **self-contained**: its configuration and folder-structure
         vx.json                  # FolderConfig for "sub_a"
       sub_a/nested/
         vx.json                  # FolderConfig for "sub_a/nested"
+    vx_transfer/                 # private recoverable saves/transfers; excluded from sync
     recycle_bin/                  # soft-delete destination (created on demand)
   <user files & folders>          # actual content
   vx_assets/                     # default assets folder (configurable)
@@ -90,6 +91,40 @@ Each folder tracked by the notebook has a `vx.json` stored inside `vx_notebook/c
 - `folders` lists **names** (not full paths) of immediate child folders. Each child has its own `vx.json`.
 - `attachments` on a `FileRecord` stores basenames within the note's assets directory; the field is omitted when empty.
 
+## Note Link Bindings
+
+For ordinary Markdown files, `FileRecord.metadata.links` is the authoritative array of
+`{"url":"relative/note.md#heading","targetId":"<note-uuid>"}` bindings. The source file's
+identity is supplied by its containing record. URL keys are the parsed Markdown destinations,
+not display labels, browser-expanded absolute URLs, or source offsets. Duplicate occurrences
+share one URL binding; different URLs may refer to the same UUID.
+
+Only existing indexed targets in open bundled notebooks are registered. Missing targets are
+never created. Previously registered, unavailable UUIDs are retained and cannot be reassigned
+to a different file that later occupies the same path. Raw/external and protected-source bodies
+are not scanned into this plaintext metadata. Protection removes existing outgoing bindings
+through the existing authenticated conversion transaction.
+
+`NoteLinks` supplies typed parse, binding, query, resolution, and prepared metadata-refresh
+operations. Refresh is an explicitly requested metadata-only scan; opening a note or rebuilding
+the DB does not infer new authoritative relationships from its body. A normal Markdown save
+reconciles only its admitted content snapshot and captured complete draft binding map.
+`NoteLinkSave` journals paired body/config publication under `vx_transfer`, preserves unrelated
+metadata, and reports success only after both are durable. Backup-only saves do not advance
+the authoritative bindings. Recovery never overwrites conflicting external bytes.
+
+Committed link-save journals left by failed cleanup do not block future saves or notebook open.
+Opening validates and retains terminal housekeeping; the next authorized writable save may clean
+it without changing current note/config bytes. A prepared journal still needs guarded replay.
+Malformed/unowned artifacts or conflicting files report `VXCORE_ERR_NOTE_LINK_RECOVERY_REQUIRED`;
+preserve the journal instead of deleting evidence to bypass validation.
+
+Rename/move does not rewrite referring Markdown or its stored URL keys. VNote offers a batch
+repair when the referrer is opened; only user acceptance changes editor text, and ordinary
+save/autosave persists the matching bindings. An accepted repair remains undoable after saving.
+Inside VNote, navigation uses the registered UUID; other Markdown readers use the stored URL,
+which remains stale until a repair is saved.
+
 ## Metadata Database (SQLite Cache)
 
 Located at `<local_data>/notebooks/<notebook_id>/metadata.db`. Schema version 4.
@@ -100,10 +135,18 @@ Located at `<local_data>/notebooks/<notebook_id>/metadata.db`. Schema version 4.
 | `files` | File metadata (id, uuid, folder_id, name, timestamps, metadata, attachments) |
 | `tags` | Tag definitions with hierarchy (id, name, parent_id, metadata) |
 | `file_tags` | Many-to-many file-tag associations |
+| `file_links` | Derived source UUID / URL / target UUID bindings; target index supports backlinks |
 | `notebook_metadata` | Key-value store (e.g. `tags_synced_utc`) |
 | `schema_version` | Migration tracking |
 
 The database is a **queryable cache** of the JSON config files. It enables efficient tag queries, file lookups by UUID, and path resolution without walking the filesystem.
+
+`file_links` is created by the normal `CREATE TABLE IF NOT EXISTS` initialization script,
+including for existing version-4 caches, and participates in full rebuilding. It is populated
+only from `vx.json`. Target UUIDs deliberately have no local-file foreign key because a target
+may be in another notebook or unavailable. Source deletion removes only its outgoing cache rows.
+Cache recovery preserves authoritative tags/attachments and device-local `last_sync_utc`;
+never delete notebook-local state as a routine way of refreshing the link graph.
 
 ### Write-Through Pattern
 
@@ -126,7 +169,8 @@ The folder transaction commits before descending into child folders. Descendants
 
 1. Drops and recreates all tables.
 2. Recursively walks every `vx.json` from root.
-3. Inserts all folders, files, and tags into the DB in a single transaction.
+3. Inserts folders, files, tags, attachments, and derived link rows in a transaction, preserving
+   the device-local successful-sync timestamp.
 
 ## Notebook Lifecycle
 
@@ -220,6 +264,18 @@ Cache is invalidated on rename, move, and delete operations.
 ### Rename / Move / Copy
 
 Same dual-write pattern. Copy generates a new UUID for the copied file.
+
+Moves, including cross-notebook moves and all descendants of a moved folder, preserve UUIDs.
+Copies regenerate their node UUIDs and remap only links whose targets belong to the copied
+subtree. External target UUIDs remain unchanged; ordinary note URLs are not eagerly repaired.
+
+UUID resolution requires an unambiguous authoritative inventory, not the first SQLite hit.
+Duplicate IDs, incomplete/corrupt inventories, and pending preserved-ID moves fail closed.
+During a cross-notebook move, the destination journal survives until positive source-removal
+proof is copied locally and acknowledged. Valid pending states allow notebook open but return
+`PendingMove`; neither a missing source path nor a lost clipboard token implies completion.
+The durable transaction can be resumed through the existing finalization API without importing
+a second destination. Terminal receipt cleanup is local and idempotent.
 
 ### Import
 

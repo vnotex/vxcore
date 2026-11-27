@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 
+#include "note_links.h"
 #include "notebook.h"
 #include "vxcore/vxcore_types.h"
 
@@ -43,11 +44,18 @@ class NotebookManager {
   VxCoreError ResolvePathToNotebook(const std::string &absolute_path, std::string &out_notebook_id,
                                     std::string &out_relative_path);
 
-  // Resolve a node UUID to its containing notebook and relative path.
-  // Searches all open notebooks' metadata stores for the given node ID.
-  // Returns VXCORE_ERR_NOT_FOUND if no open notebook contains a node with this ID.
+  // Resolve against every open bundled notebook's complete on-disk namespace.
+  // Non-unique, pending and invalid inventories fail closed in the legacy facade.
   VxCoreError ResolveNodeById(const std::string &node_id, std::string &out_notebook_id,
                               std::string &out_relative_path);
+  VxCoreError CollectNodeInventory(std::vector<NoteLinkNode> &out_nodes);
+  NoteLinkLocation ResolveNoteLink(const std::string &node_id);
+  NoteLinkLocation ResolveNoteLink(const std::string &node_id,
+                                   const std::vector<NoteLinkNode> &inventory);
+  VxCoreError ResolveNoteLinks(const std::vector<NoteLinkNode> &inventory,
+                               std::map<std::string, NoteLinkLocation> &out);
+  std::vector<Notebook *> GetOpenBundledNotebooks();
+  const std::vector<std::string> &GetTextEncodings() const;
 
   // T14 of open-notebook-remote-readonly: persist the per-device read-only
   // flag for a notebook into session.json. Updates the matching
