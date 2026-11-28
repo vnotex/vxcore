@@ -220,6 +220,13 @@ can call `iconv_close` on an uninitialized handle. Discovery must remain in the 
 scope because both vxcore and the standalone `test_simple_search_backend` use
 `Iconv::Iconv`. Clone and search tests cover both sides of this dependency.
 
+Linux standalone and embedded builds require shared system zlib development files
+(`zlib1g-dev` on Ubuntu). Discover ZLIB in `third_party/CMakeLists.txt` **before**
+libgit2, unlike Iconv above, and keep `ZLIB_USE_STATIC_LIBS` and `USE_BUNDLED_ZLIB`
+off there. libgit2's bundled `NO_GZIP` zlib can export symbols into an ELF consumer
+and override the full decoder needed by Qt WebEngine. Do not fix this with runtime
+preloads or changes to Qt resources.
+
 ```bash
 # Configure
 cmake -B build -DVXCORE_BUILD_TESTS=ON

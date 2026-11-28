@@ -31,7 +31,13 @@ set(USE_SSH OFF CACHE BOOL "" FORCE)
 # <_stdio.h> and breaks the build. macOS always ships /usr/lib/libz.dylib,
 # so falling back to the system zlib is the same path every other macOS
 # project (Homebrew libgit2, Git for macOS, ripgrep, ...) takes.
-if(APPLE)
+# Linux consumers must share the system zlib: libgit2's bundled NO_GZIP copy
+# otherwise exports inflate/deflate into the executable and breaks Qt WebEngine.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(ZLIB_USE_STATIC_LIBS OFF CACHE BOOL "Use shared system zlib on Linux" FORCE)
+  find_package(ZLIB REQUIRED)
+  set(USE_BUNDLED_ZLIB OFF CACHE BOOL "" FORCE)
+elseif(APPLE)
   set(USE_BUNDLED_ZLIB OFF CACHE BOOL "" FORCE)
 else()
   set(USE_BUNDLED_ZLIB ON CACHE BOOL "" FORCE)
