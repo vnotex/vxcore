@@ -1676,11 +1676,53 @@ VxCoreError NotebookManager::ResolveNodeById(const std::string &node_id,
                                              std::string &out_relative_path) {
   out_notebook_id.clear();
   out_relative_path.clear();
-  const auto location = ResolveNoteLink(node_id);
-  if (location.status == NoteLinkStatus::Unavailable) return VXCORE_ERR_NOT_FOUND;
-  if (location.status != NoteLinkStatus::Unique) return VXCORE_ERR_INVALID_STATE;
-  out_notebook_id = location.notebook_id;
-  out_relative_path = location.path;
+  auto location = ResolveNoteLink(node_id);
+  if (location.status != NoteLinkStatus::Unique && location.status != NoteLinkStatus::Unavailable)
+    return VXCORE_ERR_INVALID_STATE;
+
+  // Raw notebooks own their UUIDs in the local store, not the bundled link inventory.
+  // Count only physically present raw records; stale rows must not veto a live match.
+  const auto accept = [&location](const Notebook &notebook, std::string path, bool folder) {
+    if (PathFromUtf8(path).has_root_path()) return true;
+    NoteLinkNode node;
+    node.path = std::move(path);
+    node.is_folder = folder;
+    if (!NoteLinkNodeExists(notebook, node)) return true;
+    if (location.status == NoteLinkStatus::Unique) return false;
+    location.status = NoteLinkStatus::Unique;
+    location.notebook_id = notebook.GetId();
+    location.path = std::move(node.path);
+    location.is_folder = folder;
+    return true;
+  };
+  for (const auto &entry : notebooks_) {
+    auto &notebook = *entry.second;
+    if (notebook.GetType() != NotebookType::Raw) continue;
+    auto *store = notebook.GetMetadataStore();
+    if (!store || !store->IsOpen()) return VXCORE_ERR_INVALID_STATE;
+
+    // Query both tables: GetNodePathById alone gives folders precedence and can hide
+    // a file/folder UUID collision. An empty path is valid only for the raw root.
+    if (const auto folder = store->GetFolder(node_id)) {
+      auto path = store->GetNodePathById(node_id);
+      if (path.empty() && (!folder->parent_id.empty() || folder->name != "."))
+        return VXCORE_ERR_INVALID_STATE;
+      if (!accept(notebook, std::move(path), true)) return VXCORE_ERR_INVALID_STATE;
+    }
+    if (const auto file = store->GetFile(node_id)) {
+      const auto parent = store->GetFolder(file->folder_id);
+      if (!parent) return VXCORE_ERR_INVALID_STATE;
+      auto path = store->GetNodePathById(file->folder_id);
+      if (path.empty() && (!parent->parent_id.empty() || parent->name != "."))
+        return VXCORE_ERR_INVALID_STATE;
+      if (!path.empty()) path += '/';
+      path += file->name;
+      if (!accept(notebook, std::move(path), false)) return VXCORE_ERR_INVALID_STATE;
+    }
+  }
+  if (location.status != NoteLinkStatus::Unique) return VXCORE_ERR_NOT_FOUND;
+  out_notebook_id = std::move(location.notebook_id);
+  out_relative_path = std::move(location.path);
   return VXCORE_OK;
 }
 

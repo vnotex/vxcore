@@ -44,10 +44,11 @@ class NotebookManager {
   VxCoreError ResolvePathToNotebook(const std::string &absolute_path, std::string &out_notebook_id,
                                     std::string &out_relative_path);
 
-  // Resolve against every open bundled notebook's complete on-disk namespace.
-  // Non-unique, pending and invalid inventories fail closed in the legacy facade.
+  // Resolve across open notebooks: authoritative bundled inventory and physical raw records.
+  // Ambiguous identities and bundled pending/recovery states fail closed.
   VxCoreError ResolveNodeById(const std::string &node_id, std::string &out_notebook_id,
                               std::string &out_relative_path);
+  // Note-link inventories and resolution deliberately include bundled notebooks only.
   VxCoreError CollectNodeInventory(std::vector<NoteLinkNode> &out_nodes);
   NoteLinkLocation ResolveNoteLink(const std::string &node_id);
   NoteLinkLocation ResolveNoteLink(const std::string &node_id,

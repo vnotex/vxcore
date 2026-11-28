@@ -691,7 +691,8 @@ VXCORE_API VxCoreError vxcore_node_resolve_by_id(VxCoreContextHandle context, co
     VxCoreError err = ctx->notebook_manager->ResolveNodeById(node_id, notebook_id, relative_path);
 
     if (err != VXCORE_OK) {
-      ctx->last_error = "Node not found in any open notebook";
+      ctx->last_error = err == VXCORE_ERR_NOT_FOUND ? "Node not found in any open notebook"
+                                                    : "Node resolution failed";
       return err;
     }
 

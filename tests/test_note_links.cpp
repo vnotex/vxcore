@@ -714,6 +714,166 @@ int SnapshotBindingIsReadOnlyAndSurvivesPathReuse() {
   return 0;
 }
 
+int CheckNodeResolution(Fixture &f, const std::string &id, VxCoreError expected,
+                        const std::string &notebook = {}, const std::string &relative = {}) {
+  char *resolved_notebook = reinterpret_cast<char *>(1);
+  char *resolved_path = reinterpret_cast<char *>(1);
+  const auto error =
+      vxcore_node_resolve_by_id(f.context, id.c_str(), &resolved_notebook, &resolved_path);
+  if (error != VXCORE_OK) {
+    ASSERT_EQ(error, expected);
+    ASSERT_NULL(resolved_notebook);
+    ASSERT_NULL(resolved_path);
+    return 0;
+  }
+  std::unique_ptr<char, decltype(&vxcore_string_free)> owned_notebook(resolved_notebook,
+                                                                      vxcore_string_free);
+  std::unique_ptr<char, decltype(&vxcore_string_free)> owned_path(resolved_path,
+                                                                  vxcore_string_free);
+  ASSERT_EQ(error, expected);
+  ASSERT_NOT_NULL(resolved_notebook);
+  ASSERT_NOT_NULL(resolved_path);
+  ASSERT_EQ(std::string(resolved_notebook), notebook);
+  ASSERT_EQ(std::string(resolved_path), relative);
+  return 0;
+}
+
+int CheckBufferResolution(Fixture &f, const std::string &id, VxCoreError expected,
+                          const std::string &notebook = {}, const std::string &relative = {}) {
+  char *buffer = reinterpret_cast<char *>(1);
+  const auto error = vxcore_buffer_open_by_node_id(f.context, id.c_str(), &buffer);
+  if (error != VXCORE_OK) {
+    ASSERT_EQ(error, expected);
+    ASSERT_NULL(buffer);
+    return 0;
+  }
+  std::unique_ptr<char, decltype(&vxcore_string_free)> owned_buffer(buffer, vxcore_string_free);
+  ASSERT_EQ(error, expected);
+  ASSERT_NOT_NULL(buffer);
+  char *info = nullptr;
+  ASSERT_EQ(vxcore_buffer_get(f.context, buffer, &info), VXCORE_OK);
+  std::unique_ptr<char, decltype(&vxcore_string_free)> owned_info(info, vxcore_string_free);
+  ASSERT_NOT_NULL(info);
+  const auto node = Json::parse(info);
+  ASSERT_EQ(node["notebookId"].get<std::string>(), notebook);
+  ASSERT_EQ(node["filePath"].get<std::string>(), relative);
+  ASSERT_EQ(vxcore_buffer_close(f.context, buffer), VXCORE_OK);
+  return 0;
+}
+
+int ChangeRawUuid(Fixture &f, const std::string &notebook, const std::string &old_id,
+                  const std::string &new_id, bool folder = false) {
+  char *local = nullptr;
+  ASSERT_EQ(vxcore_context_get_data_path(f.context, VXCORE_DATA_LOCAL, &local), VXCORE_OK);
+  const auto path = std::string(local) + "/notebooks/" + notebook + "/metadata.db";
+  vxcore_string_free(local);
+  sqlite3 *raw_db = nullptr;
+  ASSERT_EQ(sqlite3_open_v2(path.c_str(), &raw_db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+  std::unique_ptr<sqlite3, decltype(&sqlite3_close)> database(raw_db, sqlite3_close);
+  sqlite3_stmt *raw_statement = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(raw_db,
+                               folder ? "UPDATE folders SET uuid = ? WHERE uuid = ?"
+                                      : "UPDATE files SET uuid = ? WHERE uuid = ?",
+                               -1, &raw_statement, nullptr),
+            SQLITE_OK);
+  std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(raw_statement,
+                                                                       sqlite3_finalize);
+  ASSERT_EQ(sqlite3_bind_text(raw_statement, 1, new_id.c_str(), -1, SQLITE_STATIC), SQLITE_OK);
+  ASSERT_EQ(sqlite3_bind_text(raw_statement, 2, old_id.c_str(), -1, SQLITE_STATIC), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(raw_statement), SQLITE_DONE);
+  ASSERT_EQ(sqlite3_changes(raw_db), 1);
+  return 0;
+}
+
+int GenericResolutionIncludesRawFilesAndFolders() {
+  Fixture f;
+  const auto raw = f.Notebook("raw_identity", VXCORE_NOTEBOOK_RAW);
+  ASSERT_FALSE(raw.empty());
+  const auto file = f.File(raw, "source.md", "raw body\n", "nested");
+  ASSERT_FALSE(file.empty());
+  char *root_json = nullptr, *folder_json = nullptr;
+  ASSERT_EQ(vxcore_node_get_config(f.context, raw.c_str(), "", &root_json), VXCORE_OK);
+  ASSERT_EQ(vxcore_node_get_config(f.context, raw.c_str(), "nested", &folder_json), VXCORE_OK);
+  const auto root = Json::parse(root_json)["id"].get<std::string>();
+  const auto folder = Json::parse(folder_json)["id"].get<std::string>();
+  vxcore_string_free(root_json);
+  vxcore_string_free(folder_json);
+  ASSERT_FALSE(root.empty());
+  ASSERT_FALSE(folder.empty());
+  ASSERT_EQ(CheckNodeResolution(f, root, VXCORE_OK, raw, ""), 0);
+  ASSERT_EQ(CheckNodeResolution(f, folder, VXCORE_OK, raw, "nested"), 0);
+  ASSERT_EQ(CheckNodeResolution(f, file, VXCORE_OK, raw, "nested/source.md"), 0);
+  ASSERT_EQ(CheckBufferResolution(f, root, VXCORE_ERR_NOT_FOUND), 0);
+  ASSERT_EQ(CheckBufferResolution(f, folder, VXCORE_ERR_NOT_FOUND), 0);
+  ASSERT_EQ(CheckBufferResolution(f, file, VXCORE_OK, raw, "nested/source.md"), 0);
+  ASSERT_EQ(vxcore_node_rename(f.context, raw.c_str(), "nested/source.md", "renamed.md"),
+            VXCORE_OK);
+  ASSERT_EQ(CheckNodeResolution(f, file, VXCORE_OK, raw, "nested/renamed.md"), 0);
+  ASSERT_EQ(CheckBufferResolution(f, file, VXCORE_OK, raw, "nested/renamed.md"), 0);
+  ASSERT_EQ(Bytes(f.roots.at(raw) + "/nested/renamed.md"), "raw body\n");
+
+  VxCoreNoteLinkLocation *location = nullptr;
+  ASSERT_EQ(vxcore_note_links_resolve(f.context, file.c_str(), &location), VXCORE_OK);
+  ASSERT_EQ(vxcore_note_link_location_view(location)->status, VXCORE_NOTE_LINK_UNAVAILABLE);
+  vxcore_note_link_location_free(location);
+  ASSERT_FALSE(path_exists(f.roots.at(raw) + "/vx_notebook/contents/vx.json"));
+  ASSERT_TRUE(std::filesystem::remove(utf8_to_fs_path(f.roots.at(raw) + "/nested/renamed.md")));
+  ASSERT_EQ(CheckNodeResolution(f, file, VXCORE_ERR_NOT_FOUND), 0);
+  ASSERT_EQ(CheckBufferResolution(f, file, VXCORE_ERR_NOT_FOUND), 0);
+  return 0;
+}
+
+int GenericResolutionRejectsRawAndMixedCollisions() {
+  Fixture f;
+  const auto raw = f.Notebook("raw_collision_a", VXCORE_NOTEBOOK_RAW);
+  const auto other = f.Notebook("raw_collision_b", VXCORE_NOTEBOOK_RAW);
+  const auto bundled = f.Notebook("raw_collision_bundled");
+  ASSERT_FALSE(raw.empty());
+  ASSERT_FALSE(other.empty());
+  ASSERT_FALSE(bundled.empty());
+  const auto target = f.File(raw, "source.md", "raw body");
+  const auto clone = f.File(other, "clone.md", "other body");
+  const auto bundled_file = f.File(bundled, "bundled.md", "bundled body");
+  ASSERT_FALSE(target.empty());
+  ASSERT_FALSE(clone.empty());
+  ASSERT_FALSE(bundled_file.empty());
+  ASSERT_EQ(ChangeRawUuid(f, other, clone, target), 0);
+  ASSERT_EQ(CheckNodeResolution(f, target, VXCORE_ERR_INVALID_STATE), 0);
+  ASSERT_EQ(CheckBufferResolution(f, target, VXCORE_ERR_INVALID_STATE), 0);
+  ASSERT_TRUE(std::filesystem::remove(utf8_to_fs_path(f.roots.at(other) + "/clone.md")));
+  ASSERT_EQ(CheckNodeResolution(f, target, VXCORE_OK, raw, "source.md"), 0);
+
+  auto config = ReadJson(f.Config(bundled));
+  config["files"][0]["id"] = target;
+  write_file(f.Config(bundled), config.dump(2));
+  ASSERT_EQ(CheckNodeResolution(f, target, VXCORE_ERR_INVALID_STATE), 0);
+  ASSERT_EQ(CheckBufferResolution(f, target, VXCORE_ERR_INVALID_STATE), 0);
+  ASSERT_TRUE(std::filesystem::remove(utf8_to_fs_path(f.roots.at(raw) + "/source.md")));
+  // Stale raw UUID rows must not veto the live bundled identity.
+  ASSERT_EQ(CheckNodeResolution(f, target, VXCORE_OK, bundled, "bundled.md"), 0);
+  write_file(f.roots.at(raw) + "/source.md", "raw body");
+  ASSERT_TRUE(std::filesystem::remove(utf8_to_fs_path(f.roots.at(bundled) + "/bundled.md")));
+  // Conversely, a missing bundled body does not make a live raw node ambiguous.
+  ASSERT_EQ(CheckNodeResolution(f, target, VXCORE_OK, raw, "source.md"), 0);
+  ASSERT_EQ(CheckBufferResolution(f, target, VXCORE_OK, raw, "source.md"), 0);
+
+  char *folder = nullptr;
+  ASSERT_EQ(vxcore_folder_create(f.context, raw.c_str(), "", "collision", &folder), VXCORE_OK);
+  const std::string folder_id = folder;
+  vxcore_string_free(folder);
+  ASSERT_EQ(ChangeRawUuid(f, raw, folder_id, target, true), 0);
+  ASSERT_EQ(CheckNodeResolution(f, target, VXCORE_ERR_INVALID_STATE), 0);
+  ASSERT_EQ(CheckBufferResolution(f, target, VXCORE_ERR_INVALID_STATE), 0);
+  ASSERT_TRUE(std::filesystem::remove(utf8_to_fs_path(f.roots.at(raw) + "/collision")));
+  ASSERT_EQ(CheckNodeResolution(f, target, VXCORE_OK, raw, "source.md"), 0);
+
+  write_file(f.Config(bundled), "{invalid metadata");
+  ASSERT_EQ(CheckNodeResolution(f, target, VXCORE_ERR_INVALID_STATE), 0);
+  ASSERT_EQ(CheckBufferResolution(f, target, VXCORE_ERR_INVALID_STATE), 0);
+  ASSERT_EQ(Bytes(f.roots.at(raw) + "/source.md"), "raw body");
+  return 0;
+}
+
 int RawSourcesNeverAcquireMetadata() {
   Fixture f;
   const auto nb = f.Notebook("raw", VXCORE_NOTEBOOK_RAW);
@@ -745,6 +905,8 @@ int main() {
   RUN_TEST(CacheFailureCannotRevokeAuthoritativeRefresh);
   RUN_TEST(ConfiguredMarkdownSuffixUsesTheSameGraph);
   RUN_TEST(SnapshotBindingIsReadOnlyAndSurvivesPathReuse);
+  RUN_TEST(GenericResolutionIncludesRawFilesAndFolders);
+  RUN_TEST(GenericResolutionRejectsRawAndMixedCollisions);
   RUN_TEST(RawSourcesNeverAcquireMetadata);
   return 0;
 }

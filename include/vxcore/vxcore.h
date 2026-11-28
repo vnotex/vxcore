@@ -931,12 +931,13 @@ VXCORE_API VxCoreError vxcore_node_get_path_by_id(VxCoreContextHandle context,
                                                   const char *notebook_id, const char *node_id,
                                                   char **out_path);
 
-// Resolve a node UUID to its containing notebook across all open notebooks.
+// Resolve a node UUID to its containing notebook across all open bundled and raw notebooks.
 // node_id: The UUID of the node (file or folder)
 // out_notebook_id: receives the notebook ID (caller must free with vxcore_string_free)
 // out_relative_path: receives the relative path within notebook (caller must free with
-// vxcore_string_free) Returns VXCORE_ERR_NOT_FOUND if no open notebook contains a node with this
-// ID.
+// vxcore_string_free); a raw notebook's root folder has an empty relative path.
+// Outputs are cleared before resolution. Returns VXCORE_ERR_NOT_FOUND if no available node matches;
+// VXCORE_ERR_INVALID_STATE for ambiguous UUIDs or unresolved bundled move/recovery state.
 VXCORE_API VxCoreError vxcore_node_resolve_by_id(VxCoreContextHandle context, const char *node_id,
                                                  char **out_notebook_id, char **out_relative_path);
 
@@ -1195,7 +1196,8 @@ VXCORE_API VxCoreError vxcore_buffer_open(VxCoreContextHandle context, const cha
 // node_id: UUID of the file node to open.
 // Returns the buffer ID in out_id (caller must free with vxcore_string_free).
 // If the buffer is already open, returns the existing buffer ID (dedup).
-// Returns VXCORE_ERR_NOT_FOUND if no open notebook contains the UUID.
+// Returns the same resolution errors as vxcore_node_resolve_by_id, or VXCORE_ERR_NOT_FOUND
+// when the resolved node is not a file. The output is cleared before resolution.
 VXCORE_API VxCoreError vxcore_buffer_open_by_node_id(VxCoreContextHandle context,
                                                      const char *node_id, char **out_id);
 
