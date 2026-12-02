@@ -21,6 +21,7 @@
 #include "sync/git/git_handles.h"
 #include "sync/git/libgit2_init.h"
 #include "utils/base64.h"
+#include "utils/buffer_read_timing.h"
 #include "utils/file_utils.h"
 #include "vxcore/vxcore.h"
 
@@ -691,13 +692,14 @@ VXCORE_API VxCoreError vxcore_buffer_set_content(VxCoreContextHandle context, co
 
 VXCORE_API VxCoreError vxcore_buffer_get_content_raw(VxCoreContextHandle context, const char *id,
                                                      const void **out_data, size_t *out_size) {
+  vxcore::BufferReadTiming timing;
   if (!context || !id || !out_data || !out_size) {
-    return VXCORE_ERR_NULL_POINTER;
+    return timing.Finish(VXCORE_ERR_NULL_POINTER);
   }
 
   auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
   if (!ctx->buffer_manager) {
-    return VXCORE_ERR_NOT_INITIALIZED;
+    return timing.Finish(VXCORE_ERR_NOT_INITIALIZED);
   }
 
   try {
@@ -705,10 +707,10 @@ VXCORE_API VxCoreError vxcore_buffer_get_content_raw(VxCoreContextHandle context
     if (err != VXCORE_OK) {
       ctx->last_error = "Failed to get buffer content";
     }
-    return err;
+    return timing.Finish(err);
   } catch (const std::exception &e) {
     ctx->last_error = std::string("Exception: ") + e.what();
-    return VXCORE_ERR_UNKNOWN;
+    return timing.Finish(VXCORE_ERR_UNKNOWN);
   }
 }
 

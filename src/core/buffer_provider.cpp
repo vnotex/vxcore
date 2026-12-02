@@ -7,6 +7,7 @@
 #include <new>
 #include <stdexcept>
 
+#include "utils/buffer_read_timing.h"
 #include "utils/file_utils.h"
 
 #include "bundled_notebook.h"
@@ -29,21 +30,32 @@ VxCoreError IBufferProvider::SaveContent(const std::string &full_path,
 
 VxCoreError LoadBufferFileContent(const std::string &full_path, std::vector<uint8_t> &out_body) {
   try {
+    using ReadStage = BufferReadTiming::Stage;
+    BufferReadTiming::Step step(ReadStage::Path);
     const auto path = PathFromUtf8(full_path);
+    step.Next(ReadStage::Exists);
     if (!std::filesystem::exists(path)) return VXCORE_ERR_NOT_FOUND;
+    step.Next(ReadStage::Open);
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) return VXCORE_ERR_IO;
+    step.Next(ReadStage::Size);
     const std::streamoff size = file.tellg();
     if (size < 0) return VXCORE_ERR_IO;
     if (static_cast<uintmax_t>(size) > out_body.max_size() ||
-        size > std::numeric_limits<std::streamsize>::max()) return VXCORE_ERR_OUT_OF_MEMORY;
+        size > std::numeric_limits<std::streamsize>::max())
+      return VXCORE_ERR_OUT_OF_MEMORY;
+    step.Next(ReadStage::Resize);
     out_body.resize(static_cast<size_t>(size));
+    step.Next(ReadStage::Seek);
     file.seekg(0);
+    step.Next(ReadStage::Read);
     if (!file || (size > 0 && !file.read(reinterpret_cast<char *>(out_body.data()),
-                                        static_cast<std::streamsize>(size)))) {
+                                         static_cast<std::streamsize>(size)))) {
       out_body.clear();
       return VXCORE_ERR_IO;
     }
+    // The stream is destroyed before step, so this includes the implicit close.
+    step.Next(ReadStage::Close);
     return VXCORE_OK;
   } catch (const std::bad_alloc &) {
     return VXCORE_ERR_OUT_OF_MEMORY;

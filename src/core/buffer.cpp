@@ -18,6 +18,7 @@
 #include "note_link_save.h"
 #include "notebook.h"
 #include "standard_buffer_provider.h"
+#include "utils/buffer_read_timing.h"
 #include "utils/file_utils.h"
 #include "utils/logger.h"
 #include "utils/utils.h"
@@ -516,6 +517,8 @@ VxCoreError Buffer::LoadContent(const std::string &full_path) {
   }
 
   try {
+    using ReadStage = BufferReadTiming::Stage;
+    BufferReadTiming::Step step(ReadStage::Provider);
     // Metadata-free notebook files have no asset provider but retain ordinary body IO.
     const auto error = provider_ ? provider_->LoadContent(full_path, content_)
                                  : LoadBufferFileContent(full_path, content_);
@@ -524,6 +527,7 @@ VxCoreError Buffer::LoadContent(const std::string &full_path) {
       return error;
     }
 
+    step.Next(ReadStage::Classify);
     // Classification consumes only bytes obtained by the existing load.
     if (DetectEncryptedContent(content_)) {
       content_.clear();
@@ -532,17 +536,22 @@ VxCoreError Buffer::LoadContent(const std::string &full_path) {
     }
 
     // Update last modified time
+    step.Next(ReadStage::Mtime);
     auto ftime = std::filesystem::last_write_time(PathFromUtf8(full_path));
+    step.Next(ReadStage::Publish);
     last_modified_time_ =
         std::chrono::duration_cast<std::chrono::milliseconds>(ftime.time_since_epoch()).count();
     state_ = VXCORE_BUFFER_NORMAL;
     modified_ = false;
     content_loaded_ = true;
     if (notebook_ && notebook_->GetType() == NotebookType::Bundled) {
+      step.Next(ReadStage::Hash);
       crypto_hash_sha256(saved_body_hash_.data(), content_.data(), content_.size());
       has_saved_body_hash_ = true;
+      step.Next(ReadStage::Publish);
     }
     revision_++;
+    step.Next(ReadStage::Logger);
     VXCORE_LOG_DEBUG("Loaded buffer content: id=%s, revision=%d", id_.c_str(), revision_);
     return VXCORE_OK;
   } catch (const std::exception &) {

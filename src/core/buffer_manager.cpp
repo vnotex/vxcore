@@ -16,6 +16,7 @@
 #include "notebook.h"
 #include "notebook_manager.h"
 #include "standard_buffer_provider.h"
+#include "utils/buffer_read_timing.h"
 #include "utils/file_utils.h"
 #include "utils/logger.h"
 #include "utils/utils.h"
@@ -631,13 +632,19 @@ VxCoreError BufferManager::GetBufferContent(const std::string &id, const void **
   *out_data = nullptr;
   *out_size = 0;
 
+  using ReadStage = BufferReadTiming::Stage;
+  BufferReadTiming::Step step(ReadStage::Lookup);
   auto *buffer = GetBuffer(id);
   if (!buffer) {
     VXCORE_LOG_ERROR("Cannot get content: buffer not found: id=%s", id.c_str());
     return VXCORE_ERR_BUFFER_NOT_FOUND;
   }
+  if (auto *timing = BufferReadTiming::Current()) {
+    timing->SetBufferState(buffer->IsContentLoaded(), buffer->IsEncrypted());
+  }
 
   if (buffer->IsEncrypted()) {
+    step.Next(ReadStage::ProtectedLoad);
     const auto error = EnsureProtectedContent(*buffer);
     if (error != VXCORE_OK) {
       return error;
@@ -646,13 +653,18 @@ VxCoreError BufferManager::GetBufferContent(const std::string &id, const void **
 
   // Lazy load content if not yet loaded
   if (!buffer->IsContentLoaded()) {
+    step.Next(ReadStage::Resolve);
     std::string full_path = buffer->ResolveFullPath();
     if (full_path.empty()) {
       VXCORE_LOG_ERROR("Cannot load content: failed to resolve path for buffer: id=%s", id.c_str());
       return VXCORE_ERR_NOT_FOUND;
     }
+    step.Next(ReadStage::Load);
     const auto error = buffer->LoadContent(full_path);
     if (buffer->IsEncrypted()) {
+      if (auto *timing = BufferReadTiming::Current()) {
+        timing->MarkProtected();
+      }
       UpdateProtectedRegistration(*buffer);
     }
     if (error != VXCORE_OK) {
@@ -660,8 +672,12 @@ VxCoreError BufferManager::GetBufferContent(const std::string &id, const void **
     }
   }
 
+  step.Next(ReadStage::Expose);
   *out_data = buffer->GetContent().data();
   *out_size = buffer->GetContent().size();
+  if (auto *timing = BufferReadTiming::Current()) {
+    timing->SetBytes(*out_size);
+  }
   return VXCORE_OK;
 }
 
