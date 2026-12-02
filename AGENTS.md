@@ -211,6 +211,32 @@ VXCORE_LOG_LEVEL=trace VXCORE_LOG_FILE=/tmp/vxcore_debug.log ./myapp
 $env:VXCORE_LOG_LEVEL="trace"; $env:VXCORE_LOG_FILE="C:\Temp\vxcore.log"; .\myapp.exe
 ```
 
+### Raw-content latency diagnostics
+
+Set `VXCORE_PERF_BUFFER_READ=1` before launch to time `vxcore_buffer_get_content_raw`.
+It is off by default and sampled once at first use; no saved configuration is involved.
+Each completed call emits one `[bufferread]` summary directly to **stderr**, independently
+of logger level, console/file settings and installed log callbacks. Redirect stderr to retain it.
+This separate sink avoids taking the logger mutex again while diagnosing logger latency.
+
+Records contain process-local `read` and `thread` tags, numeric `result`, `cached` and
+`protected` flags (`-1` means unknown), successful unprotected `bytes`, and monotonic
+millisecond timings. They contain no buffer IDs, paths, note text, credentials or body hashes.
+Protected byte counts are omitted, including when a plaintext-looking file contains encrypted magic.
+
+Ordinary loads separate path conversion, existence, open/initial seek-to-end, size lookup,
+resize, seek, read and implicit close, then classification, timestamp lookup, SHA-256,
+state publication and the existing final debug-log statement. `logger_ms` includes its
+level-check mutex even with DEBUG disabled; when enabled it also includes logging/callback work.
+Cached reads omit file-load phases. Memory/virtual/protected loads retain outer timings;
+instrumentation does not change API threading, returned ownership, I/O or error handling.
+
+Only entered phases appear. `load_ms`, `provider_ms` and `protected_load_ms` are inclusive:
+do not sum them with nested phases. Failed operations include cleanup in their active phase.
+Collection is buffered until return. `total_ms` excludes formatting/output; stderr can itself
+block, so caller timings include that additional overhead. Disabled collection uses no clocks,
+heap allocation or read IDs. Remove the environment flag and restart to disable it.
+
 ## Build Commands
 
 Keep vxcore's `find_package(Iconv REQUIRED)` **after** `add_subdirectory(third_party)`
