@@ -105,19 +105,18 @@ to a different file that later occupies the same path. Raw/external and protecte
 are not scanned into this plaintext metadata. Protection removes existing outgoing bindings
 through the existing authenticated conversion transaction.
 
-`NoteLinks` supplies typed parse, binding, query, resolution, and prepared metadata-refresh
-operations. Refresh is an explicitly requested metadata-only scan; opening a note or rebuilding
-the DB does not infer new authoritative relationships from its body. A normal Markdown save
-reconciles only its admitted content snapshot and captured complete draft binding map.
-`NoteLinkSave` journals paired body/config publication under `vx_transfer`, preserves unrelated
-metadata, and reports success only after both are durable. Backup-only saves do not advance
-the authoritative bindings. Recovery never overwrites conflicting external bytes.
+`NoteLinks` supplies typed parse, binding, single-file sync, query, resolution, and prepared
+metadata-refresh operations. Ordinary buffer saves and autosaves write note bodies directly
+and never block on or mutate link metadata. Single-note link synchronization (`SyncFile`)
+runs best-effort on buffer close/replacement and before opening the Links Graph, using O(1)
+DB-first lookups with non-recursive single-folder `vx.json` fallback and atomic per-folder
+config writes (no-op when bindings are unchanged). Refresh is an explicitly requested
+metadata-only scan across a notebook; opening a note or rebuilding the DB does not infer new
+authoritative relationships from bodies.
 
-Committed link-save journals left by failed cleanup do not block future saves or notebook open.
-Opening validates and retains terminal housekeeping; the next authorized writable save may clean
-it without changing current note/config bytes. A prepared journal still needs guarded replay.
-Malformed/unowned artifacts or conflicting files report `VXCORE_ERR_NOTE_LINK_RECOVERY_REQUIRED`;
-preserve the journal instead of deleting evidence to bypass validation.
+`NoteLinkSave` (used only by explicit paired-save API callers and recovery of pre-existing
+`vx_transfer` journals) preserves unrelated metadata and recovery guards. Committed link-save
+journals left by failed cleanup do not block future saves or notebook open.
 
 Rename/move does not rewrite referring Markdown or its stored URL keys. VNote offers a batch
 repair when the referrer is opened; only user acceptance changes editor text, and ordinary

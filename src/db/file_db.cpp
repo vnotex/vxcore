@@ -875,6 +875,52 @@ bool FileDb::ReadNoteLinks(std::vector<StoreNoteLink> &out) {
   return result == SQLITE_DONE;
 }
 
+bool FileDb::ReadNoteLinksBySource(const std::string &source_id, std::vector<StoreNoteLink> &out) {
+  out.clear();
+  sqlite3_stmt *statement = nullptr;
+  if (sqlite3_prepare_v2(
+          db_,
+          "SELECT source_file_uuid,url,target_uuid FROM file_links WHERE source_file_uuid=? "
+          "ORDER BY url",
+          -1, &statement, nullptr) != SQLITE_OK)
+    return false;
+  bool bound = sqlite3_bind_text(statement, 1, source_id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK;
+  int result = SQLITE_ERROR;
+  if (bound) {
+    while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
+      out.push_back({reinterpret_cast<const char *>(sqlite3_column_text(statement, 0)),
+                     reinterpret_cast<const char *>(sqlite3_column_text(statement, 1)),
+                     reinterpret_cast<const char *>(sqlite3_column_text(statement, 2))});
+    }
+  }
+  sqlite3_finalize(statement);
+  if (result != SQLITE_DONE) out.clear();
+  return result == SQLITE_DONE;
+}
+
+bool FileDb::ReadNoteLinksByTarget(const std::string &target_id, std::vector<StoreNoteLink> &out) {
+  out.clear();
+  sqlite3_stmt *statement = nullptr;
+  if (sqlite3_prepare_v2(
+          db_,
+          "SELECT source_file_uuid,url,target_uuid FROM file_links WHERE target_uuid=? "
+          "ORDER BY source_file_uuid,url",
+          -1, &statement, nullptr) != SQLITE_OK)
+    return false;
+  bool bound = sqlite3_bind_text(statement, 1, target_id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK;
+  int result = SQLITE_ERROR;
+  if (bound) {
+    while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
+      out.push_back({reinterpret_cast<const char *>(sqlite3_column_text(statement, 0)),
+                     reinterpret_cast<const char *>(sqlite3_column_text(statement, 1)),
+                     reinterpret_cast<const char *>(sqlite3_column_text(statement, 2))});
+    }
+  }
+  sqlite3_finalize(statement);
+  if (result != SQLITE_DONE) out.clear();
+  return result == SQLITE_DONE;
+}
+
 // --- File-Tag Relationship Operations ---
 
 bool FileDb::AddTagToFile(int64_t file_id, const std::string& tag_name) {

@@ -91,7 +91,12 @@ class NoteLinks {
   static VxCoreError Reconcile(NotebookManager &manager, const std::string &notebook_id,
                                const std::string &source_path, const std::string &source_id,
                                const std::string &utf8, const std::vector<NoteLinkBinding> &draft,
-                               std::vector<NoteLinkBinding> &out, size_t *unavailable = nullptr);
+                               std::vector<NoteLinkBinding> &out, size_t *unavailable = nullptr,
+                               bool draft_is_complete = false);
+  static VxCoreError SyncFile(NotebookManager &manager, const std::string &notebook_id,
+                              const std::string &source_path, const std::string &source_id,
+                              const std::string &utf8, const std::vector<NoteLinkBinding> &draft,
+                              bool draft_is_complete, bool &out_changed);
   static VxCoreError Query(NotebookManager &manager, const std::string &node_id, bool incoming,
                            std::vector<NoteLinkEdge> &out);
   // Explicit consent and exclusion of dirty/active-save sources are caller policy.

@@ -141,6 +141,16 @@ class BundledFolderManager : public FolderManager {
   // roll back authoritative bytes; graph readers rebuild before exposing rows.
   VxCoreError CompleteNoteLinkSave(const std::string &path);
 
+  // Non-recursive direct read of a single file record from its parent vx.json.
+  // Never calls SyncFolderToStore or traverses unrelated folders.
+  VxCoreError ReadFileRecordDirect(const std::string &file_path, FileRecord &out_record,
+                                   std::string *out_parent_id = nullptr) const;
+
+  // Atomic single-file metadata.links update in its parent vx.json + targeted
+  // SQLite write-through (ensuring ancestor folder rows non-recursively).
+  VxCoreError SyncFileLinksAtomic(const std::string &file_path,
+                                  const std::string &expected_source_id,
+                                  const std::vector<NoteLinkBinding> &bindings, bool &out_changed);
   // Attaches a STAGED imported folder bundle to @dest_folder_path under @name.
   // See vxcore_folder_attach_imported() in the public header for the full
   // contract; this implements the journaled commit protocol.

@@ -72,6 +72,10 @@ class SqliteMetadataStore : public MetadataStore {
   std::vector<StoreFileRecord> ListFiles(const std::string& folder_id) override;
   bool MoveFile(const std::string& file_id, const std::string& new_folder_id) override;
   bool ReadNoteLinks(std::vector<StoreNoteLink> &out) override;
+  bool ReadNoteLinksBySource(const std::string &source_id,
+                             std::vector<StoreNoteLink> &out) override;
+  bool ReadNoteLinksByTarget(const std::string &target_id,
+                             std::vector<StoreNoteLink> &out) override;
 
   // --- Tag Definition Operations ---
   bool CreateOrUpdateTag(const StoreTagRecord& tag) override;

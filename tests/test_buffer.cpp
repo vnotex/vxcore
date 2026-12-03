@@ -9266,8 +9266,12 @@ struct LinkSaveFixture {
   int SaveSibling() {
     EncryptionTestString sibling;
     ASSERT_EQ(vxcore_buffer_open(Context(), Book(), "target.md", &sibling.value), VXCORE_OK);
-    ASSERT_EQ(vxcore_buffer_set_content_raw(Context(), sibling.value, "sibling", 7), VXCORE_OK);
-    ASSERT_EQ(vxcore_buffer_save(Context(), sibling.value), VXCORE_OK);
+    MemorySaveHandle save;
+    ASSERT_EQ(vxcore_buffer_prepare_note_link_save(Context(), sibling.value, "sibling", 7,
+                                                   "sibling", 7, "[]", "[]", &save.value),
+              VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_execute_save(save.value), VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_complete_save(Context(), sibling.value, save.value), VXCORE_OK);
     ASSERT_EQ(vxcore_buffer_close(Context(), sibling.value), VXCORE_OK);
     return 0;
   }
@@ -9300,8 +9304,12 @@ int test_note_link_ordinary_save_and_backup_registration() {
   const auto before = read_file_content(fixture.ConfigPath());
   ASSERT_EQ(vxcore_buffer_write_backup(fixture.Context(), fixture.buffer.value), VXCORE_OK);
   ASSERT_EQ(read_file_content(fixture.ConfigPath()), before);
+  // Ordinary save writes body only and does not mutate vx.json link metadata.
   ASSERT_EQ(vxcore_buffer_save(fixture.Context(), fixture.buffer.value), VXCORE_OK);
   ASSERT_EQ(read_file_content(fixture.BodyPath()), body);
+  ASSERT_EQ(read_file_content(fixture.ConfigPath()), before);
+  // Explicit paired note-link save still registers links and preserves metadata.
+  ASSERT_EQ(fixture.Save(body, body, nlohmann::json::array()), 0);
   ASSERT_EQ(fixture.Bindings(), OneBinding("target.md#anchor", fixture.target.value));
   ASSERT_EQ(fixture.Metadata().at("color"), "blue");
   const std::string last = "[last](target.md#anchor)\n";
@@ -9315,6 +9323,14 @@ int test_note_link_ordinary_save_and_backup_registration() {
   ASSERT_EQ(vxcore_buffer_write_backup(fixture.Context(), fixture.buffer.value), VXCORE_OK);
   ASSERT_TRUE(fixture.Bindings().empty());
   ASSERT_EQ(vxcore_buffer_recover_backup(fixture.Context(), fixture.buffer.value), VXCORE_OK);
+  ASSERT_EQ(read_file_content(fixture.BodyPath()), body);
+  // Explicit single-file sync updates vx.json + SQLite without blocking ordinary save.
+  int changed = 0;
+  ASSERT_EQ(vxcore_note_links_sync_file(fixture.Context(), fixture.Book(), "source.md",
+                                        fixture.source.value, body.data(), body.size(), "[]", 0,
+                                        &changed),
+            VXCORE_OK);
+  ASSERT_EQ(changed, 1);
   ASSERT_EQ(fixture.Bindings(), OneBinding("target.md#anchor", fixture.target.value));
   return 0;
 }

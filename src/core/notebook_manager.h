@@ -57,7 +57,8 @@ class NotebookManager {
                                std::map<std::string, NoteLinkLocation> &out);
   std::vector<Notebook *> GetOpenBundledNotebooks();
   const std::vector<std::string> &GetTextEncodings() const;
-
+  bool IsMarkdownPath(const std::string &path) const;
+  NoteLinkLocation ResolveNoteLinkFast(const std::string &node_id);
   // T14 of open-notebook-remote-readonly: persist the per-device read-only
   // flag for a notebook into session.json. Updates the matching
   // NotebookRecord.read_only and rewrites session config. No-op if the

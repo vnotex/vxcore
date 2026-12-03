@@ -19,8 +19,8 @@
 #include "metadata_store.h"
 #include "notebook_manager.h"
 #include "utils/file_utils.h"
+#include "utils/logger.h"
 #include "utils/utils.h"
-
 namespace vxcore {
 namespace {
 namespace fs = std::filesystem;
@@ -85,8 +85,85 @@ VxCoreError Source(const std::vector<NoteLinkNode> &inventory, const std::string
     if (node.notebook_id == notebook_id && node.path == path) out = &node;
   }
   if (!out) return VXCORE_ERR_NOT_FOUND;
-  if (out->id != id || identities != 1) return VXCORE_ERR_INVALID_STATE;
+  if (out->id != id || identities != 1) {
+    VXCORE_LOG_WARN("NoteLinks::Source: identity mismatch notebook=%s path=%s expected=%s actual=%s count=%zu",
+                    notebook_id.c_str(), path.c_str(), id.c_str(), out->id.c_str(), identities);
+    return VXCORE_ERR_INVALID_STATE;
+  }
   return out->is_markdown && NoteLinks::IsOrdinarySource(*out) ? VXCORE_OK : VXCORE_ERR_UNSUPPORTED;
+}
+
+// Targeted DB-first, single-folder-fallback lookup for a single file record.
+// Never walks unrelated folders or calls CollectNodeInventory().
+VxCoreError LoadSourceDirect(NotebookManager &manager, const std::string &notebook_id,
+                             const std::string &path, const std::string &expected_id,
+                             NoteLinkNode &out) {
+  out = {};
+  if (!ValidIdentity(expected_id) || path.empty() || path != CleanPath(path))
+    return VXCORE_ERR_INVALID_PARAM;
+  auto *notebook = manager.GetNotebook(notebook_id);
+  if (!notebook) return VXCORE_ERR_NOT_FOUND;
+  if (notebook->GetType() != NotebookType::Bundled) return VXCORE_ERR_UNSUPPORTED;
+  auto *folders = dynamic_cast<BundledFolderManager *>(notebook->GetFolderManager());
+  if (!folders) return VXCORE_ERR_INVALID_STATE;
+
+  // Always read the single parent folder's vx.json directly for authoritative
+  // source metadata (O(1) single-file read, never recursive).
+  FileRecord record;
+  const auto err = folders->ReadFileRecordDirect(path, record);
+  if (err != VXCORE_OK) return err;
+  if (record.id != expected_id) {
+    VXCORE_LOG_WARN("NoteLinks::LoadSourceDirect: id mismatch notebook=%s path=%s expected=%s actual=%s",
+                    notebook_id.c_str(), path.c_str(), expected_id.c_str(), record.id.c_str());
+    return VXCORE_ERR_INVALID_STATE;
+  }
+  out.notebook_id = notebook_id;
+  out.id = record.id;
+  out.path = path;
+  out.is_folder = false;
+  out.metadata = std::move(record.metadata);
+  out.is_markdown = manager.IsMarkdownPath(path);
+  return out.is_markdown && NoteLinks::IsOrdinarySource(out) ? VXCORE_OK : VXCORE_ERR_UNSUPPORTED;
+}
+
+// Targeted DB-first, single-folder-fallback lookup of a target file by absolute path.
+// Returns empty string if the target is not an existing indexed file in any open bundled notebook.
+std::string LookupTargetIdByPath(NotebookManager &manager, const fs::path &absolute_target) {
+  const auto normalized = CleanFsPath(absolute_target);
+  std::string found_id;
+  for (auto *notebook : manager.GetOpenBundledNotebooks()) {
+    if (!IsPathWithin(notebook->GetRootFolder(), normalized, false)) continue;
+    const auto rel_path =
+        CleanPath(PathToGenericUtf8(PathFromUtf8(normalized).lexically_relative(
+            PathFromUtf8(notebook->GetRootFolder()))));
+    if (rel_path.empty() || rel_path == ".") continue;
+    std::string candidate_id;
+    // 1. Try SQLite DB first (O(1) indexed lookup).
+    if (auto *store = notebook->GetMetadataStore(); store && store->IsOpen()) {
+      if (const auto file = store->GetFileByPath(rel_path)) {
+        candidate_id = file->id;
+      }
+    }
+    // 2. Fallback to single parent folder's vx.json (non-recursive) on DB miss.
+    if (candidate_id.empty()) {
+      if (auto *folders = dynamic_cast<BundledFolderManager *>(notebook->GetFolderManager())) {
+        FileRecord record;
+        if (folders->ReadFileRecordDirect(rel_path, record) == VXCORE_OK && !record.id.empty()) {
+          candidate_id = record.id;
+          // Publish the single discovered target (and its ancestor chain only) to SQLite
+          // so subsequent DB-only ResolveNoteLinkFast() calls find it immediately.
+          folders->CompleteNoteLinkSave(rel_path);
+        }
+      }
+    }
+    if (candidate_id.empty()) continue;
+    std::error_code ec;
+    const auto status = fs::symlink_status(PathFromUtf8(notebook->GetAbsolutePath(rel_path)), ec);
+    if (ec || !fs::is_regular_file(status)) continue;
+    if (!found_id.empty() && found_id != candidate_id) return {};
+    found_id = candidate_id;
+  }
+  return found_id;
 }
 
 using Roots = std::map<std::string, std::string>;
@@ -234,87 +311,129 @@ VxCoreError NoteLinks::GetBindings(NotebookManager &manager, const std::string &
                                    const std::string &path, const std::string &source_id,
                                    std::vector<NoteLinkBinding> &out) {
   out.clear();
-  auto *notebook = manager.GetNotebook(notebook_id);
-  if (!notebook) return VXCORE_ERR_NOT_FOUND;
-  if (notebook->GetType() != NotebookType::Bundled) return VXCORE_ERR_UNSUPPORTED;
-  std::vector<NoteLinkNode> inventory;
-  auto error = manager.CollectNodeInventory(inventory);
-  if (error != VXCORE_OK) return error;
-  const NoteLinkNode *source = nullptr;
-  error = Source(inventory, notebook_id, path, source_id, source);
-  return error == VXCORE_OK ? ReadBindings(source->metadata, out) : error;
+  NoteLinkNode source;
+  const auto error = LoadSourceDirect(manager, notebook_id, path, source_id, source);
+  return error == VXCORE_OK ? ReadBindings(source.metadata, out) : error;
 }
 
 VxCoreError NoteLinks::Reconcile(NotebookManager &manager, const std::string &notebook_id,
                                  const std::string &source_path, const std::string &source_id,
                                  const std::string &utf8, const std::vector<NoteLinkBinding> &draft,
-                                 std::vector<NoteLinkBinding> &out, size_t *unavailable) {
+                                 std::vector<NoteLinkBinding> &out, size_t *unavailable,
+                                 bool draft_is_complete) {
   out.clear();
+  if (unavailable) *unavailable = 0;
+  NoteLinkNode source;
+  auto error = LoadSourceDirect(manager, notebook_id, source_path, source_id, source);
+  if (error != VXCORE_OK) return error;
+  std::unordered_map<std::string, std::string> known;
+  for (const auto &binding : draft) {
+    if (!ValidUrl(binding.url) || !ValidIdentity(binding.target_id) ||
+        !known.emplace(binding.url, binding.target_id).second) {
+      VXCORE_LOG_WARN("NoteLinks::Reconcile: invalid or duplicate draft binding url=%s targetId=%s",
+                      binding.url.c_str(), binding.target_id.c_str());
+      return VXCORE_ERR_INVALID_STATE;
+    }
+  }
+  if (!draft_is_complete) {
+    // Preserve surviving authoritative URLs unless caller supplies a complete draft map.
+    std::vector<NoteLinkBinding> established;
+    error = NoteLinks::ReadBindings(source.metadata, established);
+    if (error != VXCORE_OK) return error;
+    for (const auto &binding : established) {
+      const auto inserted = known.emplace(binding.url, binding.target_id);
+      if (!inserted.second && inserted.first->second != binding.target_id) {
+        VXCORE_LOG_WARN("NoteLinks::Reconcile: conflicting binding for url=%s", binding.url.c_str());
+        return VXCORE_ERR_INVALID_STATE;
+      }
+    }
+  }
   auto *source_notebook = manager.GetNotebook(notebook_id);
   if (!source_notebook) return VXCORE_ERR_NOT_FOUND;
-  if (source_notebook->GetType() != NotebookType::Bundled) return VXCORE_ERR_UNSUPPORTED;
-  std::vector<NoteLinkNode> inventory;
-  auto error = manager.CollectNodeInventory(inventory);
-  if (error != VXCORE_OK) return error;
-  Roots roots;
-  Locations locations;
-  for (auto *notebook : manager.GetOpenBundledNotebooks())
-    roots.emplace(notebook->GetId(), notebook->GetRootFolder());
-  error = manager.ResolveNoteLinks(inventory, locations);
-  if (error != VXCORE_OK) return error;
-  const NoteLinkNode *source = nullptr;
-  error = Source(inventory, notebook_id, source_path, source_id, source);
-  if (error != VXCORE_OK) return error;
-  const auto paths = BuildPathIndex(inventory, roots);
-  return ReconcileSnapshot(*source, roots, locations, paths, utf8, draft, out, unavailable);
+  const auto base =
+      (PathFromUtf8(source_notebook->GetRootFolder()) / PathFromUtf8(source.path)).parent_path();
+  std::unordered_set<std::string> seen;
+  for (const auto &span : MarkdownHandler().DiscoverNoteLinks(utf8)) {
+    std::string local;
+    if (span.is_image || !LocalPath(span.url, local) || !seen.insert(span.url).second) continue;
+    const auto previous = known.find(span.url);
+    if (previous != known.end()) {
+      out.push_back({span.url, previous->second});
+      if (unavailable) {
+        const auto loc = manager.ResolveNoteLinkFast(previous->second);
+        if (loc.status != NoteLinkStatus::Unique) ++*unavailable;
+      }
+      continue;
+    }
+    const auto destination = PathFromUtf8(local);
+    const auto target_id =
+        LookupTargetIdByPath(manager, destination.is_absolute() ? destination : base / destination);
+    if (target_id.empty()) {
+      if (unavailable) ++*unavailable;
+      continue;
+    }
+    out.push_back({span.url, target_id});
+  }
+  return VXCORE_OK;
+}
+
+VxCoreError NoteLinks::SyncFile(NotebookManager &manager, const std::string &notebook_id,
+                                const std::string &source_path, const std::string &source_id,
+                                const std::string &utf8, const std::vector<NoteLinkBinding> &draft,
+                                bool draft_is_complete, bool &out_changed) {
+  out_changed = false;
+  auto *notebook = manager.GetNotebook(notebook_id);
+  if (!notebook) return VXCORE_ERR_NOT_FOUND;
+  if (notebook->GetType() != NotebookType::Bundled) return VXCORE_ERR_UNSUPPORTED;
+  auto *folders = dynamic_cast<BundledFolderManager *>(notebook->GetFolderManager());
+  if (!folders) return VXCORE_ERR_INVALID_STATE;
+  std::vector<NoteLinkBinding> reconciled;
+  const auto err = Reconcile(manager, notebook_id, source_path, source_id, utf8, draft, reconciled,
+                             nullptr, draft_is_complete);
+  if (err != VXCORE_OK) return err;
+  return folders->SyncFileLinksAtomic(source_path, source_id, reconciled, out_changed);
 }
 
 VxCoreError NoteLinks::Query(NotebookManager &manager, const std::string &node_id, bool incoming,
                              std::vector<NoteLinkEdge> &out) {
   out.clear();
-  std::vector<NoteLinkNode> inventory;
-  auto error = manager.CollectNodeInventory(inventory);
-  if (error != VXCORE_OK) return error;
   std::vector<NoteLinkEdge> result;
   Locations locations;
-  std::unordered_map<std::string, size_t> identity_counts;
-  for (const auto &node : inventory) ++identity_counts[node.id];
   for (auto *notebook : manager.GetOpenBundledNotebooks()) {
-    std::vector<StoreNoteLink> expected, cached;
-    std::map<std::string, const NoteLinkNode *> sources;
-    for (const auto &node : inventory) {
-      if (node.notebook_id != notebook->GetId() || !IsOrdinarySource(node)) continue;
-      if (!sources.emplace(node.id, &node).second) return VXCORE_ERR_INVALID_STATE;
-      std::vector<NoteLinkBinding> bindings;
-      error = ReadBindings(node.metadata, bindings);
-      if (error != VXCORE_OK) return error;
-      for (const auto &binding : bindings)
-        expected.push_back({node.id, binding.url, binding.target_id});
-    }
-    std::sort(expected.begin(), expected.end(), [](const StoreNoteLink &a, const StoreNoteLink &b) {
-      return std::tie(a.source_id, a.url) < std::tie(b.source_id, b.url);
-    });
     auto *store = notebook->GetMetadataStore();
-    if (!store) return VXCORE_ERR_DATABASE;
-    if (!store->ReadNoteLinks(cached) || !SameEdges(expected, cached)) {
-      // Rebuild only a stale/missing cache, never infer a relationship from bodies.
-      error = notebook->RebuildCache();
-      if (error != VXCORE_OK || !store->ReadNoteLinks(cached) || !SameEdges(expected, cached))
-        return VXCORE_ERR_DATABASE;
+    if (!store || !store->IsOpen()) return VXCORE_ERR_DATABASE;
+    const auto cache_flag = store->GetNotebookMetadata("note_links_cache_complete");
+    if (cache_flag.has_value() && *cache_flag == "0") {
+      VXCORE_LOG_WARN("NoteLinks::Query: cache marked incomplete/dirty for notebook=%s; rebuild cache from JSON metadata",
+                      notebook->GetId().c_str());
+      return VXCORE_ERR_DATABASE;
     }
-    for (const auto &edge : cached) {
-      if ((incoming ? edge.target_id : edge.source_id) != node_id) continue;
-      const auto source = sources.find(edge.source_id);
-      if (source == sources.end()) return VXCORE_ERR_INVALID_STATE;
-      if (!source->second->is_markdown) continue;
-      if (identity_counts.at(edge.source_id) != 1) return VXCORE_ERR_INVALID_STATE;
+    std::vector<StoreNoteLink> edges;
+    const bool ok = incoming ? store->ReadNoteLinksByTarget(node_id, edges)
+                             : store->ReadNoteLinksBySource(node_id, edges);
+    if (!ok) {
+      VXCORE_LOG_WARN("NoteLinks::Query: DB query failed for notebook=%s; rebuild cache from JSON metadata",
+                      notebook->GetId().c_str());
+      return VXCORE_ERR_DATABASE;
+    }
+    for (const auto &edge : edges) {
+      const auto source_path = store->GetNodePathById(edge.source_id);
+      if (source_path.empty() || !manager.IsMarkdownPath(source_path)) continue;
+      const auto source_file = store->GetFile(edge.source_id);
+      if (!source_file.has_value()) continue;
+      NoteLinkNode source_node{notebook->GetId(), edge.source_id, source_path, false,
+                               nlohmann::json::parse(
+                                   source_file->metadata.empty() ? "{}" : source_file->metadata,
+                                   nullptr, false),
+                               true};
+      if (!IsOrdinarySource(source_node)) continue;
       auto target = locations.find(edge.target_id);
-      if (target == locations.end())
+      if (target == locations.end()) {
         target =
-            locations.emplace(edge.target_id, manager.ResolveNoteLink(edge.target_id, inventory))
-                .first;
+            locations.emplace(edge.target_id, manager.ResolveNoteLinkFast(edge.target_id)).first;
+      }
       result.push_back(
-          {notebook->GetId(), edge.source_id, source->second->path, edge.url, target->second});
+          {notebook->GetId(), edge.source_id, source_path, edge.url, target->second});
     }
   }
   out = std::move(result);
@@ -492,6 +611,14 @@ VxCoreError NoteLinkRefresh::Complete(NotebookManager &manager) {
   if (!folders) return VXCORE_ERR_INVALID_STATE;
   for (const auto &entry : entries_) {
     if (entry.changed) folders->CompleteNoteLinkSave(entry.path);
+  }
+  // Refresh scanned authoritative vx.json files; rebuild cache if marked incomplete
+  // or to publish any out-of-band vx.json bindings that were unchanged by refresh.
+  if (auto *store = notebook->GetMetadataStore()) {
+    const auto flag = store->GetNotebookMetadata("note_links_cache_complete");
+    if (!flag.has_value() || *flag != "1") {
+      notebook->RebuildCache();
+    }
   }
   return VXCORE_OK;
 }

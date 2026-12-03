@@ -515,32 +515,8 @@ VxCoreError BufferManager::SaveBuffer(const std::string &id) {
   if (buffer->IsVirtual() && !buffer->IsMemoryBacked()) return VXCORE_OK;
   if (buffer->IsMemoryBacked()) return buffer->SaveContent({});
 
-  if (IsLinkedMarkdown(*buffer, config_manager_->GetConfig().file_types)) {
-    const auto &body = buffer->GetContent();
-    std::string utf8(body.begin(), body.end());
-    std::string metadata_json;
-    auto error = buffer->GetNotebook()->GetFolderManager()->GetFileMetadata(buffer->GetFilePath(),
-                                                                            metadata_json);
-    if (error != VXCORE_OK) return error;
-    const auto metadata = nlohmann::json::parse(metadata_json);
-    const auto bindings = metadata.value(kJsonKeyLinks, nlohmann::json::array());
-    bool decoded = IsUtf8Snapshot(utf8);
-    if (!decoded) {
-      std::string converted;
-      decoded = DecodeText(utf8, config_manager_->GetConfig().search.encodings, converted);
-      if (decoded) utf8 = std::move(converted);
-    }
-    if (decoded) {
-      std::unique_ptr<BufferSaveSnapshot> snapshot;
-      error = PrepareNoteLinkSave(id, body.data(), body.size(), utf8, bindings, bindings, snapshot);
-      if (error != VXCORE_OK) return error;
-      snapshot->Execute();
-      return CompleteSave(id, *snapshot);
-    }
-    // The legacy raw-byte ABI has no caller codec. Unsupported encodings must
-    // use the explicit paired API rather than leave established bindings stale.
-    if (!bindings.empty()) return VXCORE_ERR_UNSUPPORTED;
-  }
+  // Bidirectional links are synchronized on buffer close/replacement and Graph
+  // View open, not during ordinary buffer saves.
 
   // Resolve full path for saving
   std::string full_path = buffer->ResolveFullPath();

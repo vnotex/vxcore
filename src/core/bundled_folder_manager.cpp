@@ -1954,7 +1954,7 @@ VxCoreError BundledFolderManager::SyncMetadataStoreFromConfigs() {
 
   // Start from root folder with empty parent_id
   bool success = sync_folder(".", "");
-
+  if (success && !store->SetNotebookMetadata("note_links_cache_complete", "1")) success = false;
   if (last_sync && !store->SetNotebookMetadata("last_sync_utc", *last_sync)) success = false;
   if (!success) {
     return VXCORE_ERR_IO;
@@ -2032,7 +2032,11 @@ VxCoreError ImportSafePath(const fs::path &root, const fs::path &path,
     error = GetFileIdentity(current, identity);
     if (error != VXCORE_OK) return error;
     auto next = it;
-    if (++next != relative.end() && !identity.directory) return VXCORE_ERR_INVALID_STATE;
+    if (++next != relative.end() && !identity.directory) {
+      VXCORE_LOG_WARN("ImportSafePath: intermediate path is not a directory: %s",
+                      PathToUtf8(current).c_str());
+      return VXCORE_ERR_INVALID_STATE;
+    }
   }
   return VXCORE_OK;
 }
@@ -2046,7 +2050,11 @@ VxCoreError ImportReadBytes(const fs::path &path, std::string &bytes,
   std::ifstream input(path, std::ios::binary | std::ios::ate);
   if (!input) return VXCORE_ERR_IO;
   const auto size = input.tellg();
-  if (size < 0 || static_cast<uint64_t>(size) > limit) return VXCORE_ERR_INVALID_STATE;
+  if (size < 0 || static_cast<uint64_t>(size) > limit) {
+    VXCORE_LOG_WARN("ImportReadBytes: file exceeds limit or invalid size: path=%s size=%lld",
+                    PathToUtf8(path).c_str(), static_cast<long long>(size));
+    return VXCORE_ERR_INVALID_STATE;
+  }
   bytes.resize(static_cast<size_t>(size));
   input.seekg(0);
   if (!bytes.empty()) input.read(&bytes[0], static_cast<std::streamsize>(bytes.size()));
@@ -2059,25 +2067,44 @@ bool ImportId(const std::string &id) {
 }
 
 VxCoreError ImportParseConfig(const std::string &bytes, FolderConfig &config,
-                              nlohmann::json *out_json = nullptr) {
+                              nlohmann::json *out_json = nullptr,
+                              const fs::path *source_path = nullptr) {
+  const std::string path_str = source_path ? PathToUtf8(*source_path) : std::string("<unknown>");
   try {
     auto json = nlohmann::json::parse(bytes);
     if (!json.is_object() || !json.contains("id") || !json["id"].is_string() ||
         !ImportId(json["id"].get<std::string>()) || !json.contains("name") ||
         !json["name"].is_string() || !json.contains("files") || !json["files"].is_array() ||
-        !json.contains("folders") || !json["folders"].is_array()) return VXCORE_ERR_INVALID_STATE;
+        !json.contains("folders") || !json["folders"].is_array()) {
+      VXCORE_LOG_WARN("ImportParseConfig: malformed vx.json structure: path=%s", path_str.c_str());
+      return VXCORE_ERR_INVALID_STATE;
+    }
     std::unordered_set<std::string> names;
     for (const auto &entry : json["folders"]) {
-      if (!entry.is_string()) return VXCORE_ERR_INVALID_STATE;
+      if (!entry.is_string()) {
+        VXCORE_LOG_WARN("ImportParseConfig: non-string folder entry in %s", path_str.c_str());
+        return VXCORE_ERR_INVALID_STATE;
+      }
       const auto name = entry.get<std::string>();
-      if (!ImportName(name) || !names.insert(name).second) return VXCORE_ERR_INVALID_STATE;
+      if (!ImportName(name) || !names.insert(name).second) {
+        VXCORE_LOG_WARN("ImportParseConfig: invalid or duplicate folder name '%s' in %s",
+                        name.c_str(), path_str.c_str());
+        return VXCORE_ERR_INVALID_STATE;
+      }
     }
     for (const auto &entry : json["files"]) {
       if (!entry.is_object() || !entry.contains("id") || !entry["id"].is_string() ||
           !ImportId(entry["id"].get<std::string>()) || !entry.contains("name") ||
-          !entry["name"].is_string()) return VXCORE_ERR_INVALID_STATE;
+          !entry["name"].is_string()) {
+        VXCORE_LOG_WARN("ImportParseConfig: malformed file entry in %s", path_str.c_str());
+        return VXCORE_ERR_INVALID_STATE;
+      }
       const auto name = entry["name"].get<std::string>();
-      if (!ImportName(name) || !names.insert(name).second) return VXCORE_ERR_INVALID_STATE;
+      if (!ImportName(name) || !names.insert(name).second) {
+        VXCORE_LOG_WARN("ImportParseConfig: invalid or duplicate file name '%s' in %s",
+                        name.c_str(), path_str.c_str());
+        return VXCORE_ERR_INVALID_STATE;
+      }
     }
     config = FolderConfig::FromJson(json);
     if (out_json) *out_json = std::move(json);
@@ -2099,15 +2126,19 @@ VxCoreError ImportScan(const fs::path &root, const fs::path &metadata,
                        std::vector<ImportFolderRecord> &folders, std::vector<std::string> &ids,
                        unsigned depth = 0, size_t id_limit = kImportIdLimit,
                        bool retain_configs = true) {
-  if (depth > kImportDepthLimit || !ImportRelative(relative) || ids.size() >= id_limit)
+  if (depth > kImportDepthLimit || !ImportRelative(relative) || ids.size() >= id_limit) {
+    VXCORE_LOG_WARN("ImportScan: invalid depth/relative/id_limit: relative=%s depth=%u ids=%zu",
+                    relative.c_str(), depth, ids.size());
     return VXCORE_ERR_INVALID_STATE;
-  auto error = ImportSafePath(root, metadata / "vx.json");
+  }
+  const auto config_path = metadata / "vx.json";
+  auto error = ImportSafePath(root, config_path);
   if (error != VXCORE_OK) return error;
   std::string bytes;
-  error = ImportReadBytes(metadata / "vx.json", bytes);
+  error = ImportReadBytes(config_path, bytes);
   if (error != VXCORE_OK) return error;
   FolderConfig config;
-  error = ImportParseConfig(bytes, config);
+  error = ImportParseConfig(bytes, config, nullptr, &config_path);
   if (error != VXCORE_OK) return error;
   if (config.files.size() > id_limit - ids.size() - 1) return VXCORE_ERR_INVALID_STATE;
   ids.push_back(config.id);
@@ -2423,8 +2454,54 @@ VxCoreError BundledFolderManager::CompleteNoteLinkSave(const std::string &path) 
       if (!file)
         result = VXCORE_ERR_NOT_FOUND;
       else if (!store->GetFolder(config->id)) {
-        // Only a cold/missing ancestor cache needs a full metadata rebuild.
-        result = SyncMetadataStoreFromConfigs();
+        // Non-recursive ancestor folder population: ensure only the chain from
+        // root to `parent` exists in SQLite without walking unrelated folders.
+        std::vector<std::string> chain;
+        chain.push_back(".");
+        if (!parent.empty() && parent != ".") {
+          std::string acc;
+          for (const auto &part : PathFromUtf8(parent)) {
+            const auto name = PathToUtf8(part);
+            if (name.empty() || name == ".") continue;
+            acc = acc.empty() ? name : acc + "/" + name;
+            chain.push_back(acc);
+          }
+        }
+        if (!store->BeginTransaction()) {
+          result = VXCORE_ERR_DATABASE;
+        } else {
+          struct CacheTransaction {
+            MetadataStore *store;
+            bool committed = false;
+            ~CacheTransaction() {
+              if (!committed) {
+                try {
+                  store->RollbackTransaction();
+                } catch (...) {
+                }
+              }
+            }
+          } transaction{store};
+          bool ok = true;
+          std::string parent_id;
+          for (const auto &dir : chain) {
+            std::unique_ptr<FolderConfig> dir_cfg;
+            if (LoadFolderConfig(dir, dir_cfg) != VXCORE_OK || !dir_cfg) {
+              ok = false;
+              break;
+            }
+            if (!store->GetFolder(dir_cfg->id)) {
+              if (!store->CreateFolder(ToStoreFolderRecord(*dir_cfg, parent_id))) {
+                ok = false;
+                break;
+              }
+            }
+            parent_id = dir_cfg->id;
+          }
+          if (ok) ok = store->CreateFile(ToStoreFileRecord(*file, config->id));
+          transaction.committed = ok && store->CommitTransaction();
+          if (!transaction.committed) result = VXCORE_ERR_DATABASE;
+        }
       } else if (!store->BeginTransaction())
         result = VXCORE_ERR_DATABASE;
       else {
@@ -2447,7 +2524,10 @@ VxCoreError BundledFolderManager::CompleteNoteLinkSave(const std::string &path) 
       if (result == VXCORE_OK) CacheConfig(parent, std::move(config));
     } else if (!store)
       result = VXCORE_ERR_DATABASE;
-    if (result != VXCORE_OK) InvalidateCache(parent);
+    if (result != VXCORE_OK) {
+      InvalidateCache(parent);
+      if (store) store->SetNotebookMetadata("note_links_cache_complete", "0");
+    }
     EmitEvent(events::kFolderConfigChanged,
               {{kJsonKeyNotebookId, notebook_->GetId()}, {"path", parent}});
     EmitEvent(events::kFileMetadataUpdated,
@@ -2457,11 +2537,139 @@ VxCoreError BundledFolderManager::CompleteNoteLinkSave(const std::string &path) 
     // is not permission to roll back it or leave the editor falsely dirty.
     try {
       ClearCache();
+      if (auto *store = notebook_->GetMetadataStore()) {
+        store->SetNotebookMetadata("note_links_cache_complete", "0");
+      }
     } catch (...) {
     }
     result = VXCORE_ERR_DATABASE;
   }
   return result;
+}
+
+VxCoreError BundledFolderManager::ReadFileRecordDirect(const std::string &file_path,
+                                                       FileRecord &out_record,
+                                                       std::string *out_parent_id) const {
+  out_record = {};
+  if (out_parent_id) out_parent_id->clear();
+  const auto clean = GetCleanRelativePath(file_path);
+  if (clean.empty() || clean == ".") return VXCORE_ERR_INVALID_PARAM;
+  const auto [folder_path, file_name] = SplitPath(clean);
+  const auto config_path = PathFromUtf8(GetConfigPath(folder_path));
+  if (!fs::exists(config_path)) return VXCORE_ERR_NOT_FOUND;
+  std::ifstream input(config_path, std::ios::binary);
+  if (!input.is_open()) return VXCORE_ERR_IO;
+  try {
+    nlohmann::json json;
+    input >> json;
+    if (!json.is_object() || !json.contains(kJsonKeyFiles) || !json[kJsonKeyFiles].is_array()) {
+      return VXCORE_ERR_INVALID_STATE;
+    }
+    const auto config = FolderConfig::FromJson(json);
+    for (const auto &file : config.files) {
+      if (file.name == file_name) {
+        out_record = file;
+        if (out_parent_id) *out_parent_id = config.id;
+        return VXCORE_OK;
+      }
+    }
+    return VXCORE_ERR_NOT_FOUND;
+  } catch (const std::exception &) {
+    return VXCORE_ERR_JSON_PARSE;
+  }
+}
+
+VxCoreError BundledFolderManager::SyncFileLinksAtomic(const std::string &file_path,
+                                                      const std::string &expected_source_id,
+                                                      const std::vector<NoteLinkBinding> &bindings,
+                                                      bool &out_changed) {
+  out_changed = false;
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
+  const auto clean = GetCleanRelativePath(file_path);
+  if (clean.empty() || clean == "." || expected_source_id.empty()) {
+    return VXCORE_ERR_INVALID_PARAM;
+  }
+  const auto [folder_path, file_name] = SplitPath(clean);
+  const auto config_path = PathFromUtf8(GetConfigPath(folder_path));
+  if (!fs::exists(config_path)) return VXCORE_ERR_NOT_FOUND;
+  std::ifstream input(config_path, std::ios::binary | std::ios::ate);
+  if (!input.is_open()) return VXCORE_ERR_IO;
+  const auto size = input.tellg();
+  if (size < 0) return VXCORE_ERR_IO;
+  std::string raw(static_cast<size_t>(size), '\0');
+  input.seekg(0);
+  if (!raw.empty() && !input.read(raw.data(), static_cast<std::streamsize>(raw.size()))) {
+    return VXCORE_ERR_IO;
+  }
+  input.close();
+
+  auto json = nlohmann::json::parse(raw, nullptr, false);
+  if (!json.is_object() || !json.contains(kJsonKeyFiles) || !json[kJsonKeyFiles].is_array()) {
+    VXCORE_LOG_WARN("SyncFileLinksAtomic: malformed vx.json: path=%s",
+                    PathToUtf8(config_path).c_str());
+    return VXCORE_ERR_INVALID_STATE;
+  }
+  nlohmann::json *record = nullptr;
+  for (auto &entry : json[kJsonKeyFiles]) {
+    if (!entry.is_object()) continue;
+    if (entry.value(kJsonKeyName, std::string()) == file_name) {
+      if (entry.value(kJsonKeyId, std::string()) != expected_source_id) {
+        return VXCORE_ERR_FILE_CHANGED_OUTSIDE;
+      }
+      record = &entry;
+      break;
+    }
+  }
+  if (!record) return VXCORE_ERR_NOT_FOUND;
+  if (FileRecord::FromJson(*record).CheckProtectionMetadata() != VXCORE_OK) {
+    return VXCORE_ERR_UNSUPPORTED;
+  }
+
+  const auto old_metadata = record->value(kJsonKeyMetadata, nlohmann::json::object());
+  auto new_metadata = old_metadata;
+  if (!new_metadata.is_object()) new_metadata = nlohmann::json::object();
+  const auto merge_err = NoteLinks::MergeBindings(new_metadata, bindings);
+  if (merge_err != VXCORE_OK) return merge_err;
+
+  if (new_metadata == old_metadata) {
+    // Zero disk write to vx.json when metadata.links is unchanged. Still verify
+    // that the SQLite cache for this source matches; repair only on mismatch.
+    if (auto *store = notebook_->GetMetadataStore(); store && store->IsOpen()) {
+      std::vector<StoreNoteLink> cached;
+      bool match = store->ReadNoteLinksBySource(expected_source_id, cached) &&
+                   cached.size() == bindings.size();
+      if (match) {
+        std::vector<StoreNoteLink> expected_rows;
+        expected_rows.reserve(bindings.size());
+        for (const auto &b : bindings) expected_rows.push_back({expected_source_id, b.url, b.target_id});
+        std::sort(expected_rows.begin(), expected_rows.end(),
+                  [](const StoreNoteLink &a, const StoreNoteLink &b) { return a.url < b.url; });
+        for (size_t i = 0; i < cached.size(); ++i) {
+          if (cached[i].url != expected_rows[i].url ||
+              cached[i].target_id != expected_rows[i].target_id) {
+            match = false;
+            break;
+          }
+        }
+      }
+      if (!match) {
+        CompleteNoteLinkSave(clean);
+      }
+    }
+    return VXCORE_OK;
+  }
+
+  (*record)[kJsonKeyMetadata] = std::move(new_metadata);
+  const auto now = GetCurrentTimestampMillis();
+  (*record)[kJsonKeyModifiedUtc] = now;
+  json[kJsonKeyModifiedUtc] = now;
+  const auto write_err = WriteFileAtomic(config_path, json.dump(2), FileAccess::kPrivate);
+  if (write_err != VXCORE_OK) return write_err;
+  out_changed = true;
+  CompleteNoteLinkSave(clean);
+  return VXCORE_OK;
 }
 
 VxCoreError BundledFolderManager::AttachImportedFolder(const std::string &dest_folder_path,
