@@ -360,6 +360,9 @@ void SearchManager::CollectFilesInFolder(
     const std::vector<std::string> &lower_path_patterns,
     const std::vector<std::string> &lower_exclude_path_patterns, bool include_folders,
     std::vector<SearchFileInfo> &out_files, size_t *encrypted_skipped) {
+  if (cancel_flag_ && *cancel_flag_ != 0) {
+    return;
+  }
   const auto lower_folder_path = ToLowerString(folder_path);
   if (MatchesPatterns(lower_folder_path, lower_exclude_path_patterns)) {
     return;
@@ -387,6 +390,9 @@ void SearchManager::CollectFilesInFolder(
   }
 
   for (const auto &folder : contents.folders) {
+    if (cancel_flag_ && *cancel_flag_ != 0) {
+      return;
+    }
     std::string subfolder_path = ConcatenatePaths(folder_path, folder.name);
     const auto lower_subfolder_path = ToLowerString(subfolder_path);
 

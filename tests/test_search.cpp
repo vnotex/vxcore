@@ -5171,6 +5171,130 @@ int test_search_content_throwing_match_no_crash() {
   return 0;
 }
 
+int test_content_search_long_unicode_line_columns() {
+  std::cout << "  Running test_content_search_long_unicode_line_columns..." << std::endl;
+  cleanup_test_dir(get_test_path("test_search_long_unicode"));
+
+  VxCoreContextHandle ctx = nullptr;
+  VxCoreError err = vxcore_context_create(nullptr, &ctx);
+  ASSERT_EQ(err, VXCORE_OK);
+
+  char *notebook_id = nullptr;
+  err =
+      vxcore_notebook_create(ctx, get_test_path("test_search_long_unicode").c_str(),
+                             "{\"name\":\"Long Unicode\"}", VXCORE_NOTEBOOK_BUNDLED, &notebook_id);
+  ASSERT_EQ(err, VXCORE_OK);
+
+  char *file_id = nullptr;
+  err = vxcore_file_create(ctx, notebook_id, ".", "unicode_many.md", &file_id);
+  ASSERT_EQ(err, VXCORE_OK);
+  vxcore_string_free(file_id);
+
+  // Mix BMP CJK (1 UTF-16 unit, 3 UTF-8 bytes), non-BMP emoji (2 UTF-16 units, 4 UTF-8 bytes),
+  // and ASCII ".png" (4 UTF-16 units) repeated many times on a single line.
+  // Each segment "图😀.png " has 1 + 2 + 4 + 1 = 8 UTF-16 code units; ".png" sits at +3..+7.
+  constexpr int kRepeats = 200;
+  std::string line;
+  line.reserve(kRepeats * 16);
+  for (int i = 0; i < kRepeats; ++i) {
+    line += "\xE5\x9B\xBE\xF0\x9F\x98\x80.png ";
+  }
+  char *buf_id = nullptr;
+  err = vxcore_buffer_open(ctx, notebook_id, "unicode_many.md", &buf_id);
+  ASSERT_EQ(err, VXCORE_OK);
+  err = vxcore_buffer_set_content_raw(ctx, buf_id, line.data(), line.size());
+  ASSERT_EQ(err, VXCORE_OK);
+  err = vxcore_buffer_save(ctx, buf_id);
+  ASSERT_EQ(err, VXCORE_OK);
+  err = vxcore_buffer_close(ctx, buf_id);
+  ASSERT_EQ(err, VXCORE_OK);
+  vxcore_string_free(buf_id);
+
+  VxCoreContentSearchResult *result = nullptr;
+  err = vxcore_search_content_typed(ctx, notebook_id, R"({"pattern":".png","maxResults":0})",
+                                    nullptr, &result);
+  ASSERT_EQ(err, VXCORE_OK);
+  ASSERT_NOT_NULL(result);
+  const auto *view = vxcore_content_search_result_view(result);
+  ASSERT_EQ(view->file_count, static_cast<size_t>(1));
+  ASSERT_EQ(view->files[0].match_count, static_cast<size_t>(kRepeats));
+  for (int i = 0; i < kRepeats; ++i) {
+    const auto &m = view->files[0].matches[static_cast<size_t>(i)];
+    ASSERT_EQ(m.line_number, 1);
+    ASSERT_EQ(m.column_start, i * 8 + 3);
+    ASSERT_EQ(m.column_end, i * 8 + 7);
+  }
+  vxcore_content_search_result_free(result);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(get_test_path("test_search_long_unicode"));
+  std::cout << "  ✓ test_content_search_long_unicode_line_columns passed" << std::endl;
+  return 0;
+}
+
+int test_content_search_regex_multibyte_columns() {
+  std::cout << "  Running test_content_search_regex_multibyte_columns..." << std::endl;
+  cleanup_test_dir(get_test_path("test_search_regex_utf8"));
+
+  VxCoreContextHandle ctx = nullptr;
+  VxCoreError err = vxcore_context_create(nullptr, &ctx);
+  ASSERT_EQ(err, VXCORE_OK);
+
+  char *notebook_id = nullptr;
+  err = vxcore_notebook_create(ctx, get_test_path("test_search_regex_utf8").c_str(),
+                               "{\"name\":\"Regex UTF8\"}", VXCORE_NOTEBOOK_BUNDLED, &notebook_id);
+  ASSERT_EQ(err, VXCORE_OK);
+
+  char *file_id = nullptr;
+  err = vxcore_file_create(ctx, notebook_id, ".", "utf8.md", &file_id);
+  ASSERT_EQ(err, VXCORE_OK);
+  vxcore_string_free(file_id);
+
+  // "图X😀Y": BMP CJK (1 UTF-16 unit, 3 UTF-8 bytes), 'X' (col 1..2),
+  // non-BMP emoji (2 UTF-16 units, 4 UTF-8 bytes), 'Y' (col 4..5).
+  const std::string line =
+      "\xE5\x9B\xBE"
+      "X"
+      "\xF0\x9F\x98\x80"
+      "Y";
+  char *buf_id = nullptr;
+  err = vxcore_buffer_open(ctx, notebook_id, "utf8.md", &buf_id);
+  ASSERT_EQ(err, VXCORE_OK);
+  err = vxcore_buffer_set_content_raw(ctx, buf_id, line.data(), line.size());
+  ASSERT_EQ(err, VXCORE_OK);
+  err = vxcore_buffer_save(ctx, buf_id);
+  ASSERT_EQ(err, VXCORE_OK);
+  err = vxcore_buffer_close(ctx, buf_id);
+  ASSERT_EQ(err, VXCORE_OK);
+  vxcore_string_free(buf_id);
+
+  // Byte-oriented std::regex "." matches individual UTF-8 bytes inside "图" and "😀",
+  // but subsequent ASCII matches 'X' and 'Y' must still report exact UTF-16 columns.
+  VxCoreContentSearchResult *result = nullptr;
+  err = vxcore_search_content_typed(
+      ctx, notebook_id, R"({"pattern":".","regex":true,"maxResults":0})", nullptr, &result);
+  ASSERT_EQ(err, VXCORE_OK);
+  ASSERT_NOT_NULL(result);
+  const auto *view = vxcore_content_search_result_view(result);
+  ASSERT_EQ(view->file_count, static_cast<size_t>(1));
+  // 3 bytes ('图') + 1 ('X') + 4 bytes ('😀') + 1 ('Y') = 9 byte matches.
+  ASSERT_EQ(view->files[0].match_count, static_cast<size_t>(9));
+  // Match index 3 is 'X' -> UTF-16 columns 1..2.
+  ASSERT_EQ(view->files[0].matches[3].column_start, 1);
+  ASSERT_EQ(view->files[0].matches[3].column_end, 2);
+  // Match index 8 is 'Y' -> UTF-16 columns 4..5.
+  ASSERT_EQ(view->files[0].matches[8].column_start, 4);
+  ASSERT_EQ(view->files[0].matches[8].column_end, 5);
+  vxcore_content_search_result_free(result);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(get_test_path("test_search_regex_utf8"));
+  std::cout << "  ✓ test_content_search_regex_multibyte_columns passed" << std::endl;
+  return 0;
+}
+
 int main() {
   vxcore_set_test_mode(1);
   vxcore_clear_test_directory();
@@ -5253,6 +5377,8 @@ int main() {
   RUN_TEST(test_raw_search_empty_notebook);
   RUN_TEST(test_raw_search_nested_folders);
   RUN_TEST(test_raw_search_content_in_subfolder);
+  RUN_TEST(test_content_search_long_unicode_line_columns);
+  RUN_TEST(test_content_search_regex_multibyte_columns);
 
   std::cout << "All search tests passed!" << std::endl;
   return 0;
