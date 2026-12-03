@@ -206,7 +206,16 @@ VXCORE_API VxCoreError vxcore_note_links_bind_snapshot(VxCoreContextHandle conte
                                                        const char *expected_source_id,
                                                        const char *utf8, size_t size,
                                                        const char *known_bindings_json,
-                                                       VxCoreNoteLinkBindings **out_result);
+                                                      VxCoreNoteLinkBindings **out_result);
+// Synchronize a single ordinary Markdown note's metadata.links in its parent vx.json
+// and SQLite cache using targeted DB-first + single-folder lookups (never walks
+// unrelated folders). When draft_is_complete != 0, omitted URLs are treated as removed
+// rather than resurrected from persisted bindings.
+VXCORE_API VxCoreError vxcore_note_links_sync_file(VxCoreContextHandle context,
+                                                   const char *notebook_id, const char *path,
+                                                   const char *expected_source_id, const char *utf8,
+                                                   size_t size, const char *known_bindings_json,
+                                                   int draft_is_complete, int *out_changed);
 VXCORE_API VxCoreError vxcore_note_links_resolve(VxCoreContextHandle context, const char *target_id,
                                                  VxCoreNoteLinkLocation **out_result);
 VXCORE_API VxCoreError vxcore_note_links_query(VxCoreContextHandle context, const char *node_id,

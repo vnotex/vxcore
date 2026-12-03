@@ -1584,6 +1584,71 @@ const std::vector<std::string> &NotebookManager::GetTextEncodings() const {
   return config_manager_->GetConfig().search.encodings;
 }
 
+bool NotebookManager::IsMarkdownPath(const std::string &path) const {
+  const auto name = PathFilename(path);
+  const auto dot = name.find_last_of('.');
+  const auto *type = config_manager_->GetConfig().file_types.GetBySuffix(
+      dot == std::string::npos ? name : name.substr(dot + 1));
+  return type && ToLowerString(type->name) == "markdown";
+}
+
+NoteLinkLocation NotebookManager::ResolveNoteLinkFast(const std::string &node_id) {
+  NoteLinkLocation result;
+  result.target_id = node_id;
+  if (node_id.empty()) return result;
+  for (auto *notebook : GetOpenBundledNotebooks()) {
+    nlohmann::json pending;
+    if (NodeTransfer::FindPendingMove(notebook, node_id, pending, this) != VXCORE_OK) {
+      result.status = NoteLinkStatus::RecoveryError;
+      return result;
+    }
+    if (pending.is_object() && !pending.empty()) {
+      result.status = NoteLinkStatus::PendingMove;
+      result.notebook_id = pending.value("destinationNotebookId", notebook->GetId());
+      result.pending_transfer_id = pending.value("destinationTransferId", std::string());
+      return result;
+    }
+  }
+  for (auto *notebook : GetOpenBundledNotebooks()) {
+    auto *store = notebook->GetMetadataStore();
+    if (!store || !store->IsOpen()) {
+      result.status = NoteLinkStatus::RecoveryError;
+      return result;
+    }
+    const auto file = store->GetFile(node_id);
+    const auto folder = store->GetFolder(node_id);
+    if (file.has_value() && folder.has_value()) {
+      result.status = NoteLinkStatus::Ambiguous;
+      result.notebook_id.clear();
+      result.path.clear();
+      return result;
+    }
+    if (file.has_value() || folder.has_value()) {
+      if (result.status == NoteLinkStatus::Unique) {
+        result.status = NoteLinkStatus::Ambiguous;
+        result.notebook_id.clear();
+        result.path.clear();
+        return result;
+      }
+      const bool is_folder = folder.has_value();
+      std::string rel_path = store->GetNodePathById(node_id);
+      if (is_folder && rel_path.empty()) rel_path = ".";
+      NoteLinkNode node;
+      node.notebook_id = notebook->GetId();
+      node.id = node_id;
+      node.path = rel_path;
+      node.is_folder = is_folder;
+      if (NoteLinkNodeExists(*notebook, node)) {
+        result.status = NoteLinkStatus::Unique;
+        result.notebook_id = notebook->GetId();
+        result.path = std::move(rel_path);
+        result.is_folder = is_folder;
+      }
+    }
+  }
+  return result;
+}
+
 std::vector<Notebook *> NotebookManager::GetOpenBundledNotebooks() {
   std::vector<Notebook *> result;
   for (const auto &entry : notebooks_) {
@@ -1591,7 +1656,6 @@ std::vector<Notebook *> NotebookManager::GetOpenBundledNotebooks() {
   }
   return result;
 }
-
 VxCoreError NotebookManager::CollectNodeInventory(std::vector<NoteLinkNode> &out_nodes) {
   out_nodes.clear();
   // Read fresh authoritative metadata on every operation. No lazy-cache watermark

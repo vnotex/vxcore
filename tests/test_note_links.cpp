@@ -274,8 +274,10 @@ int InventoryFindsUncachedAndCrossTypeDuplicates() {
   const auto target = f.File(a, "target.md", "one");
   const auto clone = f.File(b, "clone.md", "two");
   auto config = ReadJson(f.Config(b));
-  config["files"][0]["id"] = target;  // Deliberately absent from SQLite.
+  config["files"][0]["id"] = target;  // Deliberately edited out-of-band in vx.json.
   write_file(f.Config(b), config.dump(2));
+  // After rebuild (or on a cold DB), DB-first resolution detects the duplicate.
+  ASSERT_EQ(vxcore_notebook_rebuild_cache(f.context, b.c_str()), VXCORE_OK);
   VxCoreNoteLinkLocation *location = nullptr;
   ASSERT_EQ(vxcore_note_links_resolve(f.context, target.c_str(), &location), VXCORE_OK);
   ASSERT_EQ(vxcore_note_link_location_view(location)->status, VXCORE_NOTE_LINK_AMBIGUOUS);
@@ -288,9 +290,67 @@ int InventoryFindsUncachedAndCrossTypeDuplicates() {
   config["files"][0]["id"] = clone;
   config["id"] = target;  // Root-folder/file collisions use the same namespace.
   write_file(f.Config(b), config.dump(2));
+  ASSERT_EQ(vxcore_notebook_rebuild_cache(f.context, b.c_str()), VXCORE_OK);
   ASSERT_EQ(vxcore_note_links_resolve(f.context, target.c_str(), &location), VXCORE_OK);
   ASSERT_EQ(vxcore_note_link_location_view(location)->status, VXCORE_NOTE_LINK_AMBIGUOUS);
   vxcore_note_link_location_free(location);
+  return 0;
+}
+
+int SingleFileSyncIgnoresUnrelatedMalformedFolder() {
+  Fixture f;
+  const auto nb = f.Notebook("targeted_sync");
+  const auto target = f.File(nb, "target.md", "target");
+  const auto source = f.File(nb, "source.md", "[x](target.md)\n");
+  // Create an unrelated folder with a malformed vx.json (trailing space name).
+  ASSERT_FALSE(f.File(nb, "other.md", "other", "unrelated").empty());
+  auto bad_cfg = ReadJson(f.Config(nb, "unrelated"));
+  bad_cfg["files"][0]["name"] = "legacy trailing space ";
+  write_file(f.Config(nb, "unrelated"), bad_cfg.dump(2));
+
+  // Targeted sync of source.md must succeed without touching unrelated/vx.json.
+  const std::string body = "[x](target.md)\n";
+  int changed = 0;
+  ASSERT_EQ(vxcore_note_links_sync_file(f.context, nb.c_str(), "source.md", source.c_str(),
+                                        body.data(), body.size(), "[]", 0, &changed),
+            VXCORE_OK);
+  ASSERT_EQ(changed, 1);
+  ASSERT_EQ(f.Metadata(nb, source)["links"][0]["targetId"], target);
+
+  // Second sync with identical bindings is a zero-write no-op.
+  const auto config_before = Bytes(f.Config(nb));
+  changed = 1;
+  ASSERT_EQ(vxcore_note_links_sync_file(f.context, nb.c_str(), "source.md", source.c_str(),
+                                        body.data(), body.size(), "[]", 0, &changed),
+            VXCORE_OK);
+  ASSERT_EQ(changed, 0);
+  ASSERT_EQ(Bytes(f.Config(nb)), config_before);
+
+  // If DB write-through fails during single-file sync, vx.json still commits
+  // best-effort, and subsequent DB-only Query explicitly reports VXCORE_ERR_DATABASE
+  // so the caller can prompt the user to rebuild the DB from JSON metadata.
+  char *local = nullptr;
+  ASSERT_EQ(vxcore_context_get_data_path(f.context, VXCORE_DATA_LOCAL, &local), VXCORE_OK);
+  const auto db_path = std::string(local) + "/notebooks/" + nb + "/metadata.db";
+  vxcore_string_free(local);
+  sqlite3 *raw_db = nullptr;
+  ASSERT_EQ(sqlite3_open_v2(db_path.c_str(), &raw_db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+  std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw_db, sqlite3_close);
+  ASSERT_EQ(sqlite3_exec(raw_db,
+                         "CREATE TRIGGER fail_sync_links BEFORE INSERT ON file_links BEGIN "
+                         "SELECT RAISE(FAIL,'forced'); END;",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  const std::string body2 = "[y](target.md#s2)\n";
+  changed = 0;
+  ASSERT_EQ(vxcore_note_links_sync_file(f.context, nb.c_str(), "source.md", source.c_str(),
+                                        body2.data(), body2.size(), "[]", 1, &changed),
+            VXCORE_OK);
+  ASSERT_EQ(changed, 1);
+  ASSERT_EQ(f.Metadata(nb, source)["links"][0]["url"], "target.md#s2");
+  VxCoreNoteLinkQueryResult *q = nullptr;
+  ASSERT_EQ(vxcore_note_links_query(f.context, source.c_str(), false, &q), VXCORE_ERR_DATABASE);
+  ASSERT_NULL(q);
   return 0;
 }
 
@@ -439,11 +499,12 @@ int PairedSaveRegistersAndViewsOwnTheirLifetime() {
   ASSERT_EQ(vxcore_buffer_close(f.context, buffer), VXCORE_OK);
   vxcore_string_free(buffer);
   ASSERT_EQ(vxcore_notebook_close(f.context, nb.c_str()), VXCORE_OK);
-  // Explicit close removes the disposable DB. Reopen reconstructs edges from vx.json.
+  // Explicit close removes the disposable DB. Rebuilding the DB after reopen reconstructs edges from vx.json.
   char *reopened = nullptr;
   ASSERT_EQ(vxcore_notebook_open(f.context, f.roots.at(nb).c_str(), &reopened), VXCORE_OK);
   ASSERT_EQ(std::string(reopened), nb);
   vxcore_string_free(reopened);
+  ASSERT_EQ(vxcore_notebook_rebuild_cache(f.context, nb.c_str()), VXCORE_OK);
   VxCoreNoteLinkQueryResult *query = nullptr;
   ASSERT_EQ(vxcore_note_links_query(f.context, target.c_str(), true, &query), VXCORE_OK);
   ASSERT_EQ(vxcore_note_link_query_result_view(query)->count, size_t(1));
@@ -908,5 +969,6 @@ int main() {
   RUN_TEST(GenericResolutionIncludesRawFilesAndFolders);
   RUN_TEST(GenericResolutionRejectsRawAndMixedCollisions);
   RUN_TEST(RawSourcesNeverAcquireMetadata);
+  RUN_TEST(SingleFileSyncIgnoresUnrelatedMalformedFolder);
   return 0;
 }

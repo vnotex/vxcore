@@ -6,7 +6,7 @@
 #include <unordered_set>
 
 #include "note_links.h"
-
+#include "utils/logger.h"
 namespace vxcore {
 namespace {
 bool ValidIdentity(const std::string &id) {
@@ -33,8 +33,11 @@ VxCoreError NoteLinks::ReadBindings(const nlohmann::json &metadata,
     NoteLinkBinding binding{entry[kJsonKeyUrl].get<std::string>(),
                             entry[kJsonKeyTargetId].get<std::string>()};
     if (!ValidUrl(binding.url) || !ValidIdentity(binding.target_id) ||
-        !urls.insert(binding.url).second)
+        !urls.insert(binding.url).second) {
+      VXCORE_LOG_WARN("NoteLinks::ReadBindings: invalid or duplicate link binding url=%s targetId=%s",
+                      binding.url.c_str(), binding.target_id.c_str());
       return VXCORE_ERR_INVALID_STATE;
+    }
     result.push_back(std::move(binding));
   }
   out = std::move(result);
@@ -56,8 +59,11 @@ VxCoreError NoteLinks::MergeBindings(nlohmann::json &metadata,
   }
   for (const auto &binding : bindings) {
     if (!ValidUrl(binding.url) || !ValidIdentity(binding.target_id) ||
-        !urls.insert(binding.url).second)
+        !urls.insert(binding.url).second) {
+      VXCORE_LOG_WARN("NoteLinks::MergeBindings: invalid or duplicate link binding url=%s targetId=%s",
+                      binding.url.c_str(), binding.target_id.c_str());
       return VXCORE_ERR_INVALID_STATE;
+    }
     const auto old_entry = old_entries.find(binding.url);
     auto entry = old_entry == old_entries.end() ? nlohmann::json::object() : *old_entry->second;
     entry[kJsonKeyUrl] = binding.url;

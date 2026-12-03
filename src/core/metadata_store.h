@@ -173,6 +173,18 @@ class MetadataStore {
     out.clear();
     return false;
   }
+  virtual bool ReadNoteLinksBySource(const std::string &source_id,
+                                     std::vector<StoreNoteLink> &out) {
+    (void)source_id;
+    out.clear();
+    return false;
+  }
+  virtual bool ReadNoteLinksByTarget(const std::string &target_id,
+                                     std::vector<StoreNoteLink> &out) {
+    (void)target_id;
+    out.clear();
+    return false;
+  }
 
   // --- Tag Definition Operations ---
   // Tags are defined at notebook level, stored in NotebookConfig

@@ -476,6 +476,18 @@ bool SqliteMetadataStore::ReadNoteLinks(std::vector<StoreNoteLink> &out) {
   return IsOpen() && file_db_->ReadNoteLinks(out);
 }
 
+bool SqliteMetadataStore::ReadNoteLinksBySource(const std::string &source_id,
+                                                std::vector<StoreNoteLink> &out) {
+  out.clear();
+  return IsOpen() && file_db_->ReadNoteLinksBySource(source_id, out);
+}
+
+bool SqliteMetadataStore::ReadNoteLinksByTarget(const std::string &target_id,
+                                                std::vector<StoreNoteLink> &out) {
+  out.clear();
+  return IsOpen() && file_db_->ReadNoteLinksByTarget(target_id, out);
+}
+
 bool SqliteMetadataStore::DeleteFile(const std::string &file_id) {
   if (!IsOpen()) {
     last_error_ = "Store not open";

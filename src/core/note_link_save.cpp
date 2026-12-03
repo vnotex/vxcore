@@ -37,7 +37,12 @@ VxCoreError ReadBytes(const fs::path &path, std::string &out) {
   FileIdentity identity;
   auto error = GetFileIdentity(path, identity);
   if (error != VXCORE_OK) return error;
-  if (identity.directory || identity.links != 1) return VXCORE_ERR_INVALID_STATE;
+  if (identity.directory || identity.links != 1) {
+    VXCORE_LOG_WARN("NoteLinkSave::ReadBytes: invalid file identity path=%s dir=%d links=%llu",
+                    PathToUtf8(path).c_str(), identity.directory ? 1 : 0,
+                    static_cast<unsigned long long>(identity.links));
+    return VXCORE_ERR_INVALID_STATE;
+  }
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) return VXCORE_ERR_IO;
   const auto size = file.tellg();
@@ -73,7 +78,12 @@ VxCoreError HashBody(const fs::path &path, std::string &out) {
   FileIdentity identity;
   auto error = GetFileIdentity(path, identity);
   if (error != VXCORE_OK) return error;
-  if (identity.directory || identity.links != 1) return VXCORE_ERR_INVALID_STATE;
+  if (identity.directory || identity.links != 1) {
+    VXCORE_LOG_WARN("NoteLinkSave::HashBody: invalid file identity path=%s dir=%d links=%llu",
+                    PathToUtf8(path).c_str(), identity.directory ? 1 : 0,
+                    static_cast<unsigned long long>(identity.links));
+    return VXCORE_ERR_INVALID_STATE;
+  }
   std::ifstream file(path, std::ios::binary);
   if (!file) return VXCORE_ERR_IO;
   crypto_hash_sha256_state state;

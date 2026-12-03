@@ -154,6 +154,8 @@ class FileDb {
   bool ReplaceNoteLinks(const std::string &source_id, const std::string &name,
                         const std::string &metadata);
   bool ReadNoteLinks(std::vector<StoreNoteLink> &out);
+  bool ReadNoteLinksBySource(const std::string &source_id, std::vector<StoreNoteLink> &out);
+  bool ReadNoteLinksByTarget(const std::string &target_id, std::vector<StoreNoteLink> &out);
 
   // --- File-Tag Relationship Operations ---
 

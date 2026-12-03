@@ -197,6 +197,30 @@ VxCoreError vxcore_note_links_bind_snapshot(VxCoreContextHandle context, const c
     return VXCORE_OK;
   });
 }
+VxCoreError vxcore_note_links_sync_file(VxCoreContextHandle context, const char *notebook_id,
+                                        const char *path, const char *expected_source_id,
+                                        const char *utf8, size_t size,
+                                        const char *known_bindings_json, int draft_is_complete,
+                                        int *out_changed) {
+  if (out_changed) *out_changed = 0;
+  auto *manager = Manager(context);
+  if (!manager || !notebook_id || !path || !expected_source_id || (!utf8 && size) ||
+      !known_bindings_json)
+    return VXCORE_ERR_INVALID_PARAM;
+  return Boundary([&]() {
+    const auto metadata =
+        nlohmann::json{{vxcore::kJsonKeyLinks, nlohmann::json::parse(known_bindings_json)}};
+    std::vector<vxcore::NoteLinkBinding> known;
+    auto error = vxcore::NoteLinks::ReadBindings(metadata, known);
+    if (error != VXCORE_OK) return error;
+    bool changed = false;
+    error = vxcore::NoteLinks::SyncFile(*manager, notebook_id, path, expected_source_id,
+                                        std::string(utf8 ? utf8 : "", size), known,
+                                        draft_is_complete != 0, changed);
+    if (error == VXCORE_OK && out_changed) *out_changed = changed ? 1 : 0;
+    return error;
+  });
+}
 VxCoreError vxcore_note_links_resolve(VxCoreContextHandle context, const char *target_id,
                                       VxCoreNoteLinkLocation **out_result) {
   if (!out_result) return VXCORE_ERR_INVALID_PARAM;
@@ -204,7 +228,7 @@ VxCoreError vxcore_note_links_resolve(VxCoreContextHandle context, const char *t
   auto *manager = Manager(context);
   if (!manager || !target_id || !*target_id) return VXCORE_ERR_INVALID_PARAM;
   return Boundary([&]() {
-    auto owner = std::make_unique<VxCoreNoteLinkLocation>(manager->ResolveNoteLink(target_id));
+    auto owner = std::make_unique<VxCoreNoteLinkLocation>(manager->ResolveNoteLinkFast(target_id));
     *out_result = owner.release();
     return VXCORE_OK;
   });
