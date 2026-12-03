@@ -17,7 +17,6 @@
 #include <utility>
 #include <vector>
 
-
 #include "search_file_info.h"
 #include "utils/file_utils.h"
 #include "utils/logger.h"
@@ -42,24 +41,26 @@ const std::vector<std::string> &DefaultSearchEncodings() {
   return encodings;
 }
 
-
-int Utf16ColumnForByteOffset(const std::string &text, size_t byte_offset) {
-  size_t offset = 0;
-  int units = 0;
-  const size_t limit = std::min(byte_offset, text.size());
+int AdvanceUtf16Columns(const std::string &text, size_t &offset, int &units, size_t target_offset) {
+  const size_t limit = std::min(target_offset, text.size());
   while (offset < limit) {
     uint32_t scalar = 0;
-    const size_t before = offset;
-    if (!DecodeUtf8Scalar(text, &offset, &scalar) || offset > limit) {
-      offset = before + 1;
+    size_t next = offset;
+    if (!DecodeUtf8Scalar(text, &next, &scalar)) {
+      offset += 1;
       ++units;
       continue;
     }
+    if (next > limit) {
+      // Target splits a valid multi-byte UTF-8 scalar (e.g. byte-oriented std::regex).
+      // Keep the committed cursor at the scalar boundary so subsequent matches stay exact.
+      return units + static_cast<int>(limit - offset);
+    }
+    offset = next;
     units += scalar > 0xFFFF ? 2 : 1;
   }
   return units;
 }
-
 
 bool ReadSearchText(const std::string &path, const std::vector<std::string> &encodings,
                     std::string &output) {
@@ -77,9 +78,8 @@ bool ReadSearchText(const std::string &path, const std::vector<std::string> &enc
   if (!bytes.empty() && !file.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) {
     return false;
   }
-  if (bytes.size() >= 8 &&
-      (std::memcmp(bytes.data(), "VNOTEE1\0", 8) == 0 ||
-       std::memcmp(bytes.data(), "VNEKEY1\0", 8) == 0)) {
+  if (bytes.size() >= 8 && (std::memcmp(bytes.data(), "VNOTEE1\0", 8) == 0 ||
+                            std::memcmp(bytes.data(), "VNEKEY1\0", 8) == 0)) {
     output.clear();
     return false;
   }
@@ -112,20 +112,27 @@ SimpleSearchBackend::SimpleSearchBackend(std::vector<std::string> encodings)
     : encodings_(encodings.empty() ? DefaultSearchEncodings() : std::move(encodings)) {}
 
 bool DoRegexMatch(const std::regex &pattern_regex, bool first_match_per_file,
-                  const std::string &line, int line_number,
+                  const volatile int *cancel_flag, const std::string &line, int line_number,
                   std::vector<SearchMatch> &out_matches) {
   auto begin = std::sregex_iterator(line.begin(), line.end(), pattern_regex);
   auto end = std::sregex_iterator();
 
   bool has_match = false;
+  size_t utf16_byte_cursor = 0;
+  int utf16_unit_cursor = 0;
   for (std::sregex_iterator it = begin; it != end; ++it) {
+    if (cancel_flag && *cancel_flag != 0) {
+      return has_match;
+    }
     has_match = true;
+    const size_t match_start = static_cast<size_t>(it->position());
+    const size_t match_end = match_start + static_cast<size_t>(it->length());
     SearchMatch match;
     match.line_text = line;
     match.line_number = line_number;
-    match.column_start = Utf16ColumnForByteOffset(line, static_cast<size_t>(it->position()));
-    match.column_end = Utf16ColumnForByteOffset(
-        line, static_cast<size_t>(it->position()) + static_cast<size_t>(it->length()));
+    match.column_start =
+        AdvanceUtf16Columns(line, utf16_byte_cursor, utf16_unit_cursor, match_start);
+    match.column_end = AdvanceUtf16Columns(line, utf16_byte_cursor, utf16_unit_cursor, match_end);
     out_matches.push_back(std::move(match));
     if (first_match_per_file) {
       return true;
@@ -135,7 +142,7 @@ bool DoRegexMatch(const std::regex &pattern_regex, bool first_match_per_file,
 }
 
 bool DoPatternMatch(const std::string &transformed_pattern, bool case_sensitive, bool whole_word,
-                    bool first_match_per_file,
+                    bool first_match_per_file, const volatile int *cancel_flag,
                     const std::string &line, int line_number,
                     std::vector<SearchMatch> &out_matches) {
   std::string lowercased_line = case_sensitive ? std::string() : ToLowerString(line);
@@ -143,7 +150,12 @@ bool DoPatternMatch(const std::string &transformed_pattern, bool case_sensitive,
 
   size_t pos = 0;
   bool has_match = false;
+  size_t utf16_byte_cursor = 0;
+  int utf16_unit_cursor = 0;
   while ((pos = search_line.find(transformed_pattern, pos)) != std::string::npos) {
+    if (cancel_flag && *cancel_flag != 0) {
+      return has_match;
+    }
     if (whole_word) {
       bool word_start = (pos == 0 || !std::isalnum(static_cast<unsigned char>(line[pos - 1])));
       size_t end_pos = pos + transformed_pattern.length();
@@ -160,8 +172,9 @@ bool DoPatternMatch(const std::string &transformed_pattern, bool case_sensitive,
     SearchMatch match;
     match.line_text = line;
     match.line_number = line_number;
-    match.column_start = Utf16ColumnForByteOffset(line, pos);
-    match.column_end = Utf16ColumnForByteOffset(line, pos + transformed_pattern.length());
+    match.column_start = AdvanceUtf16Columns(line, utf16_byte_cursor, utf16_unit_cursor, pos);
+    match.column_end = AdvanceUtf16Columns(line, utf16_byte_cursor, utf16_unit_cursor,
+                                           pos + transformed_pattern.length());
     out_matches.push_back(std::move(match));
     if (first_match_per_file) {
       return true;
@@ -196,12 +209,13 @@ bool SimpleSearchBackend::MatchesPattern(const std::string &line, const std::str
   }
 
   if (regex) {
-    return DoRegexMatch(pattern_regex, first_match_per_file, line, 0, out_matches);
+    return DoRegexMatch(pattern_regex, first_match_per_file, nullptr, line, 0, out_matches);
   } else if (!case_sensitive) {
-    return DoPatternMatch(lowercased_pattern, false, whole_word, first_match_per_file, line, 0,
-                          out_matches);
+    return DoPatternMatch(lowercased_pattern, false, whole_word, first_match_per_file, nullptr,
+                          line, 0, out_matches);
   } else {
-    return DoPatternMatch(pattern, true, whole_word, first_match_per_file, line, 0, out_matches);
+    return DoPatternMatch(pattern, true, whole_word, first_match_per_file, nullptr, line, 0,
+                          out_matches);
   }
 }
 
@@ -227,18 +241,19 @@ void SimpleSearchBackend::TestArmScanThrowOnce() {
   g_scan_throw_armed.store(true, std::memory_order_relaxed);
 }
 
-bool SimpleSearchBackend::RunMatch(const MatchContext &ctx, const std::string &line,
-                                   int line_number, std::vector<SearchMatch> &out_matches) {
+bool SimpleSearchBackend::RunMatch(const MatchContext &ctx, const volatile int *cancel_flag,
+                                   const std::string &line, int line_number,
+                                   std::vector<SearchMatch> &out_matches) {
   if (ctx.regex) {
-    return DoRegexMatch(ctx.pattern_regex, ctx.first_match_per_file, line, line_number,
+    return DoRegexMatch(ctx.pattern_regex, ctx.first_match_per_file, cancel_flag, line, line_number,
                         out_matches);
   }
   if (!ctx.case_sensitive) {
     return DoPatternMatch(ctx.lowercased_pattern, false, ctx.whole_word, ctx.first_match_per_file,
-                          line, line_number, out_matches);
+                          cancel_flag, line, line_number, out_matches);
   }
-  return DoPatternMatch(ctx.literal_pattern, true, ctx.whole_word, ctx.first_match_per_file, line,
-                        line_number, out_matches);
+  return DoPatternMatch(ctx.literal_pattern, true, ctx.whole_word, ctx.first_match_per_file,
+                        cancel_flag, line, line_number, out_matches);
 }
 
 VxCoreError SimpleSearchBackend::BuildMatchContext(
@@ -291,6 +306,9 @@ void SimpleSearchBackend::ScanChunk(const std::vector<SearchFileInfo> &files, si
     size_t line_start = 0;
     int line_number = 0;
     while (line_start <= text.size()) {
+      if (cancel_flag_ && *cancel_flag_ != 0) {
+        return;
+      }
       const size_t newline = text.find('\n', line_start);
       const size_t line_end = newline == std::string::npos ? text.size() : newline;
       std::string line = text.substr(line_start, line_end - line_start);
@@ -302,7 +320,10 @@ void SimpleSearchBackend::ScanChunk(const std::vector<SearchFileInfo> &files, si
       if (!IsLineExcluded(line, ctx.content_exclude_patterns, ctx.lowercased_exclude_patterns,
                           ctx.exclude_regexes)) {
         std::vector<SearchMatch> line_matches;
-        if (RunMatch(ctx, line, line_number, line_matches)) {
+        if (RunMatch(ctx, cancel_flag_, line, line_number, line_matches)) {
+          if (cancel_flag_ && *cancel_flag_ != 0) {
+            return;
+          }
           for (auto &match : line_matches) {
             file_matches.push_back(std::move(match));
           }

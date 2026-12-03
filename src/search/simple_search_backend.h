@@ -95,7 +95,8 @@ class SimpleSearchBackend {
                                 MatchContext &out_ctx);
 
   // Applies the compiled matcher of |ctx| to a single line.
-  static bool RunMatch(const MatchContext &ctx, const std::string &line, int line_number,
+  static bool RunMatch(const MatchContext &ctx, const volatile int *cancel_flag,
+                       const std::string &line, int line_number,
                        std::vector<SearchMatch> &out_matches);
 
   // Scans files[begin, end) with no result cap, honoring first_match_per_file and appending
