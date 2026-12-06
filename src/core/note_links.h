@@ -2,6 +2,7 @@
 #define VXCORE_NOTE_LINKS_H
 
 #include <vxcore/vxcore_types.h>
+#include <vxcore/vxcore_results.h>
 
 #include <map>
 #include <memory>
@@ -12,6 +13,13 @@
 namespace vxcore {
 class NotebookManager;
 
+struct NoteLinkSpan;
+
+struct NoteLinkExtractor {
+  VxCoreNoteLinkExtractorFn fn = nullptr;
+  void *user_data = nullptr;
+};
+using NoteLinkExtractorMap = std::map<std::string, NoteLinkExtractor>;
 struct NoteLinkBinding {
   std::string url;
   std::string target_id;
@@ -24,8 +32,8 @@ struct NoteLinkNode {
   std::string path;
   bool is_folder = false;
   nlohmann::json metadata;
-  // Owner-thread file-type registry annotation, never serialized to metadata.
-  bool is_markdown = false;
+  // Owner-thread lowercased file-type registry name, never serialized to metadata.
+  std::string file_type_name;
 };
 
 enum class NoteLinkStatus { Unique, Unavailable, Ambiguous, PendingMove, RecoveryError };
@@ -73,6 +81,7 @@ class NoteLinkRefresh {
   std::vector<std::string> deferred_;
   std::vector<std::string> encodings_;
   std::vector<NoteLinkRefreshEntry> entries_;
+  NoteLinkExtractorMap extractors_;
   bool executed_ = false, completed_ = false;
 };
 
@@ -83,8 +92,13 @@ class NoteLinks {
                                   std::vector<NoteLinkBinding> &out);
   static VxCoreError MergeBindings(nlohmann::json &metadata,
                                    const std::vector<NoteLinkBinding> &bindings);
-  // Protection-only predicate; is_markdown selects application source eligibility.
+  // Protection-only predicate; file_type_name + registered extractors select source eligibility.
   static bool IsOrdinarySource(const NoteLinkNode &node);
+  static bool IsTrackableType(const NoteLinkExtractorMap &extractors,
+                              const std::string &lower_file_type_name);
+  static VxCoreError ExtractSpans(const NoteLinkExtractorMap &extractors,
+                                  const std::string &lower_file_type_name,
+                                  const std::string &utf8, std::vector<NoteLinkSpan> &out);
   static VxCoreError GetBindings(NotebookManager &manager, const std::string &notebook_id,
                                  const std::string &path, const std::string &source_id,
                                  std::vector<NoteLinkBinding> &out);

@@ -1584,12 +1584,54 @@ const std::vector<std::string> &NotebookManager::GetTextEncodings() const {
   return config_manager_->GetConfig().search.encodings;
 }
 
-bool NotebookManager::IsMarkdownPath(const std::string &path) const {
+std::string NotebookManager::GetFileTypeName(const std::string &path) const {
   const auto name = PathFilename(path);
   const auto dot = name.find_last_of('.');
   const auto *type = config_manager_->GetConfig().file_types.GetBySuffix(
       dot == std::string::npos ? name : name.substr(dot + 1));
-  return type && ToLowerString(type->name) == "markdown";
+  return type ? ToLowerString(type->name) : std::string();
+}
+
+bool NotebookManager::IsMarkdownPath(const std::string &path) const {
+  return GetFileTypeName(path) == "markdown";
+}
+
+VxCoreError NotebookManager::RegisterNoteLinkExtractor(const std::string &file_type_name,
+                                                       VxCoreNoteLinkExtractorFn extractor,
+                                                       void *user_data) {
+  const auto lower = ToLowerString(file_type_name);
+  if (lower.empty() || lower == "markdown") {
+    return VXCORE_ERR_INVALID_PARAM;
+  }
+  std::lock_guard<std::mutex> lock(note_link_extractors_mutex_);
+  if (!extractor) {
+    note_link_extractors_.erase(lower);
+  } else {
+    note_link_extractors_[lower] = NoteLinkExtractor{extractor, user_data};
+  }
+  return VXCORE_OK;
+}
+
+bool NotebookManager::IsLinkTrackableType(const std::string &lower_file_type_name) const {
+  if (lower_file_type_name == "markdown") return true;
+  std::lock_guard<std::mutex> lock(note_link_extractors_mutex_);
+  return note_link_extractors_.find(lower_file_type_name) != note_link_extractors_.end();
+}
+
+bool NotebookManager::IsLinkTrackablePath(const std::string &path) const {
+  return IsLinkTrackableType(GetFileTypeName(path));
+}
+
+NoteLinkExtractorMap NotebookManager::SnapshotNoteLinkExtractors() const {
+  std::lock_guard<std::mutex> lock(note_link_extractors_mutex_);
+  return note_link_extractors_;
+}
+
+VxCoreError NotebookManager::ExtractNoteLinks(const std::string &file_type_name,
+                                              const std::string &utf8,
+                                              std::vector<NoteLinkSpan> &out) const {
+  const auto extractors = SnapshotNoteLinkExtractors();
+  return NoteLinks::ExtractSpans(extractors, ToLowerString(file_type_name), utf8, out);
 }
 
 NoteLinkLocation NotebookManager::ResolveNoteLinkFast(const std::string &node_id) {
@@ -1671,11 +1713,7 @@ VxCoreError NotebookManager::CollectNodeInventory(std::vector<NoteLinkNode> &out
     }
     for (auto &node : nodes) {
       if (node.is_folder) continue;
-      const auto name = PathFilename(node.path);
-      const auto dot = name.find_last_of('.');
-      const auto *type = config_manager_->GetConfig().file_types.GetBySuffix(
-          dot == std::string::npos ? name : name.substr(dot + 1));
-      node.is_markdown = type && ToLowerString(type->name) == "markdown";
+      node.file_type_name = GetFileTypeName(node.path);
     }
     out_nodes.insert(out_nodes.end(), std::make_move_iterator(nodes.begin()),
                      std::make_move_iterator(nodes.end()));

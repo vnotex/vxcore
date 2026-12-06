@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "note_links.h"
@@ -58,6 +59,14 @@ class NotebookManager {
   std::vector<Notebook *> GetOpenBundledNotebooks();
   const std::vector<std::string> &GetTextEncodings() const;
   bool IsMarkdownPath(const std::string &path) const;
+  std::string GetFileTypeName(const std::string &path) const;
+  VxCoreError RegisterNoteLinkExtractor(const std::string &file_type_name,
+                                        VxCoreNoteLinkExtractorFn extractor, void *user_data);
+  bool IsLinkTrackableType(const std::string &lower_file_type_name) const;
+  bool IsLinkTrackablePath(const std::string &path) const;
+  NoteLinkExtractorMap SnapshotNoteLinkExtractors() const;
+  VxCoreError ExtractNoteLinks(const std::string &file_type_name, const std::string &utf8,
+                               std::vector<NoteLinkSpan> &out) const;
   NoteLinkLocation ResolveNoteLinkFast(const std::string &node_id);
   // T14 of open-notebook-remote-readonly: persist the per-device read-only
   // flag for a notebook into session.json. Updates the matching
@@ -136,6 +145,8 @@ class NotebookManager {
   // session owns setup tombstones and protected owners, not ordinary notebooks.
   mutable std::shared_ptr<EncryptionSession> encryption_session_;
   std::map<std::string, std::unique_ptr<Notebook>> notebooks_;
+  mutable std::mutex note_link_extractors_mutex_;
+  NoteLinkExtractorMap note_link_extractors_;
 };
 
 }  // namespace vxcore

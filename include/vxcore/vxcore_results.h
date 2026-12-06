@@ -133,7 +133,34 @@ typedef struct {
   size_t destination_start, destination_end;  // SIZE_MAX means no editable span.
   int32_t line_number;
   uint8_t is_image, is_reference;
+  VxCoreUtf8View node_id;  // Nonempty for node-based formats (e.g. MindMap).
+  VxCoreUtf8View context;  // Optional display context (e.g. MindMap node topic).
 } VxCoreNoteLinkSpanView;
+
+// Pluggable format-specific note link extractor callback (e.g. MindMap, Typst).
+// Registered callbacks and their user_data must be safe to invoke concurrently from
+// background refresh workers, and must remain valid until unregistered AND every
+// prepared refresh handle / in-flight parse or sync call using them has completed
+// and been freed. Stateless application-lifetime callbacks with user_data == NULL
+// satisfy this unconditionally.
+typedef struct {
+  const char *url;
+  size_t url_size;
+  size_t source_start, source_end;            // SIZE_MAX if not text-span based.
+  size_t destination_start, destination_end;  // SIZE_MAX if no editable destination span.
+  int32_t line_number;                        // 0 if not line-based.
+  uint8_t is_image, is_reference;
+  const char *node_id;                        // NULL/0 if not node-based.
+  size_t node_id_size;
+  const char *context;                        // NULL/0 if derived from text lines.
+  size_t context_size;
+} VxCoreNoteLinkExtractedSpan;
+
+typedef VxCoreError (*VxCoreNoteLinkEmitFn)(void *emit_ctx,
+                                            const VxCoreNoteLinkExtractedSpan *span);
+typedef VxCoreError (*VxCoreNoteLinkExtractorFn)(const char *utf8, size_t size,
+                                                 VxCoreNoteLinkEmitFn emit, void *emit_ctx,
+                                                 void *user_data);
 typedef struct {
   const VxCoreNoteLinkSpanView *spans;
   size_t count;
@@ -195,6 +222,21 @@ VXCORE_API void vxcore_note_link_refresh_result_free(VxCoreNoteLinkRefreshResult
 // Standard Markdown UTF-8 snapshot only; parsing itself never reads or writes files.
 VXCORE_API VxCoreError vxcore_note_links_parse(const char *utf8, size_t size,
                                                VxCoreNoteLinkParseResult **out_result);
+// Register (or unregister when extractor == NULL) a link extractor for a file type name
+// (case-insensitive, e.g. "MindMap", "Typst"). "Markdown" is always built-in.
+VXCORE_API VxCoreError vxcore_note_links_register_extractor(VxCoreContextHandle context,
+                                                            const char *file_type_name,
+                                                            VxCoreNoteLinkExtractorFn extractor,
+                                                            void *user_data);
+// Returns 1 if the file path resolves to a file type with a built-in or registered link
+// extractor, 0 otherwise.
+VXCORE_API int vxcore_note_links_is_trackable_path(VxCoreContextHandle context, const char *path);
+// Parse links for a specific file type name using the built-in Markdown parser or a
+// registered extractor on this context.
+VXCORE_API VxCoreError vxcore_note_links_parse_for_type(VxCoreContextHandle context,
+                                                        const char *file_type_name,
+                                                        const char *utf8, size_t size,
+                                                        VxCoreNoteLinkParseResult **out_result);
 VXCORE_API VxCoreError vxcore_note_links_get_bindings(VxCoreContextHandle context,
                                                       const char *notebook_id, const char *path,
                                                       const char *expected_source_id,

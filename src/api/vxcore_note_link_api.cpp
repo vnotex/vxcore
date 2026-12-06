@@ -60,7 +60,8 @@ struct VxCoreNoteLinkParseResult {
     for (const auto &span : storage)
       spans.push_back({Text(span.url), span.source_start, span.source_end, span.destination_start,
                        span.destination_end, span.line_number, static_cast<uint8_t>(span.is_image),
-                       static_cast<uint8_t>(span.is_reference)});
+                       static_cast<uint8_t>(span.is_reference), Text(span.node_id),
+                       Text(span.context)});
     view = {spans.data(), spans.size()};
   }
 };
@@ -151,6 +152,43 @@ VxCoreError vxcore_note_links_parse(const char *utf8, size_t size,
   return Boundary([&]() {
     auto owner = std::make_unique<VxCoreNoteLinkParseResult>(
         vxcore::MarkdownHandler().DiscoverNoteLinks(std::string(utf8 ? utf8 : "", size)));
+    *out_result = owner.release();
+    return VXCORE_OK;
+  });
+}
+VxCoreError vxcore_note_links_register_extractor(VxCoreContextHandle context,
+                                                 const char *file_type_name,
+                                                 VxCoreNoteLinkExtractorFn extractor,
+                                                 void *user_data) {
+  auto *manager = Manager(context);
+  if (!manager || !file_type_name || !*file_type_name) return VXCORE_ERR_INVALID_PARAM;
+  return Boundary([&]() {
+    return manager->RegisterNoteLinkExtractor(file_type_name, extractor, user_data);
+  });
+}
+int vxcore_note_links_is_trackable_path(VxCoreContextHandle context, const char *path) {
+  auto *manager = Manager(context);
+  if (!manager || !path || !*path) return 0;
+  try {
+    return manager->IsLinkTrackablePath(path) ? 1 : 0;
+  } catch (...) {
+    return 0;
+  }
+}
+VxCoreError vxcore_note_links_parse_for_type(VxCoreContextHandle context,
+                                             const char *file_type_name, const char *utf8,
+                                             size_t size, VxCoreNoteLinkParseResult **out_result) {
+  if (!out_result) return VXCORE_ERR_INVALID_PARAM;
+  *out_result = nullptr;
+  auto *manager = Manager(context);
+  if (!manager || !file_type_name || !*file_type_name || (!utf8 && size))
+    return VXCORE_ERR_INVALID_PARAM;
+  return Boundary([&]() {
+    std::vector<vxcore::NoteLinkSpan> spans;
+    const auto error =
+        manager->ExtractNoteLinks(file_type_name, std::string(utf8 ? utf8 : "", size), spans);
+    if (error != VXCORE_OK) return error;
+    auto owner = std::make_unique<VxCoreNoteLinkParseResult>(std::move(spans));
     *out_result = owner.release();
     return VXCORE_OK;
   });

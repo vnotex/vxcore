@@ -947,6 +947,109 @@ int RawSourcesNeverAcquireMetadata() {
   ASSERT_FALSE(path_exists(f.roots.at(nb) + "/vx_notebook/contents/vx.json"));
   return 0;
 }
+
+VxCoreError FakeMindMapExtractor(const char *utf8, size_t size, VxCoreNoteLinkEmitFn emit,
+                                 void *emit_ctx, void *) {
+  std::string text(utf8 ? utf8 : "", size);
+  if (text.find("MALFORMED") != std::string::npos) return VXCORE_ERR_JSON_PARSE;
+  auto parsed = nlohmann::json::parse(text, nullptr, false);
+  if (!parsed.is_array()) return VXCORE_ERR_JSON_PARSE;
+  for (const auto &entry : parsed) {
+    const auto url = entry.value("url", std::string());
+    const auto node_id = entry.value("nodeId", std::string());
+    const auto topic = entry.value("topic", std::string());
+    VxCoreNoteLinkExtractedSpan span{};
+    span.url = url.data();
+    span.url_size = url.size();
+    span.source_start = std::string::npos;
+    span.source_end = std::string::npos;
+    span.destination_start = std::string::npos;
+    span.destination_end = std::string::npos;
+    span.node_id = node_id.data();
+    span.node_id_size = node_id.size();
+    span.context = topic.data();
+    span.context_size = topic.size();
+    const auto err = emit(emit_ctx, &span);
+    if (err != VXCORE_OK) return err;
+  }
+  return VXCORE_OK;
+}
+
+int PluggableExtractorsSyncQueryRefreshAndFailClosed() {
+  Fixture f;
+  const auto nb = f.Notebook("nb");
+  ASSERT_FALSE(nb.empty());
+  const auto target = f.File(nb, "target.md", "# Target\n");
+  const std::string map_body =
+      R"([{"nodeId":"n1","topic":"Topic 1","url":"target.md#h1"},{"nodeId":"n2","topic":"Topic 2","url":"target.md#h1"}])";
+  const auto map_id = f.File(nb, "map.mmm", map_body);
+  ASSERT_FALSE(target.empty());
+  ASSERT_FALSE(map_id.empty());
+
+  // Before registration, MindMap is not trackable.
+  ASSERT_EQ(vxcore_note_links_is_trackable_path(f.context, "map.mmm"), 0);
+  ASSERT_EQ(vxcore_note_links_is_trackable_path(f.context, "target.md"), 1);
+
+  // Register extractor for MindMap.
+  ASSERT_EQ(vxcore_note_links_register_extractor(f.context, "MindMap", &FakeMindMapExtractor, nullptr),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_note_links_is_trackable_path(f.context, "map.mmm"), 1);
+
+  // ParseForType returns node_id and context.
+  VxCoreNoteLinkParseResult *parsed = nullptr;
+  ASSERT_EQ(vxcore_note_links_parse_for_type(f.context, "MindMap", map_body.data(), map_body.size(),
+                                             &parsed),
+            VXCORE_OK);
+  const auto *pv = vxcore_note_link_parse_result_view(parsed);
+  ASSERT_EQ(pv->count, 2u);
+  ASSERT_EQ(Text(pv->spans[0].node_id), "n1");
+  ASSERT_EQ(Text(pv->spans[0].context), "Topic 1");
+  ASSERT_EQ(Text(pv->spans[1].node_id), "n2");
+  vxcore_note_link_parse_result_free(parsed);
+
+  // SyncFile writes metadata.links into vx.json and SQLite cache.
+  int changed = 0;
+  ASSERT_EQ(vxcore_note_links_sync_file(f.context, nb.c_str(), "map.mmm", map_id.c_str(),
+                                        map_body.data(), map_body.size(), "[]", 0, &changed),
+            VXCORE_OK);
+  ASSERT_EQ(changed, 1);
+
+  // Query incoming links to target.md finds map.mmm.
+  VxCoreNoteLinkQueryResult *query = nullptr;
+  ASSERT_EQ(vxcore_note_links_query(f.context, target.c_str(), true, &query), VXCORE_OK);
+  const auto *qv = vxcore_note_link_query_result_view(query);
+  ASSERT_EQ(qv->count, 1u);
+  ASSERT_EQ(Text(qv->edges[0].source_id), map_id);
+  ASSERT_EQ(Text(qv->edges[0].url), "target.md#h1");
+  vxcore_note_link_query_result_free(query);
+
+  // Malformed file during refresh must fail closed and preserve persisted metadata.links.
+  write_file(f.roots.at(nb) + "/map.mmm", "MALFORMED");
+  VxCoreNoteLinkRefreshResult *refresh = nullptr;
+  ASSERT_EQ(vxcore_note_links_refresh(f.context, nb.c_str(), nullptr, 0, &refresh), VXCORE_OK);
+  bool saw_map_error = false;
+  const auto *rv = vxcore_note_link_refresh_result_view(refresh);
+  for (size_t i = 0; i < rv->count; ++i) {
+    if (Text(rv->entries[i].source_id) == map_id) {
+      saw_map_error = rv->entries[i].error != VXCORE_OK && rv->entries[i].changed == 0;
+    }
+  }
+  vxcore_note_link_refresh_result_free(refresh);
+  ASSERT_TRUE(saw_map_error);
+
+  // Persisted bindings survived the failed refresh untouched.
+  VxCoreNoteLinkBindings *bindings = nullptr;
+  ASSERT_EQ(vxcore_note_links_get_bindings(f.context, nb.c_str(), "map.mmm", map_id.c_str(),
+                                           &bindings),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_note_link_bindings_view(bindings)->count, 1u);
+  vxcore_note_link_bindings_free(bindings);
+
+  // Unregistering cleans up.
+  ASSERT_EQ(vxcore_note_links_register_extractor(f.context, "MindMap", nullptr, nullptr), VXCORE_OK);
+  ASSERT_EQ(vxcore_note_links_is_trackable_path(f.context, "map.mmm"), 0);
+  return 0;
+}
 }  // namespace
 
 int main() {
@@ -970,5 +1073,6 @@ int main() {
   RUN_TEST(GenericResolutionRejectsRawAndMixedCollisions);
   RUN_TEST(RawSourcesNeverAcquireMetadata);
   RUN_TEST(SingleFileSyncIgnoresUnrelatedMalformedFolder);
+  RUN_TEST(PluggableExtractorsSyncQueryRefreshAndFailClosed);
   return 0;
 }

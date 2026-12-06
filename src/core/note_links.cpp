@@ -74,7 +74,8 @@ bool LocalPath(const std::string &url, std::string &out) {
   return !out.empty();
 }
 
-VxCoreError Source(const std::vector<NoteLinkNode> &inventory, const std::string &notebook_id,
+VxCoreError Source(const std::vector<NoteLinkNode> &inventory,
+                   const NoteLinkExtractorMap &extractors, const std::string &notebook_id,
                    const std::string &path, const std::string &id, const NoteLinkNode *&out) {
   out = nullptr;
   if (!ValidIdentity(id) || path.empty() || path != CleanPath(path))
@@ -90,7 +91,10 @@ VxCoreError Source(const std::vector<NoteLinkNode> &inventory, const std::string
                     notebook_id.c_str(), path.c_str(), id.c_str(), out->id.c_str(), identities);
     return VXCORE_ERR_INVALID_STATE;
   }
-  return out->is_markdown && NoteLinks::IsOrdinarySource(*out) ? VXCORE_OK : VXCORE_ERR_UNSUPPORTED;
+  return NoteLinks::IsTrackableType(extractors, out->file_type_name) &&
+                 NoteLinks::IsOrdinarySource(*out)
+             ? VXCORE_OK
+             : VXCORE_ERR_UNSUPPORTED;
 }
 
 // Targeted DB-first, single-folder-fallback lookup for a single file record.
@@ -122,8 +126,10 @@ VxCoreError LoadSourceDirect(NotebookManager &manager, const std::string &notebo
   out.path = path;
   out.is_folder = false;
   out.metadata = std::move(record.metadata);
-  out.is_markdown = manager.IsMarkdownPath(path);
-  return out.is_markdown && NoteLinks::IsOrdinarySource(out) ? VXCORE_OK : VXCORE_ERR_UNSUPPORTED;
+  out.file_type_name = manager.GetFileTypeName(path);
+  return manager.IsLinkTrackableType(out.file_type_name) && NoteLinks::IsOrdinarySource(out)
+             ? VXCORE_OK
+             : VXCORE_ERR_UNSUPPORTED;
 }
 
 // Targeted DB-first, single-folder-fallback lookup of a target file by absolute path.
@@ -181,9 +187,10 @@ PathIndex BuildPathIndex(const std::vector<NoteLinkNode> &inventory, const Roots
   }
   return result;
 }
-VxCoreError ReconcileSnapshot(const NoteLinkNode &source, const Roots &roots,
-                              const Locations &locations, const PathIndex &by_path,
-                              const std::string &utf8, const std::vector<NoteLinkBinding> &draft,
+VxCoreError ReconcileSnapshot(const NoteLinkNode &source, const NoteLinkExtractorMap &extractors,
+                              const Roots &roots, const Locations &locations,
+                              const PathIndex &by_path, const std::string &utf8,
+                              const std::vector<NoteLinkBinding> &draft,
                               std::vector<NoteLinkBinding> &out, size_t *unavailable) {
   out.clear();
   if (unavailable) *unavailable = 0;
@@ -211,8 +218,11 @@ VxCoreError ReconcileSnapshot(const NoteLinkNode &source, const Roots &roots,
   const auto root = roots.find(source.notebook_id);
   if (root == roots.end()) return VXCORE_ERR_NOT_FOUND;
   const auto base = (PathFromUtf8(root->second) / PathFromUtf8(source.path)).parent_path();
+  std::vector<NoteLinkSpan> spans;
+  error = NoteLinks::ExtractSpans(extractors, source.file_type_name, utf8, spans);
+  if (error != VXCORE_OK) return error;
   std::unordered_set<std::string> seen;
-  for (const auto &span : MarkdownHandler().DiscoverNoteLinks(utf8)) {
+  for (const auto &span : spans) {
     std::string local;
     if (span.is_image || !LocalPath(span.url, local) || !seen.insert(span.url).second) continue;
     const auto previous = known.find(span.url);
@@ -307,6 +317,62 @@ VxCoreError SafeMatches(const fs::path &root, const fs::path &path, const std::s
 }
 }  // namespace
 
+bool NoteLinks::IsTrackableType(const NoteLinkExtractorMap &extractors,
+                                const std::string &lower_file_type_name) {
+  return lower_file_type_name == "markdown" ||
+         extractors.find(lower_file_type_name) != extractors.end();
+}
+
+VxCoreError NoteLinks::ExtractSpans(const NoteLinkExtractorMap &extractors,
+                                    const std::string &lower_file_type_name,
+                                    const std::string &utf8, std::vector<NoteLinkSpan> &out) {
+  out.clear();
+  if (lower_file_type_name == "markdown") {
+    out = MarkdownHandler().DiscoverNoteLinks(utf8);
+    return VXCORE_OK;
+  }
+  const auto it = extractors.find(lower_file_type_name);
+  if (it == extractors.end() || !it->second.fn) {
+    return VXCORE_ERR_UNSUPPORTED;
+  }
+  auto emit = [](void *emit_ctx, const VxCoreNoteLinkExtractedSpan *span) noexcept -> VxCoreError {
+    if (!emit_ctx || !span || !span->url || span->url_size == 0) {
+      return VXCORE_ERR_INVALID_PARAM;
+    }
+    try {
+      auto *vec = static_cast<std::vector<NoteLinkSpan> *>(emit_ctx);
+      NoteLinkSpan item;
+      item.url.assign(span->url, span->url_size);
+      item.source_start = span->source_start;
+      item.source_end = span->source_end;
+      item.destination_start = span->destination_start;
+      item.destination_end = span->destination_end;
+      item.line_number = span->line_number;
+      item.is_image = span->is_image != 0;
+      item.is_reference = span->is_reference != 0;
+      if (span->node_id && span->node_id_size > 0) {
+        item.node_id.assign(span->node_id, span->node_id_size);
+      }
+      if (span->context && span->context_size > 0) {
+        item.context.assign(span->context, span->context_size);
+      }
+      vec->push_back(std::move(item));
+      return VXCORE_OK;
+    } catch (const std::bad_alloc &) {
+      return VXCORE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+      return VXCORE_ERR_INVALID_STATE;
+    }
+  };
+  std::vector<NoteLinkSpan> collected;
+  const auto err = it->second.fn(utf8.data(), utf8.size(), emit, &collected, it->second.user_data);
+  if (err != VXCORE_OK) {
+    return err;
+  }
+  out = std::move(collected);
+  return VXCORE_OK;
+}
+
 VxCoreError NoteLinks::GetBindings(NotebookManager &manager, const std::string &notebook_id,
                                    const std::string &path, const std::string &source_id,
                                    std::vector<NoteLinkBinding> &out) {
@@ -352,8 +418,11 @@ VxCoreError NoteLinks::Reconcile(NotebookManager &manager, const std::string &no
   if (!source_notebook) return VXCORE_ERR_NOT_FOUND;
   const auto base =
       (PathFromUtf8(source_notebook->GetRootFolder()) / PathFromUtf8(source.path)).parent_path();
+  std::vector<NoteLinkSpan> spans;
+  error = manager.ExtractNoteLinks(source.file_type_name, utf8, spans);
+  if (error != VXCORE_OK) return error;
   std::unordered_set<std::string> seen;
-  for (const auto &span : MarkdownHandler().DiscoverNoteLinks(utf8)) {
+  for (const auto &span : spans) {
     std::string local;
     if (span.is_image || !LocalPath(span.url, local) || !seen.insert(span.url).second) continue;
     const auto previous = known.find(span.url);
@@ -418,14 +487,16 @@ VxCoreError NoteLinks::Query(NotebookManager &manager, const std::string &node_i
     }
     for (const auto &edge : edges) {
       const auto source_path = store->GetNodePathById(edge.source_id);
-      if (source_path.empty() || !manager.IsMarkdownPath(source_path)) continue;
+      if (source_path.empty()) continue;
+      const auto source_type = manager.GetFileTypeName(source_path);
+      if (!manager.IsLinkTrackableType(source_type)) continue;
       const auto source_file = store->GetFile(edge.source_id);
       if (!source_file.has_value()) continue;
       NoteLinkNode source_node{notebook->GetId(), edge.source_id, source_path, false,
                                nlohmann::json::parse(
                                    source_file->metadata.empty() ? "{}" : source_file->metadata,
                                    nullptr, false),
-                               true};
+                               source_type};
       if (!IsOrdinarySource(source_node)) continue;
       auto target = locations.find(edge.target_id);
       if (target == locations.end()) {
@@ -452,6 +523,7 @@ VxCoreError NoteLinkRefresh::Prepare(NotebookManager &manager, const std::string
   operation->notebook_id_ = notebook_id;
   operation->deferred_ = deferred;
   operation->encodings_ = manager.GetTextEncodings();
+  operation->extractors_ = manager.SnapshotNoteLinkExtractors();
   auto error = manager.CollectNodeInventory(operation->inventory_);
   if (error != VXCORE_OK) return error;
   error = manager.ResolveNoteLinks(operation->inventory_, operation->locations_);
@@ -513,7 +585,8 @@ VxCoreError NoteLinkRefresh::Execute() {
   const auto &root = roots_.at(notebook_id_);
   const auto paths = BuildPathIndex(inventory_, roots);
   for (const auto &source : inventory_) {
-    if (source.notebook_id != notebook_id_ || !source.is_markdown ||
+    if (source.notebook_id != notebook_id_ ||
+        !NoteLinks::IsTrackableType(extractors_, source.file_type_name) ||
         !NoteLinks::IsOrdinarySource(source))
       continue;
     entries_.push_back({source.id, source.path});
@@ -554,8 +627,8 @@ VxCoreError NoteLinkRefresh::Execute() {
     std::vector<NoteLinkBinding> draft, reconciled;
     entry.error = NoteLinks::ReadBindings(source.metadata, draft);
     if (entry.error != VXCORE_OK) continue;
-    entry.error = ReconcileSnapshot(source, roots, locations_, paths, utf8, draft, reconciled,
-                                    &entry.unavailable_count);
+    entry.error = ReconcileSnapshot(source, extractors_, roots, locations_, paths, utf8, draft,
+                                    reconciled, &entry.unavailable_count);
     if (entry.error != VXCORE_OK) continue;
     auto json = nlohmann::json::parse(bytes, nullptr, false);
     if (!json.is_object() || !json.contains(kJsonKeyFiles) || !json[kJsonKeyFiles].is_array()) {

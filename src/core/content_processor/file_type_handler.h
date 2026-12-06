@@ -24,6 +24,8 @@ struct NoteLinkSpan {
   bool is_image = false;
   bool is_reference = false;
   int line_number = 0;
+  std::string node_id;
+  std::string context;
 };
 
 class IFileTypeHandler {
