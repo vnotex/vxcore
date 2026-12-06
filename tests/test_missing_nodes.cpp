@@ -664,6 +664,441 @@ int test_rename_unindexed_path_still_not_found() {
   return 0;
 }
 
+static std::string read_file_bytes(const std::string &utf8_path) {
+  std::ifstream in(utf8_to_fs_path(utf8_path), std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+static void write_file_bytes(const std::string &utf8_path, const std::string &bytes) {
+  std::ofstream out(utf8_to_fs_path(utf8_path), std::ios::binary | std::ios::trunc);
+  out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+// External cloud sync removes files from both disk and vx.json while cached:
+// listing, read APIs, buffer open, and rename must reload vx.json and NOT
+// flag the deleted files as missing. Existing unindexed files still open.
+int test_external_vxjson_file_removal_reloads_before_flagging() {
+  std::cout << "  Running test_external_vxjson_file_removal_reloads_before_flagging..."
+            << std::endl;
+  const std::string nb_path = get_test_path("test_ext_vxjson_files_nb");
+  cleanup_test_dir(nb_path);
+
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_path.c_str(), "{\"name\":\"Test Notebook\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "a.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "b.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "sub", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "sub", "c.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "sub", "d.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  // Prime cache via both "" and "." root spellings and nested folder.
+  VxCoreFolderListing *listing = nullptr;
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, "", &listing), VXCORE_OK);
+  vxcore_folder_listing_free(listing);
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, ".", &listing), VXCORE_OK);
+  vxcore_folder_listing_free(listing);
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, "sub", &listing), VXCORE_OK);
+  vxcore_folder_listing_free(listing);
+
+  // Simulate PC A deleting a.md and sub/c.md (both content and vx.json).
+  delete_disk_path(content_path(nb_path, "a.md"));
+  {
+    auto j = nlohmann::json::parse(read_file_bytes(root_config_path(nb_path)));
+    auto &files = j["files"];
+    files.erase(std::remove_if(files.begin(), files.end(),
+                               [](const nlohmann::json &f) { return f["name"] == "a.md"; }),
+                files.end());
+    write_file_bytes(root_config_path(nb_path), j.dump(2));
+  }
+  delete_disk_path(content_path(nb_path, "sub/c.md"));
+  {
+    auto j = nlohmann::json::parse(read_file_bytes(folder_config_path(nb_path, "sub")));
+    auto &files = j["files"];
+    files.erase(std::remove_if(files.begin(), files.end(),
+                               [](const nlohmann::json &f) { return f["name"] == "c.md"; }),
+                files.end());
+    write_file_bytes(folder_config_path(nb_path, "sub"), j.dump(2));
+  }
+
+  // Listing root (both "" and ".") must reload vx.json and omit a.md with no missing flags.
+  for (const char *root_arg : {"", "."}) {
+    ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, root_arg, &listing), VXCORE_OK);
+    const auto *view = vxcore_folder_listing_view(listing);
+    ASSERT_EQ(view->file_count, size_t(1));
+    ASSERT_EQ(std::string(view->files[0].name.data, view->files[0].name.size), std::string("b.md"));
+    ASSERT_TRUE(view->files[0].exists);
+    vxcore_folder_listing_free(listing);
+  }
+
+  // Listing sub must reload vx.json and omit c.md.
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, "sub", &listing), VXCORE_OK);
+  const auto *sub_view = vxcore_folder_listing_view(listing);
+  ASSERT_EQ(sub_view->file_count, size_t(1));
+  ASSERT_EQ(std::string(sub_view->files[0].name.data, sub_view->files[0].name.size),
+            std::string("d.md"));
+  ASSERT_TRUE(sub_view->files[0].exists);
+  vxcore_folder_listing_free(listing);
+
+  // Read/access/rename APIs must return NOT_FOUND (not NODE_NOT_EXISTS).
+  char *out = nullptr;
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "a.md", &out), VXCORE_ERR_NOT_FOUND);
+  ASSERT_NULL(out);
+  ASSERT_EQ(vxcore_node_get_metadata(ctx, notebook_id, "sub/c.md", &out), VXCORE_ERR_NOT_FOUND);
+  ASSERT_NULL(out);
+  ASSERT_EQ(vxcore_buffer_open(ctx, notebook_id, "a.md", &out), VXCORE_ERR_NOT_FOUND);
+  ASSERT_NULL(out);
+  ASSERT_EQ(vxcore_node_rename(ctx, notebook_id, "sub/c.md", "c2.md"), VXCORE_ERR_NOT_FOUND);
+
+  // An existing unindexed file on disk still opens cleanly via vxcore_buffer_open.
+  write_file_bytes(content_path(nb_path, "external.md"), "hello external");
+  ASSERT_EQ(vxcore_buffer_open(ctx, notebook_id, "external.md", &out), VXCORE_OK);
+  ASSERT_NOT_NULL(out);
+  ASSERT_EQ(vxcore_buffer_close(ctx, out), VXCORE_OK);
+  vxcore_string_free(out);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_path);
+  std::cout << "  ✓ test_external_vxjson_file_removal_reloads_before_flagging passed" << std::endl;
+  return 0;
+}
+
+// External sync removes a folder from parent vx.json and deletes its content,
+// even if the child's own vx.json temporarily survives on disk.
+int test_external_vxjson_folder_removal_with_surviving_child_config() {
+  std::cout << "  Running test_external_vxjson_folder_removal_with_surviving_child_config..."
+            << std::endl;
+  const std::string nb_path = get_test_path("test_ext_vxjson_folder_nb");
+  cleanup_test_dir(nb_path);
+
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_path.c_str(), "{\"name\":\"Test Notebook\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "gone", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "gone", "child.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  // Prime cache for both root and gone.
+  VxCoreFolderListing *listing = nullptr;
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, ".", &listing), VXCORE_OK);
+  vxcore_folder_listing_free(listing);
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, "gone", &listing), VXCORE_OK);
+  vxcore_folder_listing_free(listing);
+
+  // Delete gone's content and remove "gone" from root vx.json, leaving gone/vx.json on disk.
+  delete_disk_path(content_path(nb_path, "gone"));
+  {
+    auto j = nlohmann::json::parse(read_file_bytes(root_config_path(nb_path)));
+    auto &folders = j["folders"];
+    folders.erase(std::remove_if(folders.begin(), folders.end(),
+                                 [](const nlohmann::json &f) { return f == "gone"; }),
+                  folders.end());
+    write_file_bytes(root_config_path(nb_path), j.dump(2));
+  }
+
+  // Listing "gone", getting its config/metadata, and renaming must all return NOT_FOUND.
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, "gone", &listing),
+            VXCORE_ERR_NOT_FOUND);
+  char *out = nullptr;
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "gone", &out), VXCORE_ERR_NOT_FOUND);
+  ASSERT_NULL(out);
+  ASSERT_EQ(vxcore_node_get_metadata(ctx, notebook_id, "gone", &out), VXCORE_ERR_NOT_FOUND);
+  ASSERT_NULL(out);
+  ASSERT_EQ(vxcore_node_rename(ctx, notebook_id, "gone", "renamed"), VXCORE_ERR_NOT_FOUND);
+
+  // Listing root omits "gone" cleanly.
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, ".", &listing), VXCORE_OK);
+  const auto *view = vxcore_folder_listing_view(listing);
+  ASSERT_EQ(view->folder_count, size_t(0));
+  vxcore_folder_listing_free(listing);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_path);
+  std::cout << "  ✓ test_external_vxjson_folder_removal_with_surviving_child_config passed"
+            << std::endl;
+  return 0;
+}
+
+// UnindexNode reloads vx.json from disk first:
+// - Already-removed node returns NOT_FOUND without modifying vx.json bytes.
+// - Unindexing a genuinely missing node preserves unrelated external edits in vx.json.
+int test_unindex_reloads_vxjson_and_preserves_external_edits() {
+  std::cout << "  Running test_unindex_reloads_vxjson_and_preserves_external_edits..." << std::endl;
+  const std::string nb_path = get_test_path("test_unindex_reloads_vxjson_nb");
+  cleanup_test_dir(nb_path);
+
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_path.c_str(), "{\"name\":\"Test Notebook\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "keep.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "phantom.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "already_gone.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  // Prime cache.
+  VxCoreFolderListing *listing = nullptr;
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, ".", &listing), VXCORE_OK);
+  vxcore_folder_listing_free(listing);
+
+  // Delete content for phantom.md and already_gone.md.
+  delete_disk_path(content_path(nb_path, "phantom.md"));
+  delete_disk_path(content_path(nb_path, "already_gone.md"));
+
+  // Externally edit root vx.json: remove already_gone.md AND annotate keep.md.
+  const std::string cfg_path = root_config_path(nb_path);
+  {
+    auto j = nlohmann::json::parse(read_file_bytes(cfg_path));
+    auto &files = j["files"];
+    files.erase(
+        std::remove_if(files.begin(), files.end(),
+                       [](const nlohmann::json &f) { return f["name"] == "already_gone.md"; }),
+        files.end());
+    for (auto &f : files) {
+      if (f["name"] == "keep.md") {
+        f["metadata"] = nlohmann::json{{"source", "pc_a"}};
+      }
+    }
+    write_file_bytes(cfg_path, j.dump(2));
+  }
+  const std::string bytes_before = read_file_bytes(cfg_path);
+
+  // Unindexing already_gone.md must return NOT_FOUND and leave vx.json untouched.
+  ASSERT_EQ(vxcore_node_unindex(ctx, notebook_id, "already_gone.md"), VXCORE_ERR_NOT_FOUND);
+  ASSERT_EQ(read_file_bytes(cfg_path), bytes_before);
+
+  // Unindexing phantom.md must succeed AND preserve PC A's edit to keep.md.
+  ASSERT_EQ(vxcore_node_unindex(ctx, notebook_id, "phantom.md"), VXCORE_OK);
+  const auto after_json = nlohmann::json::parse(read_file_bytes(cfg_path));
+  ASSERT_EQ(after_json["files"].size(), size_t(1));
+  ASSERT_EQ(after_json["files"][0]["name"].get<std::string>(), std::string("keep.md"));
+  ASSERT_EQ(after_json["files"][0]["metadata"]["source"].get<std::string>(), std::string("pc_a"));
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_path);
+  std::cout << "  ✓ test_unindex_reloads_vxjson_and_preserves_external_edits passed" << std::endl;
+  return 0;
+}
+
+// Corrupt vx.json on disk must propagate JSON_PARSE rather than conflating with NOT_FOUND.
+int test_corrupt_vxjson_propagates_parse_error_on_buffer_open() {
+  std::cout << "  Running test_corrupt_vxjson_propagates_parse_error_on_buffer_open..."
+            << std::endl;
+  const std::string nb_path = get_test_path("test_corrupt_vxjson_buf_nb");
+  cleanup_test_dir(nb_path);
+
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_path.c_str(), "{\"name\":\"Test Notebook\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "a.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  delete_disk_path(content_path(nb_path, "a.md"));
+  write_file_bytes(root_config_path(nb_path), "{corrupt json");
+
+  char *buf_id = nullptr;
+  ASSERT_EQ(vxcore_buffer_open(ctx, notebook_id, "a.md", &buf_id), VXCORE_ERR_JSON_PARSE);
+  ASSERT_NULL(buf_id);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_path);
+  std::cout << "  ✓ test_corrupt_vxjson_propagates_parse_error_on_buffer_open passed" << std::endl;
+  return 0;
+}
+
+// Independently stale-cache verification for each read/rename API and for
+// unindex preservation without a prior refresh masking staleness.
+int test_stale_cache_independent_entry_points() {
+  std::cout << "  Running test_stale_cache_independent_entry_points..." << std::endl;
+  const std::string nb_path = get_test_path("test_stale_independent_nb");
+  cleanup_test_dir(nb_path);
+
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_path.c_str(), "{\"name\":\"Test Notebook\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  auto remove_from_root_vxjson = [&](const std::string &name) {
+    auto j = nlohmann::json::parse(read_file_bytes(root_config_path(nb_path)));
+    auto &files = j["files"];
+    files.erase(std::remove_if(files.begin(), files.end(),
+                               [&](const nlohmann::json &f) { return f["name"] == name; }),
+                files.end());
+    write_file_bytes(root_config_path(nb_path), j.dump(2));
+  };
+
+  char *id = nullptr;
+  for (const char *name :
+       {"f_cfg.md", "f_meta.md", "f_buf.md", "f_ren.md", "f_keep.md", "f_unidx.md"}) {
+    ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", name, &id), VXCORE_OK);
+    vxcore_string_free(id);
+  }
+
+  // Each entry point runs against a freshly primed (stale) cache.
+  char *out = nullptr;
+  // 1. vxcore_node_get_config directly on stale cache.
+  delete_disk_path(content_path(nb_path, "f_cfg.md"));
+  remove_from_root_vxjson("f_cfg.md");
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "f_cfg.md", &out), VXCORE_ERR_NOT_FOUND);
+  ASSERT_NULL(out);
+
+  // 2. vxcore_node_get_metadata directly on stale cache.
+  delete_disk_path(content_path(nb_path, "f_meta.md"));
+  remove_from_root_vxjson("f_meta.md");
+  ASSERT_EQ(vxcore_node_get_metadata(ctx, notebook_id, "f_meta.md", &out), VXCORE_ERR_NOT_FOUND);
+  ASSERT_NULL(out);
+
+  // 3. vxcore_buffer_open directly on stale cache.
+  delete_disk_path(content_path(nb_path, "f_buf.md"));
+  remove_from_root_vxjson("f_buf.md");
+  ASSERT_EQ(vxcore_buffer_open(ctx, notebook_id, "f_buf.md", &out), VXCORE_ERR_NOT_FOUND);
+  ASSERT_NULL(out);
+
+  // 4. vxcore_node_rename directly on stale cache.
+  delete_disk_path(content_path(nb_path, "f_ren.md"));
+  remove_from_root_vxjson("f_ren.md");
+  ASSERT_EQ(vxcore_node_rename(ctx, notebook_id, "f_ren.md", "f_ren2.md"), VXCORE_ERR_NOT_FOUND);
+
+  // 5. vxcore_node_unindex directly on stale cache preserves external metadata edit.
+  delete_disk_path(content_path(nb_path, "f_unidx.md"));
+  {
+    auto j = nlohmann::json::parse(read_file_bytes(root_config_path(nb_path)));
+    for (auto &f : j["files"]) {
+      if (f["name"] == "f_keep.md") {
+        f["metadata"] = nlohmann::json{{"external_edit", "preserved"}};
+      }
+    }
+    write_file_bytes(root_config_path(nb_path), j.dump(2));
+  }
+  ASSERT_EQ(vxcore_node_unindex(ctx, notebook_id, "f_unidx.md"), VXCORE_OK);
+  const auto after = nlohmann::json::parse(read_file_bytes(root_config_path(nb_path)));
+  bool saw_keep = false;
+  for (const auto &f : after["files"]) {
+    ASSERT_TRUE(f["name"] != "f_unidx.md");
+    if (f["name"] == "f_keep.md") {
+      saw_keep = true;
+      ASSERT_EQ(f["metadata"]["external_edit"].get<std::string>(), std::string("preserved"));
+    }
+  }
+  ASSERT_TRUE(saw_keep);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_path);
+  std::cout << "  ✓ test_stale_cache_independent_entry_points passed" << std::endl;
+  return 0;
+}
+
+// Folder still indexed in parent vx.json, but BOTH its content AND its child
+// vx.json are missing on disk: get_config must return NODE_NOT_EXISTS (not
+// NOT_FOUND), and unindex must remove it + reconcile MetadataStore via ID fallback.
+int test_folder_missing_content_and_child_vxjson_can_be_unindexed() {
+  std::cout << "  Running test_folder_missing_content_and_child_vxjson_can_be_unindexed..."
+            << std::endl;
+  const std::string nb_path = get_test_path("test_missing_child_vxjson_nb");
+  cleanup_test_dir(nb_path);
+
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_path.c_str(), "{\"name\":\"Test Notebook\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *folder_id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "broken", &folder_id), VXCORE_OK);
+  const std::string saved_folder_id(folder_id);
+  vxcore_string_free(folder_id);
+
+  char *file_id = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "broken", "inside.md", &file_id), VXCORE_OK);
+  const std::string saved_file_id(file_id);
+  vxcore_string_free(file_id);
+
+  // Delete BOTH content and child vx.json, while leaving "broken" in root vx.json.
+  delete_disk_path(content_path(nb_path, "broken"));
+  delete_disk_path(folder_config_path(nb_path, "broken"));
+
+  char *out = nullptr;
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "broken", &out), VXCORE_ERR_NODE_NOT_EXISTS);
+  ASSERT_NULL(out);
+  // Second get_config runs with child cache invalidated, directly exercising the
+  // DetectNodeType == NOT_FOUND fallback in vxcore_node_get_config.
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "broken", &out), VXCORE_ERR_NODE_NOT_EXISTS);
+  ASSERT_NULL(out);
+  ASSERT_EQ(vxcore_node_get_metadata(ctx, notebook_id, "broken", &out), VXCORE_ERR_NODE_NOT_EXISTS);
+  ASSERT_NULL(out);
+
+  // Before unindex, both folder and descendant file still exist in MetadataStore.
+  char *path_out = nullptr;
+  ASSERT_EQ(vxcore_node_get_path_by_id(ctx, notebook_id, saved_folder_id.c_str(), &path_out),
+            VXCORE_OK);
+  vxcore_string_free(path_out);
+  path_out = nullptr;
+  ASSERT_EQ(vxcore_node_get_path_by_id(ctx, notebook_id, saved_file_id.c_str(), &path_out),
+            VXCORE_OK);
+  vxcore_string_free(path_out);
+  path_out = nullptr;
+
+  // Unindexing must succeed and clean up MetadataStore (both folder and descendant file).
+  ASSERT_EQ(vxcore_node_unindex(ctx, notebook_id, "broken"), VXCORE_OK);
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "broken", &out), VXCORE_ERR_NOT_FOUND);
+  ASSERT_NULL(out);
+
+  ASSERT_EQ(vxcore_node_get_path_by_id(ctx, notebook_id, saved_folder_id.c_str(), &path_out),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_NULL(path_out);
+  ASSERT_EQ(vxcore_node_get_path_by_id(ctx, notebook_id, saved_file_id.c_str(), &path_out),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_NULL(path_out);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_path);
+  std::cout << "  ✓ test_folder_missing_content_and_child_vxjson_can_be_unindexed passed"
+            << std::endl;
+  return 0;
+}
+
 int main() {
   vxcore_set_test_mode(1);
   vxcore_clear_test_directory();
@@ -685,6 +1120,12 @@ int main() {
   RUN_TEST(test_move_phantom_folder_returns_node_not_exists);
   RUN_TEST(test_copy_phantom_folder_returns_node_not_exists);
   RUN_TEST(test_rename_unindexed_path_still_not_found);
+  RUN_TEST(test_external_vxjson_file_removal_reloads_before_flagging);
+  RUN_TEST(test_external_vxjson_folder_removal_with_surviving_child_config);
+  RUN_TEST(test_unindex_reloads_vxjson_and_preserves_external_edits);
+  RUN_TEST(test_corrupt_vxjson_propagates_parse_error_on_buffer_open);
+  RUN_TEST(test_stale_cache_independent_entry_points);
+  RUN_TEST(test_folder_missing_content_and_child_vxjson_can_be_unindexed);
 
   std::cout << "✓ All missing-nodes tests passed!" << std::endl;
   return 0;

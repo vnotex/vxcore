@@ -112,6 +112,10 @@ class BundledFolderManager : public FolderManager {
                                const std::string &ordered_json) override;
 
   void ClearCache() override;
+  void InvalidateFolderCache(const std::string &folder_path) override;
+  VxCoreError ReloadFolderFromDisk(const std::string &folder_path) override;
+  VxCoreError ReloadAndCheckIndexed(const std::string &relative_path,
+                                    bool *out_is_folder = nullptr) override;
 
   VxCoreError IndexNode(const std::string &node_path) override;
 
@@ -180,7 +184,7 @@ class BundledFolderManager : public FolderManager {
                                   std::string &out_id);
   // Invoked only when existing transfer discovery encounters its encryption child.
   VxCoreError RecoverEncryptionTransactions(const std::filesystem::path &directory,
-                                           int *out_recovered_count);
+                                            int *out_recovered_count);
 
   // Returns the path to the recycle bin folder
   std::string GetRecycleBinPath() const;
@@ -250,7 +254,7 @@ class BundledFolderManager : public FolderManager {
   // Sync a single folder's data to MetadataStore after loading from vx.json
   // This is the lazy sync implementation - called when a folder is accessed
   void SyncFolderToStore(const std::string &folder_path, const FolderConfig &config,
-                         const std::string &parent_folder_id);
+                         const std::string &parent_folder_id, bool force_sync = false);
 
   // Get the parent folder's ID (UUID) for a given folder path
   std::string GetParentFolderId(const std::string &folder_path);

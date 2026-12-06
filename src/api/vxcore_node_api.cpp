@@ -9,12 +9,12 @@
 #include "api/api_utils.h"
 #include "core/buffer_manager.h"
 #include "core/content_processor/content_processor.h"
-#include "utils/file_utils.h"
 #include "core/context.h"
 #include "core/event_manager.h"
 #include "core/folder_manager.h"
 #include "core/node_transfer.h"
 #include "core/notebook_manager.h"
+#include "utils/file_utils.h"
 #include "utils/logger.h"
 #include "utils/utils.h"
 #include "vxcore/vxcore.h"
@@ -246,8 +246,8 @@ VXCORE_API VxCoreError vxcore_node_transfer_prepare(
 
 VXCORE_API VxCoreError vxcore_node_transfer_prepare_encrypted_bundle(
     VxCoreContextHandle context, const char *bundle_root, const char *folder_name,
-    const char *destination_notebook_id, const char *destination_folder_path,
-    const void *password, size_t password_size, VxCoreNodeTransferHandle *out_transfer) {
+    const char *destination_notebook_id, const char *destination_folder_path, const void *password,
+    size_t password_size, VxCoreNodeTransferHandle *out_transfer) {
   if (out_transfer) *out_transfer = nullptr;
   if (!context || !bundle_root || !folder_name || !destination_notebook_id ||
       !destination_folder_path || !password || !password_size || !out_transfer) {
@@ -282,8 +282,9 @@ VXCORE_API VxCoreError vxcore_node_transfer_prepare_encrypted_bundle(
   }
 }
 
-VXCORE_API VxCoreError vxcore_rewrite_plaintext_asset_links(
-    const char *staged_file_path, const char *old_assets_path, const char *new_assets_path) {
+VXCORE_API VxCoreError vxcore_rewrite_plaintext_asset_links(const char *staged_file_path,
+                                                            const char *old_assets_path,
+                                                            const char *new_assets_path) {
   if (!staged_file_path || !old_assets_path || !new_assets_path) return VXCORE_ERR_INVALID_PARAM;
   try {
     const auto path = vxcore::PathFromUtf8(staged_file_path);
@@ -451,8 +452,8 @@ VXCORE_API VxCoreError vxcore_node_finalize_transfer_move(VxCoreContextHandle co
 }
 
 VXCORE_API VxCoreError vxcore_node_get_file_size(VxCoreContextHandle context,
-                                                 const char *notebook_id,
-                                                 const char *file_path, uint64_t *out_size) {
+                                                 const char *notebook_id, const char *file_path,
+                                                 uint64_t *out_size) {
   if (out_size) {
     *out_size = 0;
   }
@@ -473,8 +474,8 @@ VXCORE_API VxCoreError vxcore_node_get_file_size(VxCoreContextHandle context,
       return VXCORE_ERR_NOT_FOUND;
     }
 
-    const auto path = vxcore::PathFromUtf8(
-        notebook->GetAbsolutePath(vxcore::PathToGenericUtf8(relative)));
+    const auto path =
+        vxcore::PathFromUtf8(notebook->GetAbsolutePath(vxcore::PathToGenericUtf8(relative)));
     std::error_code error;
     const auto status = std::filesystem::status(path, error);
     if (!error && !std::filesystem::exists(status)) {
@@ -528,19 +529,37 @@ VXCORE_API VxCoreError vxcore_node_get_config(VxCoreContextHandle context, const
     // Detect node type
     vxcore::NodeType node_type;
     VxCoreError err = DetectNodeType(notebook, node_path, node_type);
-    if (err != VXCORE_OK) {
+    if (err == VXCORE_ERR_NOT_FOUND && notebook->GetType() == vxcore::NotebookType::Bundled) {
+      // A folder still indexed in its parent's vx.json whose own child vx.json
+      // is missing fails DetectNodeType; check authoritative parent membership
+      // so missing-content gates still classify it as NODE_NOT_EXISTS.
+      bool is_folder = false;
+      VxCoreError idx_err = folder_manager->ReloadAndCheckIndexed(node_path, &is_folder);
+      if (idx_err != VXCORE_OK) {
+        return idx_err;
+      }
+      node_type = is_folder ? vxcore::NodeType::Folder : vxcore::NodeType::File;
+    } else if (err != VXCORE_OK) {
       return err;
     }
 
     // Reactive missing-content gate (bundled notebooks only): the node is
-    // indexed in metadata but its content is gone from disk. The base
-    // FolderManager default returns true, so raw notebooks are unaffected.
+    // indexed in metadata but its content is gone from disk. Reload vx.json
+    // from disk first so external index removals return NOT_FOUND instead of
+    // falsely flagging a phantom.
     if (!folder_manager->NodeContentExistsOnDisk(node_path,
                                                  node_type == vxcore::NodeType::Folder)) {
-      ctx->last_error = "Node no longer exists on disk";
-      return VXCORE_ERR_NODE_NOT_EXISTS;
+      bool is_folder = false;
+      VxCoreError recheck = folder_manager->ReloadAndCheckIndexed(node_path, &is_folder);
+      if (recheck != VXCORE_OK) {
+        return recheck;
+      }
+      node_type = is_folder ? vxcore::NodeType::Folder : vxcore::NodeType::File;
+      if (!folder_manager->NodeContentExistsOnDisk(node_path, is_folder)) {
+        ctx->last_error = "Node no longer exists on disk";
+        return VXCORE_ERR_NODE_NOT_EXISTS;
+      }
     }
-
     // Get config with type information
     std::string config_json;
     if (node_type == vxcore::NodeType::File) {
@@ -834,19 +853,34 @@ VXCORE_API VxCoreError vxcore_node_get_metadata(VxCoreContextHandle context,
     // Detect node type
     vxcore::NodeType node_type;
     VxCoreError err = DetectNodeType(notebook, node_path, node_type);
-    if (err != VXCORE_OK) {
+    if (err == VXCORE_ERR_NOT_FOUND && notebook->GetType() == vxcore::NotebookType::Bundled) {
+      bool is_folder = false;
+      VxCoreError idx_err = folder_manager->ReloadAndCheckIndexed(node_path, &is_folder);
+      if (idx_err != VXCORE_OK) {
+        return idx_err;
+      }
+      node_type = is_folder ? vxcore::NodeType::Folder : vxcore::NodeType::File;
+    } else if (err != VXCORE_OK) {
       return err;
     }
 
     // Reactive missing-content gate (bundled notebooks only): the node is
-    // indexed in metadata but its content is gone from disk. The base
-    // FolderManager default returns true, so raw notebooks are unaffected.
+    // indexed in metadata but its content is gone from disk. Reload vx.json
+    // from disk first so external index removals return NOT_FOUND instead of
+    // falsely flagging a phantom.
     if (!folder_manager->NodeContentExistsOnDisk(node_path,
                                                  node_type == vxcore::NodeType::Folder)) {
-      ctx->last_error = "Node no longer exists on disk";
-      return VXCORE_ERR_NODE_NOT_EXISTS;
+      bool is_folder = false;
+      VxCoreError recheck = folder_manager->ReloadAndCheckIndexed(node_path, &is_folder);
+      if (recheck != VXCORE_OK) {
+        return recheck;
+      }
+      node_type = is_folder ? vxcore::NodeType::Folder : vxcore::NodeType::File;
+      if (!folder_manager->NodeContentExistsOnDisk(node_path, is_folder)) {
+        ctx->last_error = "Node no longer exists on disk";
+        return VXCORE_ERR_NODE_NOT_EXISTS;
+      }
     }
-
     std::string metadata_json;
 
     // Get metadata based on type

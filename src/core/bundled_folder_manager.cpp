@@ -51,13 +51,12 @@ namespace vxcore {
 
 namespace fs = std::filesystem;
 
-
 static bool HasEncryptedSuffix(const std::string &name) {
   const auto size = name.size();
   return size >= 4 && name[size - 4] == '.' &&
-      std::tolower(static_cast<unsigned char>(name[size - 3])) == 'v' &&
-      std::tolower(static_cast<unsigned char>(name[size - 2])) == 'n' &&
-      std::tolower(static_cast<unsigned char>(name[size - 1])) == 'e';
+         std::tolower(static_cast<unsigned char>(name[size - 3])) == 'v' &&
+         std::tolower(static_cast<unsigned char>(name[size - 2])) == 'n' &&
+         std::tolower(static_cast<unsigned char>(name[size - 1])) == 'e';
 }
 namespace {
 
@@ -396,7 +395,9 @@ VxCoreError BundledFolderManager::GetFolderConfig(const std::string &folder_path
 VxCoreError BundledFolderManager::CreateFolder(const std::string &parent_path,
                                                const std::string &folder_name,
                                                std::string &out_folder_id) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   VXCORE_LOG_INFO("Creating folder: parent=%s, name=%s", parent_path.c_str(), folder_name.c_str());
   VXCORE_LOG_DEBUG("CreateFolder: folder_name bytes=[%s] len=%zu", folder_name.c_str(),
                    folder_name.size());
@@ -473,7 +474,9 @@ VxCoreError BundledFolderManager::CreateFolder(const std::string &parent_path,
 }
 
 VxCoreError BundledFolderManager::DeleteFolder(const std::string &folder_path) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   VXCORE_LOG_INFO("Deleting folder: path=%s", folder_path.c_str());
 
   const auto clean_folder_path = GetCleanRelativePath(folder_path);
@@ -564,7 +567,9 @@ VxCoreError BundledFolderManager::DeleteFolder(const std::string &folder_path) {
 
 VxCoreError BundledFolderManager::UpdateFolderMetadata(const std::string &folder_path,
                                                        const std::string &metadata_json) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   const auto clean_folder_path = GetCleanRelativePath(folder_path);
 
   FolderConfig *config = nullptr;
@@ -605,7 +610,9 @@ VxCoreError BundledFolderManager::UpdateFolderMetadata(const std::string &folder
 
 VxCoreError BundledFolderManager::UpdateNodeTimestamps(const std::string &node_path,
                                                        int64_t created_utc, int64_t modified_utc) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   if (created_utc <= 0 && modified_utc <= 0) {
     return VXCORE_OK;  // Nothing to update
   }
@@ -710,14 +717,19 @@ VxCoreError BundledFolderManager::RenameFolder(const std::string &folder_path,
 
   if (!fs::exists(old_content_path_fs)) {
     // Distinguish a phantom (indexed in metadata but content deleted on disk)
-    // from a genuinely-unindexed path. Only the phantom case gets the dedicated
-    // NODE_NOT_EXISTS code (so the UI can offer to remove it from the index);
-    // an unknown path stays NOT_FOUND.
-    FolderConfig *existing_config = nullptr;
-    if (GetFolderConfig(clean_folder_path, &existing_config) == VXCORE_OK && existing_config) {
+    // from a genuinely-unindexed or externally-removed path by reloading the
+    // authoritative parent vx.json from disk.
+    bool is_folder = false;
+    VxCoreError recheck = ReloadAndCheckIndexed(clean_folder_path, &is_folder);
+    if (recheck != VXCORE_OK) {
+      return recheck;
+    }
+    if (!is_folder) {
+      return VXCORE_ERR_NOT_FOUND;
+    }
+    if (!fs::exists(old_content_path_fs)) {
       return VXCORE_ERR_NODE_NOT_EXISTS;
     }
-    return VXCORE_ERR_NOT_FOUND;
   }
 
   const std::string new_folder_path = ConcatenatePaths(parent_path, new_name);
@@ -814,7 +826,9 @@ VxCoreError BundledFolderManager::RenameFolder(const std::string &folder_path,
 
 VxCoreError BundledFolderManager::MoveFolder(const std::string &src_path,
                                              const std::string &dest_parent_path) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   std::vector<std::string> identities;
   const auto identity_error = CollectAllNodeIds(identities);
   if (identity_error != VXCORE_OK) return identity_error;
@@ -928,7 +942,6 @@ VxCoreError BundledFolderManager::MoveFolder(const std::string &src_path,
   return VXCORE_OK;
 }
 
-
 VxCoreError BundledFolderManager::ContainsEncryptedNotes(const std::string &folder_path,
                                                          bool &out_contains,
                                                          bool allow_missing_config) {
@@ -992,7 +1005,9 @@ VxCoreError BundledFolderManager::CopyFolder(const std::string &src_path,
 VxCoreError BundledFolderManager::CreateFile(const std::string &folder_path,
                                              const std::string &file_name,
                                              std::string &out_file_id) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   VXCORE_LOG_INFO("Creating file");
 
   const auto clean_folder_path = GetCleanRelativePath(folder_path);
@@ -1053,7 +1068,9 @@ VxCoreError BundledFolderManager::CreateFile(const std::string &folder_path,
 }
 
 VxCoreError BundledFolderManager::DeleteFile(const std::string &file_path) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   const auto clean_file_path = GetCleanRelativePath(file_path);
 
   const auto [folder_path, file_name] = SplitPath(clean_file_path);
@@ -1073,8 +1090,8 @@ VxCoreError BundledFolderManager::DeleteFile(const std::string &file_path) {
   }
   const auto protection = it->CheckProtectionMetadata();
   if (protection != VXCORE_OK) {
-    return protection == VXCORE_ERR_ENCRYPTION_LOCKED
-        ? RecycleProtectedNode(clean_file_path, false) : protection;
+    return protection == VXCORE_ERR_ENCRYPTION_LOCKED ? RecycleProtectedNode(clean_file_path, false)
+                                                      : protection;
   }
 
   // Save the file ID before erasing
@@ -1117,7 +1134,9 @@ VxCoreError BundledFolderManager::DeleteFile(const std::string &file_path) {
 
 VxCoreError BundledFolderManager::UpdateFileMetadata(const std::string &file_path,
                                                      const std::string &metadata_json) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   const auto clean_file_path = GetCleanRelativePath(file_path);
 
   const auto [folder_path, file_name] = SplitPath(clean_file_path);
@@ -1165,7 +1184,9 @@ VxCoreError BundledFolderManager::UpdateFileMetadata(const std::string &file_pat
 
 VxCoreError BundledFolderManager::UpdateFileTags(const std::string &file_path,
                                                  const std::string &tags_json) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   const auto clean_file_path = GetCleanRelativePath(file_path);
 
   const auto [folder_path, file_name] = SplitPath(clean_file_path);
@@ -1225,7 +1246,9 @@ VxCoreError BundledFolderManager::UpdateFileTags(const std::string &file_path,
 
 VxCoreError BundledFolderManager::TagFile(const std::string &file_path,
                                           const std::string &tag_name) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   const auto clean_file_path = GetCleanRelativePath(file_path);
 
   const auto [folder_path, file_name] = SplitPath(clean_file_path);
@@ -1274,7 +1297,9 @@ VxCoreError BundledFolderManager::TagFile(const std::string &file_path,
 
 VxCoreError BundledFolderManager::UntagFile(const std::string &file_path,
                                             const std::string &tag_name) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   const auto clean_file_path = GetCleanRelativePath(file_path);
 
   const auto [folder_path, file_name] = SplitPath(clean_file_path);
@@ -1372,7 +1397,9 @@ VxCoreError BundledFolderManager::GetFileMetadata(const std::string &file_path,
 
 VxCoreError BundledFolderManager::RenameFile(const std::string &file_path,
                                              const std::string &new_name) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   const auto clean_file_path = GetCleanRelativePath(file_path);
 
   const auto [folder_path, old_name] = SplitPath(clean_file_path);
@@ -1408,7 +1435,29 @@ VxCoreError BundledFolderManager::RenameFile(const std::string &file_path,
   fs::path new_file_path = PathFromUtf8(content_path) / PathFromUtf8(new_name);
 
   if (!fs::exists(old_file_path)) {
-    return VXCORE_ERR_NODE_NOT_EXISTS;
+    bool is_folder = false;
+    VxCoreError recheck = ReloadAndCheckIndexed(clean_file_path, &is_folder);
+    if (recheck != VXCORE_OK) {
+      return recheck;
+    }
+    if (is_folder) {
+      return VXCORE_ERR_NOT_FOUND;
+    }
+    if (!fs::exists(old_file_path)) {
+      return VXCORE_ERR_NODE_NOT_EXISTS;
+    }
+    // Content reappeared during reload; refresh pointers invalidated by ReloadAndCheckIndexed.
+    error = GetFolderConfig(folder_path, &config);
+    if (error != VXCORE_OK) {
+      return error;
+    }
+    file = FindFileRecord(*config, old_name);
+    if (!file) {
+      return VXCORE_ERR_NOT_FOUND;
+    }
+    if (FindFileRecord(*config, new_name)) {
+      return VXCORE_ERR_ALREADY_EXISTS;
+    }
   }
 
   if (fs::exists(new_file_path)) {
@@ -1446,7 +1495,9 @@ VxCoreError BundledFolderManager::RenameFile(const std::string &file_path,
 
 VxCoreError BundledFolderManager::MoveFile(const std::string &src_file_path,
                                            const std::string &dest_folder_path) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   std::vector<std::string> identities;
   const auto identity_error = CollectAllNodeIds(identities);
   if (identity_error != VXCORE_OK) return identity_error;
@@ -1477,7 +1528,8 @@ VxCoreError BundledFolderManager::MoveFile(const std::string &src_file_path,
   const auto protection = file->CheckProtectionMetadata();
   if (protection != VXCORE_OK) {
     return protection == VXCORE_ERR_ENCRYPTION_LOCKED
-        ? MoveProtectedFile(clean_src_file_path, clean_dest_folder_path) : protection;
+               ? MoveProtectedFile(clean_src_file_path, clean_dest_folder_path)
+               : protection;
   }
 
   FolderConfig *dest_config = nullptr;
@@ -1643,7 +1695,9 @@ VxCoreError BundledFolderManager::MoveFile(const std::string &src_file_path,
 VxCoreError BundledFolderManager::CopyFile(const std::string &src_file_path,
                                            const std::string &dest_folder_path,
                                            const std::string &new_name, std::string &out_file_id) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   ClearCache();
   const auto clean_src_file_path = GetCleanRelativePath(src_file_path);
   const auto clean_dest_folder_path = GetCleanRelativePath(dest_folder_path);
@@ -1667,8 +1721,8 @@ VxCoreError BundledFolderManager::CopyFile(const std::string &src_file_path,
   if (protection != VXCORE_OK) {
     if (protection != VXCORE_ERR_ENCRYPTION_LOCKED) return protection;
     nlohmann::json events;
-    error = NodeTransfer::CopyWithinNotebook(notebook_, clean_src_file_path,
-                                            clean_dest_folder_path, target_name, out_file_id, events);
+    error = NodeTransfer::CopyWithinNotebook(notebook_, clean_src_file_path, clean_dest_folder_path,
+                                             target_name, out_file_id, events);
     for (const auto &event : events) {
       EmitEvent(event.at("name").get_ref<const std::string &>().c_str(), event.at("data"));
     }
@@ -1851,27 +1905,55 @@ VxCoreError BundledFolderManager::FindFilesByTag(const std::string &tag_name,
 VxCoreError BundledFolderManager::ListFolderContents(const std::string &folder_path,
                                                      bool include_folders_info,
                                                      FolderContents &out_contents) {
+  const auto clean_folder_path = GetCleanRelativePath(folder_path);
   FolderConfig *config = nullptr;
-  VxCoreError error = GetFolderConfig(folder_path, &config);
+  VxCoreError error = GetFolderConfig(clean_folder_path, &config);
   if (error != VXCORE_OK) {
     return error;
   }
 
-  out_contents.files = config->files;
-  out_contents.folders.clear();
-  out_contents.folders.reserve(config->folders.size());
-  for (const auto &subfolder_name : config->folders) {
-    if (include_folders_info == false) {
-      out_contents.folders.emplace_back(subfolder_name);
-      continue;
+  bool reloaded_parent = false;
+  while (true) {
+    out_contents.files = config->files;
+    out_contents.folders.clear();
+    out_contents.folders.reserve(config->folders.size());
+    bool retry_after_reload = false;
+
+    for (const auto &subfolder_name : config->folders) {
+      if (include_folders_info == false) {
+        out_contents.folders.emplace_back(subfolder_name);
+        continue;
+      }
+      std::string subfolder_path = ConcatenatePaths(clean_folder_path, subfolder_name);
+      FolderConfig *subfolder_config = nullptr;
+      error = GetFolderConfig(subfolder_path, &subfolder_config);
+      if (error == VXCORE_OK && subfolder_config) {
+        out_contents.folders.emplace_back(
+            subfolder_config->id, subfolder_config->name, subfolder_config->created_utc,
+            subfolder_config->modified_utc, subfolder_config->metadata);
+      } else if (!reloaded_parent) {
+        // A missing child vx.json may mean the parent's cached vx.json is stale
+        // (e.g. external sync removed the subfolder). Reload the parent once.
+        reloaded_parent = true;
+        VxCoreError reload_err = ReloadFolderFromDisk(clean_folder_path);
+        if (reload_err != VXCORE_OK) {
+          return reload_err;
+        }
+        error = GetFolderConfig(clean_folder_path, &config);
+        if (error != VXCORE_OK) {
+          return error;
+        }
+        retry_after_reload = true;
+        break;
+      } else if (!NodeContentExistsOnDisk(subfolder_path, true)) {
+        // Still indexed in fresh parent vx.json, child vx.json missing, and
+        // content missing on disk: surface minimal entry so caller can flag it.
+        out_contents.folders.emplace_back(subfolder_name);
+      }
     }
-    std::string subfolder_path = ConcatenatePaths(folder_path, subfolder_name);
-    FolderConfig *subfolder_config = nullptr;
-    error = GetFolderConfig(subfolder_path, &subfolder_config);
-    if (error == VXCORE_OK && subfolder_config) {
-      out_contents.folders.emplace_back(subfolder_config->id, subfolder_config->name,
-                                        subfolder_config->created_utc,
-                                        subfolder_config->modified_utc, subfolder_config->metadata);
+
+    if (!retry_after_reload) {
+      break;
     }
   }
 
@@ -1880,6 +1962,71 @@ VxCoreError BundledFolderManager::ListFolderContents(const std::string &folder_p
 
 void BundledFolderManager::ClearCache() { config_cache_.clear(); }
 
+void BundledFolderManager::InvalidateFolderCache(const std::string &folder_path) {
+  InvalidateCache(GetCleanRelativePath(folder_path));
+}
+
+VxCoreError BundledFolderManager::ReloadFolderFromDisk(const std::string &folder_path) {
+  const auto clean_folder_path = GetCleanRelativePath(folder_path);
+  InvalidateCache(clean_folder_path);
+
+  std::unique_ptr<FolderConfig> config;
+  VxCoreError error = LoadFolderConfig(clean_folder_path, config);
+  if (error != VXCORE_OK) {
+    return error;
+  }
+
+  FolderConfig *raw_config = config.get();
+  CacheConfig(clean_folder_path, std::move(config));
+  SyncFolderToStore(clean_folder_path, *raw_config, GetParentFolderId(clean_folder_path),
+                    /*force_sync=*/true);
+  return VXCORE_OK;
+}
+
+VxCoreError BundledFolderManager::ReloadAndCheckIndexed(const std::string &relative_path,
+                                                        bool *out_is_folder) {
+  const auto clean_path = GetCleanRelativePath(relative_path);
+  if (clean_path.empty() || clean_path == ".") {
+    VxCoreError error = ReloadFolderFromDisk(".");
+    if (error != VXCORE_OK) {
+      return error;
+    }
+    if (out_is_folder) {
+      *out_is_folder = true;
+    }
+    return VXCORE_OK;
+  }
+
+  const auto [parent_path, node_name] = SplitPath(clean_path);
+  VxCoreError error = ReloadFolderFromDisk(parent_path);
+  if (error != VXCORE_OK) {
+    return error;
+  }
+
+  FolderConfig *parent_config = GetCachedConfig(parent_path);
+  if (!parent_config) {
+    return VXCORE_ERR_NOT_FOUND;
+  }
+
+  if (FindFileRecord(*parent_config, node_name) != nullptr) {
+    if (out_is_folder) {
+      *out_is_folder = false;
+    }
+    return VXCORE_OK;
+  }
+
+  const auto folder_it =
+      std::find(parent_config->folders.begin(), parent_config->folders.end(), node_name);
+  InvalidateCache(clean_path);
+  if (folder_it != parent_config->folders.end()) {
+    if (out_is_folder) {
+      *out_is_folder = true;
+    }
+    return VXCORE_OK;
+  }
+
+  return VXCORE_ERR_NOT_FOUND;
+}
 VxCoreError BundledFolderManager::SyncMetadataStoreFromConfigs() {
   auto *store = notebook_->GetMetadataStore();
   if (!store) {
@@ -1981,8 +2128,8 @@ constexpr unsigned kImportDepthLimit = 64;
 
 bool ImportName(const std::string &name) {
   return !name.empty() && name != "." && name != ".." && IsSingleName(name) &&
-      name.find_first_of("/\\:") == std::string::npos &&
-      name.find('\0') == std::string::npos && name.back() != '.' && name.back() != ' ';
+         name.find_first_of("/\\:") == std::string::npos && name.find('\0') == std::string::npos &&
+         name.back() != '.' && name.back() != ' ';
 }
 
 bool ImportRelative(const std::string &value) {
@@ -2009,12 +2156,12 @@ VxCoreError ImportExists(const fs::path &path, bool &exists) {
 }
 
 // Inspect every component beneath the notebook, not just the final entry.
-VxCoreError ImportSafePath(const fs::path &root, const fs::path &path,
-                           bool allow_missing = false) {
+VxCoreError ImportSafePath(const fs::path &root, const fs::path &path, bool allow_missing = false) {
   const auto base = root.lexically_normal();
   const auto candidate = path.lexically_normal();
   if (!base.is_absolute() || !candidate.is_absolute()) return VXCORE_ERR_INVALID_PARAM;
-  for (const auto &part : path) if (part == "..") return VXCORE_ERR_INVALID_PARAM;
+  for (const auto &part : path)
+    if (part == "..") return VXCORE_ERR_INVALID_PARAM;
   const auto mismatch = std::mismatch(base.begin(), base.end(), candidate.begin(), candidate.end());
   if (mismatch.first != base.end()) return VXCORE_ERR_INVALID_PARAM;
   FileIdentity identity;
@@ -2121,11 +2268,10 @@ struct ImportFolderRecord {
 };
 
 // The disk tree, never SQLite, supplies ownership and reachability evidence.
-VxCoreError ImportScan(const fs::path &root, const fs::path &metadata,
-                       const std::string &relative, const std::string &parent_id,
-                       std::vector<ImportFolderRecord> &folders, std::vector<std::string> &ids,
-                       unsigned depth = 0, size_t id_limit = kImportIdLimit,
-                       bool retain_configs = true) {
+VxCoreError ImportScan(const fs::path &root, const fs::path &metadata, const std::string &relative,
+                       const std::string &parent_id, std::vector<ImportFolderRecord> &folders,
+                       std::vector<std::string> &ids, unsigned depth = 0,
+                       size_t id_limit = kImportIdLimit, bool retain_configs = true) {
   if (depth > kImportDepthLimit || !ImportRelative(relative) || ids.size() >= id_limit) {
     VXCORE_LOG_WARN("ImportScan: invalid depth/relative/id_limit: relative=%s depth=%u ids=%zu",
                     relative.c_str(), depth, ids.size());
@@ -2183,8 +2329,11 @@ VxCoreError ImportValidateTree(const fs::path &path, unsigned depth = 0, uint64_
 }
 
 nlohmann::json ImportIdentityJson(const FileIdentity &identity) {
-  return {{"device", identity.device}, {"low", identity.low}, {"high", identity.high},
-          {"links", identity.links}, {"directory", identity.directory}};
+  return {{"device", identity.device},
+          {"low", identity.low},
+          {"high", identity.high},
+          {"links", identity.links},
+          {"directory", identity.directory}};
 }
 
 bool ImportParseIdentity(const nlohmann::json &json, FileIdentity &identity) {
@@ -2219,7 +2368,8 @@ VxCoreError ImportMove(const fs::path &from, const fs::path &to) {
 #ifdef _WIN32
     const auto native_error = GetLastError();
     if ((native_error != ERROR_SHARING_VIOLATION && native_error != ERROR_LOCK_VIOLATION) ||
-        attempt == 4) return error;
+        attempt == 4)
+      return error;
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
 #else
     return error;
@@ -2246,8 +2396,8 @@ VxCoreError ImportRemoveOwned(const fs::path &path, const FileIdentity &owned) {
 }
 
 VxCoreError ImportLoadAncestors(const fs::path &root, const fs::path &metadata,
-                                 const std::string &path, std::vector<ImportFolderRecord> &ancestors,
-                                 std::string &bytes, nlohmann::json &json) {
+                                const std::string &path, std::vector<ImportFolderRecord> &ancestors,
+                                std::string &bytes, nlohmann::json &json) {
   if (!ImportRelative(path)) return VXCORE_ERR_INVALID_PARAM;
   auto relative = std::string(".");
   auto directory = metadata;
@@ -2257,7 +2407,8 @@ VxCoreError ImportLoadAncestors(const fs::path &root, const fs::path &metadata,
     if (error == VXCORE_OK) error = ImportSafePath(root, root / PathFromUtf8(relative));
     if (error != VXCORE_OK) return error;
     FileIdentity identity;
-    if (GetFileIdentity(root / PathFromUtf8(relative), identity) != VXCORE_OK || !identity.directory)
+    if (GetFileIdentity(root / PathFromUtf8(relative), identity) != VXCORE_OK ||
+        !identity.directory)
       return VXCORE_ERR_INVALID_STATE;
     error = ImportReadBytes(directory / "vx.json", bytes);
     if (error != VXCORE_OK) return error;
@@ -2291,7 +2442,8 @@ VxCoreError ImportStoreFolders(MetadataStore *store, const std::vector<ImportFol
   VxCoreError error = VXCORE_OK;
   if (ancestors) {
     for (const auto &entry : *ancestors) {
-      if (!insert_only && !folders.empty() && entry.config.id == folders.front().config.id) continue;
+      if (!insert_only && !folders.empty() && entry.config.id == folders.front().config.id)
+        continue;
       if (!store->CreateFolder(ToStoreFolderRecord(entry.config, entry.parent_id))) {
         return store->RollbackTransaction() ? VXCORE_ERR_DATABASE : VXCORE_ERR_INVALID_STATE;
       }
@@ -2300,13 +2452,13 @@ VxCoreError ImportStoreFolders(MetadataStore *store, const std::vector<ImportFol
   for (const auto &entry : folders) {
     const auto &config = entry.config;
     const auto record = ToStoreFolderRecord(config, entry.parent_id);
-    error = insert_only ? store->InsertFolder(record) :
-        (store->CreateFolder(record) ? VXCORE_OK : VXCORE_ERR_DATABASE);
+    error = insert_only ? store->InsertFolder(record)
+                        : (store->CreateFolder(record) ? VXCORE_OK : VXCORE_ERR_DATABASE);
     if (error != VXCORE_OK) break;
     for (const auto &file : config.files) {
       const auto file_record = ToStoreFileRecord(file, config.id);
-      error = insert_only ? store->InsertFile(file_record) :
-          (store->CreateFile(file_record) ? VXCORE_OK : VXCORE_ERR_DATABASE);
+      error = insert_only ? store->InsertFile(file_record)
+                          : (store->CreateFile(file_record) ? VXCORE_OK : VXCORE_ERR_DATABASE);
       if (error != VXCORE_OK) break;
       if (!store->SetFileTags(file.id, file.tags) ||
           !store->SetFileAttachments(file.id, file.attachments)) {
@@ -2321,7 +2473,8 @@ VxCoreError ImportStoreFolders(MetadataStore *store, const std::vector<ImportFol
   return error == VXCORE_OK ? VXCORE_ERR_DATABASE : error;
 }
 
-VxCoreError ImportRepairStore(MetadataStore *store, const std::vector<ImportFolderRecord> &folders) {
+VxCoreError ImportRepairStore(MetadataStore *store,
+                              const std::vector<ImportFolderRecord> &folders) {
   if (!store) return VXCORE_ERR_INVALID_STATE;
   const auto last_sync = store->GetNotebookMetadata("last_sync_utc");
   if (!store->BeginTransaction()) return VXCORE_ERR_DATABASE;
@@ -2332,7 +2485,7 @@ VxCoreError ImportRepairStore(MetadataStore *store, const std::vector<ImportFold
     for (const auto &file : entry.config.files) {
       if (!ok) break;
       ok = store->CreateFile(ToStoreFileRecord(file, entry.config.id)) &&
-          store->SetFileAttachments(file.id, file.attachments);
+           store->SetFileAttachments(file.id, file.attachments);
     }
   }
   if (ok && last_sync) ok = store->SetNotebookMetadata("last_sync_utc", *last_sync);
@@ -2342,7 +2495,7 @@ VxCoreError ImportRepairStore(MetadataStore *store, const std::vector<ImportFold
 
 // Keep the journal until every owned payload and store operation has settled.
 VxCoreError ImportCleanup(const fs::path &directory, const FileIdentity &identity,
-                           const std::string &journal_bytes) {
+                          const std::string &journal_bytes) {
   FileIdentity actual;
   if (GetFileIdentity(directory, actual) != VXCORE_OK || !identity.SameObject(actual))
     return VXCORE_ERR_INVALID_STATE;
@@ -2358,7 +2511,8 @@ VxCoreError ImportCleanup(const fs::path &directory, const FileIdentity &identit
   if (!fs::remove(directory, ec) || ec) {
     // A concurrent entry/sharing failure must not turn a failed cleanup into a
     // journal-less private tree. Never replace a concurrently installed journal.
-    const auto restored = ImportWriteAtomic(directory / kImportJournalFileName, journal_bytes, true);
+    const auto restored =
+        ImportWriteAtomic(directory / kImportJournalFileName, journal_bytes, true);
     return restored == VXCORE_OK ? VXCORE_ERR_IO : restored;
   }
   return FlushDirectory(directory.parent_path());
@@ -2387,8 +2541,8 @@ VxCoreError BundledFolderManager::CollectAllNodeIds(std::vector<std::string> &ou
   out_ids.clear();
   std::vector<ImportFolderRecord> folders;
   const auto error = ImportScan(PathFromUtf8(notebook_->GetRootFolder()),
-      PathFromUtf8(GetConfigPath(".")).parent_path(), ".", "", folders, out_ids, 0,
-      static_cast<size_t>(-1), false);
+                                PathFromUtf8(GetConfigPath(".")).parent_path(), ".", "", folders,
+                                out_ids, 0, static_cast<size_t>(-1), false);
   if (error != VXCORE_OK) return error;
   return ImportUniqueIds(out_ids) ? VXCORE_OK : VXCORE_ERR_INVALID_STATE;
 }
@@ -2643,7 +2797,8 @@ VxCoreError BundledFolderManager::SyncFileLinksAtomic(const std::string &file_pa
       if (match) {
         std::vector<StoreNoteLink> expected_rows;
         expected_rows.reserve(bindings.size());
-        for (const auto &b : bindings) expected_rows.push_back({expected_source_id, b.url, b.target_id});
+        for (const auto &b : bindings)
+          expected_rows.push_back({expected_source_id, b.url, b.target_id});
         std::sort(expected_rows.begin(), expected_rows.end(),
                   [](const StoreNoteLink &a, const StoreNoteLink &b) { return a.url < b.url; });
         for (size_t i = 0; i < cached.size(); ++i) {
@@ -2684,7 +2839,8 @@ VxCoreError BundledFolderManager::AttachImportedFolder(const std::string &dest_f
   const auto staging_root = PathFromUtf8(notebook_->GetMetadataFolder()) / kImportStagingDirName;
   const auto staging = PathFromUtf8(staging_dir).lexically_normal();
   if (staging.parent_path() != staging_root.lexically_normal() ||
-      !ImportName(PathToUtf8(staging.filename()))) return VXCORE_ERR_INVALID_PARAM;
+      !ImportName(PathToUtf8(staging.filename())))
+    return VXCORE_ERR_INVALID_PARAM;
   auto error = ImportSafePath(root, staging);
   if (error != VXCORE_OK) return error;
   FileIdentity stage_identity, content_identity, metadata_identity, parent_identity;
@@ -2714,12 +2870,13 @@ VxCoreError BundledFolderManager::AttachImportedFolder(const std::string &dest_f
   std::string before;
   nlohmann::json after_json;
   std::vector<ImportFolderRecord> ancestors;
-  error = ImportLoadAncestors(root, PathFromUtf8(GetConfigPath(".")).parent_path(),
-                              dest, ancestors, before, after_json);
+  error = ImportLoadAncestors(root, PathFromUtf8(GetConfigPath(".")).parent_path(), dest, ancestors,
+                              before, after_json);
   if (error != VXCORE_OK) return error;
   auto &before_config = ancestors.back().config;
   if (std::find(before_config.folders.begin(), before_config.folders.end(), name) !=
-          before_config.folders.end() || FindFileRecord(before_config, name))
+          before_config.folders.end() ||
+      FindFileRecord(before_config, name))
     return VXCORE_ERR_ALREADY_EXISTS;
   const auto child = ConcatenatePaths(dest, name);
   const auto content_target = PathFromUtf8(GetContentPath(child));
@@ -2729,7 +2886,8 @@ VxCoreError BundledFolderManager::AttachImportedFolder(const std::string &dest_f
     if (error != VXCORE_OK) return error;
     if (GetFileIdentity(path.parent_path(), parent_identity) != VXCORE_OK ||
         !parent_identity.directory || parent_identity.device != stage_identity.device ||
-        content_identity.device != stage_identity.device || metadata_identity.device != stage_identity.device)
+        content_identity.device != stage_identity.device ||
+        metadata_identity.device != stage_identity.device)
       return VXCORE_ERR_INVALID_STATE;
     bool exists = false;
     error = ImportExists(path, exists);
@@ -2743,7 +2901,8 @@ VxCoreError BundledFolderManager::AttachImportedFolder(const std::string &dest_f
   if (!ImportUniqueIds(ids) || imported.front().config.name != name)
     return VXCORE_ERR_INVALID_STATE;
   const std::unordered_set<std::string> existing(existing_ids.begin(), existing_ids.end());
-  for (const auto &id : ids) if (existing.count(id)) return VXCORE_ERR_ALREADY_EXISTS;
+  for (const auto &id : ids)
+    if (existing.count(id)) return VXCORE_ERR_ALREADY_EXISTS;
   // Every indexed content node must be ordinary and present. Opaque, unindexed
   // files remain untouched; the caller owns the stricter bundle policy.
   for (const auto &entry : imported) {
@@ -2754,7 +2913,8 @@ VxCoreError BundledFolderManager::AttachImportedFolder(const std::string &dest_f
       return VXCORE_ERR_INVALID_STATE;
     for (const auto &file : entry.config.files) {
       if (GetFileIdentity(directory / PathFromUtf8(file.name), identity) != VXCORE_OK ||
-          identity.directory || identity.links != 1) return VXCORE_ERR_INVALID_STATE;
+          identity.directory || identity.links != 1)
+        return VXCORE_ERR_INVALID_STATE;
     }
   }
   const auto parent_path = PathFromUtf8(GetConfigPath(dest));
@@ -2765,14 +2925,19 @@ VxCoreError BundledFolderManager::AttachImportedFolder(const std::string &dest_f
   before_config.modified_utc = after_json["modifiedUtc"].get<int64_t>();
   const auto after = after_json.dump(2);
   if (after.size() > kImportImageLimit) return VXCORE_ERR_INVALID_STATE;
-  nlohmann::json journal = {
-      {"schema", 2}, {"notebookId", notebook_->GetId()}, {"phase", "init"},
-      {"destPath", dest}, {"finalName", name}, {"parentId", before_config.id},
-      {"rootFolderId", imported.front().config.id}, {"ids", ids},
-      {"parentConfigBytes", before}, {"parentAfterBytes", after},
-      {"stagingIdentity", ImportIdentityJson(stage_identity)},
-      {"contentIdentity", ImportIdentityJson(content_identity)},
-      {"metadataIdentity", ImportIdentityJson(metadata_identity)}};
+  nlohmann::json journal = {{"schema", 2},
+                            {"notebookId", notebook_->GetId()},
+                            {"phase", "init"},
+                            {"destPath", dest},
+                            {"finalName", name},
+                            {"parentId", before_config.id},
+                            {"rootFolderId", imported.front().config.id},
+                            {"ids", ids},
+                            {"parentConfigBytes", before},
+                            {"parentAfterBytes", after},
+                            {"stagingIdentity", ImportIdentityJson(stage_identity)},
+                            {"contentIdentity", ImportIdentityJson(content_identity)},
+                            {"metadataIdentity", ImportIdentityJson(metadata_identity)}};
   auto journal_bytes = journal.dump();
   if (journal_bytes.size() > kImportJournalLimit - 5) return VXCORE_ERR_INVALID_STATE;
   error = ImportWriteAtomic(staging / kImportJournalFileName, journal_bytes, true);
@@ -2797,7 +2962,8 @@ VxCoreError BundledFolderManager::AttachImportedFolder(const std::string &dest_f
   FileIdentity published_content, published_metadata;
   if (GetFileIdentity(content_target, published_content) != VXCORE_OK ||
       GetFileIdentity(metadata_target, published_metadata) != VXCORE_OK ||
-      !content_identity.SameObject(published_content) || !metadata_identity.SameObject(published_metadata))
+      !content_identity.SameObject(published_content) ||
+      !metadata_identity.SameObject(published_metadata))
     return failed(VXCORE_ERR_INVALID_STATE);
   error = ImportWriteAtomic(parent_path, after);
   ClearCache();
@@ -2817,10 +2983,10 @@ VxCoreError BundledFolderManager::AttachImportedFolder(const std::string &dest_f
   // Leave the immutable intent for recovery; never roll back a visible cohort.
   if (error != VXCORE_OK) return error;
   out_folder_id = journal["rootFolderId"].get<std::string>();
-  EmitEvent(events::kFolderCreated,
-            {{kJsonKeyNotebookId, notebook_->GetId()}, {"path", child}});
+  EmitEvent(events::kFolderCreated, {{kJsonKeyNotebookId, notebook_->GetId()}, {"path", child}});
   const auto cleanup = ImportCleanup(staging, stage_identity, journal_bytes);
-  if (cleanup != VXCORE_OK) VXCORE_LOG_WARN("Import: committed staging cleanup deferred (%d)", cleanup);
+  if (cleanup != VXCORE_OK)
+    VXCORE_LOG_WARN("Import: committed staging cleanup deferred (%d)", cleanup);
   return VXCORE_OK;
 }
 
@@ -2847,7 +3013,8 @@ VxCoreError BundledFolderManager::CompleteImport(const fs::path &directory, bool
     if (schema2 && journal["schema"] != 2) return VXCORE_ERR_INVALID_STATE;
     const auto phase = journal["phase"].get<std::string>();
     if (phase != "init" && phase != "content" && phase != "metadata" && phase != "db" &&
-        phase != "committed") return VXCORE_ERR_INVALID_STATE;
+        phase != "committed")
+      return VXCORE_ERR_INVALID_STATE;
     const auto dest = journal["destPath"].get<std::string>();
     const auto name = journal["finalName"].get<std::string>();
     const auto root_id = journal["rootFolderId"].get<std::string>();
@@ -2855,7 +3022,8 @@ VxCoreError BundledFolderManager::CompleteImport(const fs::path &directory, bool
     if (!ImportRelative(dest) || !ImportName(name) || !ImportId(root_id) ||
         before.size() > kImportImageLimit || !journal.contains("ids") ||
         !journal["ids"].is_array() || journal["ids"].empty() ||
-        journal["ids"].size() > kImportIdLimit) return VXCORE_ERR_INVALID_STATE;
+        journal["ids"].size() > kImportIdLimit)
+      return VXCORE_ERR_INVALID_STATE;
     std::unordered_set<std::string> ids;
     for (const auto &entry : journal["ids"]) {
       if (!entry.is_string()) return VXCORE_ERR_INVALID_STATE;
@@ -2868,11 +3036,13 @@ VxCoreError BundledFolderManager::CompleteImport(const fs::path &directory, bool
     error = ImportParseConfig(before, before_config, &before_json);
     if (error != VXCORE_OK || ids.count(before_config.id) ||
         std::find(before_config.folders.begin(), before_config.folders.end(), name) !=
-            before_config.folders.end() || FindFileRecord(before_config, name))
+            before_config.folders.end() ||
+        FindFileRecord(before_config, name))
       return VXCORE_ERR_INVALID_STATE;
     const auto child = ConcatenatePaths(dest, name);
     const auto content_target = PathFromUtf8(GetContentPath(child)).lexically_normal();
-    const auto metadata_target = PathFromUtf8(GetConfigPath(child)).parent_path().lexically_normal();
+    const auto metadata_target =
+        PathFromUtf8(GetConfigPath(child)).parent_path().lexically_normal();
     FileIdentity content_identity, metadata_identity;
     if (schema2) {
       if (journal.size() != 13) return VXCORE_ERR_INVALID_STATE;
@@ -2880,19 +3050,22 @@ VxCoreError BundledFolderManager::CompleteImport(const fs::path &directory, bool
         if (!journal.contains(key) || !journal[key].is_string()) return VXCORE_ERR_INVALID_STATE;
       if (journal["notebookId"] != notebook_->GetId() || journal["parentId"] != before_config.id ||
           !journal.contains("stagingIdentity") || !journal.contains("contentIdentity") ||
-          !journal.contains("metadataIdentity")) return VXCORE_ERR_INVALID_STATE;
+          !journal.contains("metadataIdentity"))
+        return VXCORE_ERR_INVALID_STATE;
       FileIdentity recorded_stage;
       if (!ImportParseIdentity(journal["stagingIdentity"], recorded_stage) ||
           !recorded_stage.SameObject(stage_identity) ||
           !ImportParseIdentity(journal["contentIdentity"], content_identity) ||
           !ImportParseIdentity(journal["metadataIdentity"], metadata_identity) ||
-          content_identity.device != stage_identity.device || metadata_identity.device != stage_identity.device)
+          content_identity.device != stage_identity.device ||
+          metadata_identity.device != stage_identity.device)
         return VXCORE_ERR_INVALID_STATE;
       const auto after = journal["parentAfterBytes"].get<std::string>();
       if (after.size() > kImportImageLimit) return VXCORE_ERR_INVALID_STATE;
       FolderConfig after_config;
       nlohmann::json after_json;
-      if (ImportParseConfig(after, after_config, &after_json) != VXCORE_OK) return VXCORE_ERR_INVALID_STATE;
+      if (ImportParseConfig(after, after_config, &after_json) != VXCORE_OK)
+        return VXCORE_ERR_INVALID_STATE;
       before_json["folders"].push_back(name);
       if (!after_json.contains("modifiedUtc") || !after_json["modifiedUtc"].is_number_integer())
         return VXCORE_ERR_INVALID_STATE;
@@ -2904,19 +3077,21 @@ VxCoreError BundledFolderManager::CompleteImport(const fs::path &directory, bool
       if (journal.size() != 8) return VXCORE_ERR_INVALID_STATE;
       for (const auto *key : {"contentTarget", "metadataTarget"})
         if (!journal.contains(key) || !journal[key].is_string()) return VXCORE_ERR_INVALID_STATE;
-      if (PathFromUtf8(journal["contentTarget"].get<std::string>()).lexically_normal() != content_target ||
-          PathFromUtf8(journal["metadataTarget"].get<std::string>()).lexically_normal() != metadata_target)
+      if (PathFromUtf8(journal["contentTarget"].get<std::string>()).lexically_normal() !=
+              content_target ||
+          PathFromUtf8(journal["metadataTarget"].get<std::string>()).lexically_normal() !=
+              metadata_target)
         return VXCORE_ERR_INVALID_STATE;
     }
     std::vector<ImportFolderRecord> current;
     std::vector<std::string> current_ids;
-    error = ImportScan(root, PathFromUtf8(GetConfigPath(".")).parent_path(), ".", "",
-                       current, current_ids, 0, static_cast<size_t>(-1));
+    error = ImportScan(root, PathFromUtf8(GetConfigPath(".")).parent_path(), ".", "", current,
+                       current_ids, 0, static_cast<size_t>(-1));
     if (error != VXCORE_OK) return error;
     if (!ImportUniqueIds(current_ids)) return VXCORE_ERR_INVALID_STATE;
-    const auto found = std::find_if(current.begin(), current.end(), [&](const ImportFolderRecord &entry) {
-      return entry.config.id == root_id;
-    });
+    const auto found =
+        std::find_if(current.begin(), current.end(),
+                     [&](const ImportFolderRecord &entry) { return entry.config.id == root_id; });
     // Schema2 committed receipts remain proof after a later rename/move/delete.
     // This branch never deletes live data, so old target identities may be gone.
     committed = schema2 && phase == "committed";
@@ -2926,19 +3101,22 @@ VxCoreError BundledFolderManager::CompleteImport(const fs::path &directory, bool
         const auto live_content = PathFromUtf8(GetContentPath(found->path));
         const auto live_metadata = PathFromUtf8(GetConfigPath(found->path)).parent_path();
         committed = ImportSafePath(root, live_content) == VXCORE_OK &&
-            ImportSafePath(root, live_metadata) == VXCORE_OK &&
-            GetFileIdentity(live_content, actual_content) == VXCORE_OK &&
-            GetFileIdentity(live_metadata, actual_metadata) == VXCORE_OK &&
-            content_identity.SameObject(actual_content) && metadata_identity.SameObject(actual_metadata);
+                    ImportSafePath(root, live_metadata) == VXCORE_OK &&
+                    GetFileIdentity(live_content, actual_content) == VXCORE_OK &&
+                    GetFileIdentity(live_metadata, actual_metadata) == VXCORE_OK &&
+                    content_identity.SameObject(actual_content) &&
+                    metadata_identity.SameObject(actual_metadata);
       } else {
         std::unordered_set<std::string> cohort;
         const auto prefix = found->path + "/";
         for (const auto &entry : current) {
-          if (entry.path != found->path && entry.path.compare(0, prefix.size(), prefix) != 0) continue;
+          if (entry.path != found->path && entry.path.compare(0, prefix.size(), prefix) != 0)
+            continue;
           cohort.insert(entry.config.id);
           for (const auto &file : entry.config.files) cohort.insert(file.id);
         }
-        committed = std::all_of(ids.begin(), ids.end(), [&](const std::string &id) { return cohort.count(id); });
+        committed = std::all_of(ids.begin(), ids.end(),
+                                [&](const std::string &id) { return cohort.count(id); });
         if (committed) {
           error = ImportSafePath(root, PathFromUtf8(GetContentPath(found->path)));
           if (error != VXCORE_OK) return error;
@@ -2951,10 +3129,13 @@ VxCoreError BundledFolderManager::CompleteImport(const fs::path &directory, bool
       // Upgrade a proven old receipt before acknowledging recoverability. If
       // cleanup is blocked, even later deletion must not make it ambiguous.
       if (!schema2) {
-        if (GetFileIdentity(PathFromUtf8(GetContentPath(found->path)), content_identity) != VXCORE_OK ||
-            GetFileIdentity(PathFromUtf8(GetConfigPath(found->path)).parent_path(), metadata_identity) != VXCORE_OK ||
+        if (GetFileIdentity(PathFromUtf8(GetContentPath(found->path)), content_identity) !=
+                VXCORE_OK ||
+            GetFileIdentity(PathFromUtf8(GetConfigPath(found->path)).parent_path(),
+                            metadata_identity) != VXCORE_OK ||
             !content_identity.directory || !metadata_identity.directory ||
-            content_identity.device != stage_identity.device || metadata_identity.device != stage_identity.device)
+            content_identity.device != stage_identity.device ||
+            metadata_identity.device != stage_identity.device)
           return VXCORE_ERR_INVALID_STATE;
         auto expected = nlohmann::json::parse(before);
         expected["folders"].push_back(name);
@@ -2986,20 +3167,25 @@ VxCoreError BundledFolderManager::CompleteImport(const fs::path &directory, bool
       for (auto &entry : current)
         CacheConfig(entry.path, std::make_unique<FolderConfig>(std::move(entry.config)));
       const auto cleanup = ImportCleanup(directory, stage_identity, journal_bytes);
-      if (cleanup != VXCORE_OK) VXCORE_LOG_WARN("Import: committed recovery cleanup deferred (%d)", cleanup);
+      if (cleanup != VXCORE_OK)
+        VXCORE_LOG_WARN("Import: committed recovery cleanup deferred (%d)", cleanup);
       return VXCORE_OK;
     }
-    const auto parent = std::find_if(current.begin(), current.end(), [&](const ImportFolderRecord &entry) {
-      return entry.path == dest && entry.config.id == before_config.id;
-    });
+    const auto parent =
+        std::find_if(current.begin(), current.end(), [&](const ImportFolderRecord &entry) {
+          return entry.path == dest && entry.config.id == before_config.id;
+        });
     if (parent == current.end()) return VXCORE_ERR_INVALID_STATE;
     std::string actual_before;
     error = ImportReadBytes(PathFromUtf8(GetConfigPath(dest)), actual_before);
     if (error != VXCORE_OK || actual_before != before) return VXCORE_ERR_INVALID_STATE;
-    for (const auto &id : current_ids) if (ids.count(id)) return VXCORE_ERR_INVALID_STATE;
-    const std::array<std::pair<fs::path, FileIdentity>, 4> owned = {{
-        {content_target, content_identity}, {metadata_target, metadata_identity},
-        {directory / "content", content_identity}, {directory / "metadata", metadata_identity}}};
+    for (const auto &id : current_ids)
+      if (ids.count(id)) return VXCORE_ERR_INVALID_STATE;
+    const std::array<std::pair<fs::path, FileIdentity>, 4> owned = {
+        {{content_target, content_identity},
+         {metadata_target, metadata_identity},
+         {directory / "content", content_identity},
+         {directory / "metadata", metadata_identity}}};
     // Validate EVERY prospective removal before the first destructive action.
     for (const auto &entry : owned) {
       error = ImportSafePath(root, entry.first, true);
@@ -3011,7 +3197,8 @@ VxCoreError BundledFolderManager::CompleteImport(const fs::path &directory, bool
       // Old journals cannot positively identify a precommit tree. Quarantine it.
       FileIdentity actual;
       if (!schema2 || GetFileIdentity(entry.first, actual) != VXCORE_OK ||
-          !entry.second.SameObject(actual)) return VXCORE_ERR_INVALID_STATE;
+          !entry.second.SameObject(actual))
+        return VXCORE_ERR_INVALID_STATE;
       error = ImportValidateTree(entry.first);
       if (error != VXCORE_OK) return error;
       if (entry.first == metadata_target || entry.first == directory / "metadata") {
@@ -3094,7 +3281,7 @@ std::string BundledFolderManager::GetParentFolderId(const std::string &folder_pa
 
 void BundledFolderManager::SyncFolderToStore(const std::string &folder_path,
                                              const FolderConfig &config,
-                                             const std::string &parent_folder_id) {
+                                             const std::string &parent_folder_id, bool force_sync) {
   auto *store = notebook_->GetMetadataStore();
   if (!store) {
     return;  // No store available
@@ -3102,7 +3289,7 @@ void BundledFolderManager::SyncFolderToStore(const std::string &folder_path,
 
   // Check staleness by comparing config.modified_utc against stored folder's modified_utc
   auto db_folder = store->GetFolder(config.id);
-  if (db_folder.has_value() && config.modified_utc <= db_folder->modified_utc) {
+  if (!force_sync && db_folder.has_value() && config.modified_utc <= db_folder->modified_utc) {
     // Folder is up-to-date, no sync needed
     VXCORE_LOG_TRACE("SyncFolderToStore: Folder up-to-date: id=%s, path=%s", config.id.c_str(),
                      folder_path.c_str());
@@ -3146,6 +3333,20 @@ void BundledFolderManager::SyncFolderToStore(const std::string &folder_path,
   // Stop on the first failed statement: SQLite may already have rolled back
   // after an IO error, so subsequent writes must not escape into autocommit.
   if (!SyncFilesToStore(store, config.id, config.files)) return;
+  if (force_sync) {
+    // Reconcile orphaned child folders (present in store but removed from vx.json).
+    std::unordered_set<std::string> config_folder_names(config.folders.begin(),
+                                                        config.folders.end());
+    for (const auto &store_folder : store->ListFolders(config.id)) {
+      if (config_folder_names.find(store_folder.name) == config_folder_names.end()) {
+        if (!store->DeleteFolder(store_folder.id)) {
+          VXCORE_LOG_WARN("SyncFolderToStore: Failed to delete orphaned folder: id=%s",
+                          store_folder.id.c_str());
+          return;
+        }
+      }
+    }
+  }
   if (!store->CommitTransaction()) {
     VXCORE_LOG_WARN("SyncFolderToStore: Failed to commit cache transaction");
     return;
@@ -3373,7 +3574,9 @@ std::string BundledFolderManager::GenerateUniqueFileName(const std::string &fold
 VxCoreError BundledFolderManager::ImportFile(const std::string &folder_path,
                                              const std::string &external_file_path,
                                              std::string &out_file_id) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   if (HasEncryptedSuffix(external_file_path)) return VXCORE_ERR_UNSUPPORTED;
   VXCORE_LOG_INFO("ImportFile: folder=%s, external_file=%s", folder_path.c_str(),
                   external_file_path.c_str());
@@ -3461,7 +3664,9 @@ VxCoreError BundledFolderManager::ImportFolder(const std::string &dest_folder_pa
                                                const std::string &external_folder_path,
                                                const std::string &suffix_allowlist,
                                                std::string &out_folder_id) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   VXCORE_LOG_INFO("ImportFolder: dest=%s, external=%s, suffix_allowlist=%s",
                   dest_folder_path.c_str(), external_folder_path.c_str(), suffix_allowlist.c_str());
 
@@ -3785,7 +3990,7 @@ VxCoreError BundledFolderManager::ImportFolder(const std::string &dest_folder_pa
 }
 
 VxCoreError BundledFolderManager::IndexChildren(const std::string &folder_path,
-                                               const std::string &names_json) {
+                                                const std::string &names_json) {
   if (notebook_->CheckWritable() != VXCORE_OK) return notebook_->CheckWritable();
   if (names_json.size() > kImportImageLimit) return VXCORE_ERR_INVALID_PARAM;
   nlohmann::json names;
@@ -3854,7 +4059,8 @@ VxCoreError BundledFolderManager::IndexChildren(const std::string &folder_path,
     if ((!identity.directory && identity.links != 1) || identity.SameObject(notebook_metadata))
       return VXCORE_ERR_INVALID_PARAM;
     if (!identities.insert(key(identity)).second) return VXCORE_ERR_ALREADY_EXISTS;
-    const auto child_metadata = PathFromUtf8(GetConfigPath(ConcatenatePaths(parent_path, name))).parent_path();
+    const auto child_metadata =
+        PathFromUtf8(GetConfigPath(ConcatenatePaths(parent_path, name))).parent_path();
     bool exists = false;
     error = ImportExists(child_metadata, exists);
     if (error != VXCORE_OK) return error;
@@ -3863,8 +4069,10 @@ VxCoreError BundledFolderManager::IndexChildren(const std::string &folder_path,
       // same basename as that array's own config, without owning that config.
       FileIdentity occupied, parent_config_identity;
       if (identity.directory || GetFileIdentity(child_metadata, occupied) != VXCORE_OK ||
-          GetFileIdentity(PathFromUtf8(GetConfigPath(parent_path)), parent_config_identity) != VXCORE_OK ||
-          !occupied.SameObject(parent_config_identity)) return VXCORE_ERR_ALREADY_EXISTS;
+          GetFileIdentity(PathFromUtf8(GetConfigPath(parent_path)), parent_config_identity) !=
+              VXCORE_OK ||
+          !occupied.SameObject(parent_config_identity))
+        return VXCORE_ERR_ALREADY_EXISTS;
     }
     children.push_back({std::move(name), identity, child_metadata, {}, {}, false});
     if (identity.directory) ++folder_count;
@@ -3904,7 +4112,8 @@ VxCoreError BundledFolderManager::IndexChildren(const std::string &folder_path,
       if (GetFileIdentity(it->metadata, identity) != VXCORE_OK || !it->owned.SameObject(identity))
         return VXCORE_ERR_INVALID_STATE;
       std::error_code ec;
-      for (fs::directory_iterator entry(it->metadata, ec), end; !ec && entry != end; entry.increment(ec)) {
+      for (fs::directory_iterator entry(it->metadata, ec), end; !ec && entry != end;
+           entry.increment(ec)) {
         if (entry->path().filename() != "vx.json") return VXCORE_ERR_INVALID_STATE;
       }
       if (ec) return VXCORE_ERR_IO;
@@ -3938,7 +4147,8 @@ VxCoreError BundledFolderManager::IndexChildren(const std::string &folder_path,
   for (const auto &child : children) {
     FileIdentity identity;
     if (GetFileIdentity(content_parent / PathFromUtf8(child.name), identity) != VXCORE_OK ||
-        !child.source.SameObject(identity)) return cleanup(VXCORE_ERR_INVALID_STATE);
+        !child.source.SameObject(identity))
+      return cleanup(VXCORE_ERR_INVALID_STATE);
   }
   std::string actual;
   error = ImportReadBytes(config_path, actual);
@@ -4076,9 +4286,18 @@ VxCoreError BundledFolderManager::UnindexNode(const std::string &node_path) {
   // Get parent folder path and node name
   const auto [parent_path, node_name] = SplitPath(clean_path);
 
-  // Get parent folder config
+  // Reload parent folder config from disk so we never overwrite external
+  // vx.json changes (e.g. cloud sync) from a stale in-memory cache.
+  VxCoreError error = ReloadFolderFromDisk(parent_path);
+  if (error != VXCORE_OK) {
+    VXCORE_LOG_ERROR("UnindexNode: Failed to reload parent folder config: path=%s, error=%d",
+                     parent_path.c_str(), error);
+    return error;
+  }
+
+  // Get freshly loaded parent folder config
   FolderConfig *parent_config = nullptr;
-  VxCoreError error = GetFolderConfig(parent_path, &parent_config);
+  error = GetFolderConfig(parent_path, &parent_config);
   if (error != VXCORE_OK) {
     VXCORE_LOG_ERROR("UnindexNode: Failed to get parent folder config: path=%s, error=%d",
                      parent_path.c_str(), error);
@@ -4089,14 +4308,19 @@ VxCoreError BundledFolderManager::UnindexNode(const std::string &node_path) {
   auto folder_it =
       std::find(parent_config->folders.begin(), parent_config->folders.end(), node_name);
   if (folder_it != parent_config->folders.end()) {
-    // It's an indexed folder - get its ID before removing
+    // It's an indexed folder - get its ID before removing (falling back to
+    // MetadataStore if the child's vx.json is already missing on disk).
+    InvalidateCache(clean_path);
     FolderConfig *folder_config = nullptr;
     error = GetFolderConfig(clean_path, &folder_config);
     std::string folder_id;
     if (error == VXCORE_OK && folder_config) {
       folder_id = folder_config->id;
+    } else if (auto *store = notebook_->GetMetadataStore()) {
+      if (auto db_folder = store->GetFolderByPath(clean_path); db_folder.has_value()) {
+        folder_id = db_folder->id;
+      }
     }
-
     // Remove folder from parent's folder list
     parent_config->folders.erase(folder_it);
     parent_config->modified_utc = GetCurrentTimestampMillis();
@@ -4280,7 +4504,6 @@ VxCoreError BundledFolderManager::GetFileAttachments(const std::string &file_pat
     return VXCORE_ERR_NOT_FOUND;
   }
 
-
   nlohmann::json attachments_json = file->attachments;
   out_attachments_json = attachments_json.dump();
 
@@ -4324,9 +4547,11 @@ VxCoreError BundledFolderManager::SaveFileAttachmentsAtomic(
     if (!file) return VXCORE_ERR_INVALID_STATE;
     auto *store = notebook_->GetMetadataStore();
     if (!store || !store->BeginTransaction()) return VXCORE_ERR_DATABASE;
-    const bool stored = store->UpdateFolder(config.id, config.name, config.modified_utc, config.metadata.dump()) &&
+    const bool stored =
+        store->UpdateFolder(config.id, config.name, config.modified_utc, config.metadata.dump()) &&
         store->CreateFile(ToStoreFileRecord(*file, config.id)) &&
-        store->SetFileTags(file->id, file->tags) && store->SetFileAttachments(file->id, file->attachments);
+        store->SetFileTags(file->id, file->tags) &&
+        store->SetFileAttachments(file->id, file->attachments);
     if (!stored || !store->CommitTransaction())
       return store->RollbackTransaction() ? VXCORE_ERR_DATABASE : VXCORE_ERR_INVALID_STATE;
     CacheConfig(folder_path, std::make_unique<FolderConfig>(std::move(config)));
@@ -4342,7 +4567,9 @@ VxCoreError BundledFolderManager::SaveFileAttachmentsAtomic(
 
 VxCoreError BundledFolderManager::UpdateFileAttachments(const std::string &file_path,
                                                         const std::string &attachments_json) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   const auto clean_file_path = GetCleanRelativePath(file_path);
 
   const auto [folder_path, file_name] = SplitPath(clean_file_path);
@@ -4382,7 +4609,9 @@ VxCoreError BundledFolderManager::UpdateFileAttachments(const std::string &file_
 
 VxCoreError BundledFolderManager::AddFileAttachment(const std::string &file_path,
                                                     const std::string &attachment) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   const auto clean_file_path = GetCleanRelativePath(file_path);
 
   const auto [folder_path, file_name] = SplitPath(clean_file_path);
@@ -4421,7 +4650,9 @@ VxCoreError BundledFolderManager::AddFileAttachment(const std::string &file_path
 
 VxCoreError BundledFolderManager::DeleteFileAttachment(const std::string &file_path,
                                                        const std::string &attachment) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
   const auto clean_file_path = GetCleanRelativePath(file_path);
 
   const auto [folder_path, file_name] = SplitPath(clean_file_path);
@@ -4460,7 +4691,9 @@ VxCoreError BundledFolderManager::DeleteFileAttachment(const std::string &file_p
 
 VxCoreError BundledFolderManager::SetChildrenOrder(const std::string &folder_path,
                                                    const std::string &ordered_json) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) { return notebook_->CheckWritable(); }
+  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
+    return notebook_->CheckWritable();
+  }
 
   // Parse the JSON payload. Empty / malformed / non-object → invalid param.
   nlohmann::json payload;
@@ -4633,8 +4866,7 @@ namespace {
 using EncryptionJson = nlohmann::json;
 constexpr size_t kEncryptionJournalLimit = 64 * 1024 * 1024;
 
-bool EncryptionExactKeys(const EncryptionJson &value,
-                         std::initializer_list<const char *> keys) {
+bool EncryptionExactKeys(const EncryptionJson &value, std::initializer_list<const char *> keys) {
   if (!value.is_object() || value.size() != keys.size()) {
     return false;
   }
@@ -4652,19 +4884,21 @@ bool ParseEncryptionJson(const std::string &bytes, EncryptionJson &out) {
   }
   bool duplicate = false;
   std::vector<std::set<std::string>> objects;
-  out = EncryptionJson::parse(bytes, [&](int, EncryptionJson::parse_event_t event,
-                                        EncryptionJson &value) {
-    if (event == EncryptionJson::parse_event_t::object_start) {
-      objects.emplace_back();
-    } else if (event == EncryptionJson::parse_event_t::key) {
-      if (objects.empty() || !objects.back().insert(value.get<std::string>()).second) {
-        duplicate = true;
-      }
-    } else if (event == EncryptionJson::parse_event_t::object_end) {
-      objects.pop_back();
-    }
-    return true;
-  }, false);
+  out = EncryptionJson::parse(
+      bytes,
+      [&](int, EncryptionJson::parse_event_t event, EncryptionJson &value) {
+        if (event == EncryptionJson::parse_event_t::object_start) {
+          objects.emplace_back();
+        } else if (event == EncryptionJson::parse_event_t::key) {
+          if (objects.empty() || !objects.back().insert(value.get<std::string>()).second) {
+            duplicate = true;
+          }
+        } else if (event == EncryptionJson::parse_event_t::object_end) {
+          objects.pop_back();
+        }
+        return true;
+      },
+      false);
   return !duplicate && !out.is_discarded() && out.is_object();
 }
 
@@ -4679,8 +4913,7 @@ std::string EncryptionHex(const EncryptedNote::Fingerprint &hash) {
 }
 
 bool EncryptionValidHash(const std::string &value) {
-  return value.size() == 64 &&
-         std::all_of(value.begin(), value.end(), [](char c) {
+  return value.size() == 64 && std::all_of(value.begin(), value.end(), [](char c) {
            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
          });
 }
@@ -4792,8 +5025,7 @@ VxCoreError EncryptionSafePath(const fs::path &notebook_root, const fs::path &pa
 bool EncryptionExists(const fs::path &path, bool &exists) {
   std::error_code ec;
   const auto status = fs::symlink_status(path, ec);
-  if (ec == std::errc::no_such_file_or_directory ||
-      status.type() == fs::file_type::not_found) {
+  if (ec == std::errc::no_such_file_or_directory || status.type() == fs::file_type::not_found) {
     exists = false;
     return true;
   }
@@ -4813,7 +5045,6 @@ bool EncryptionMatches(const fs::path &notebook_root, const fs::path &path,
   std::string actual;
   return EncryptionHashFile(path, actual) == VXCORE_OK && actual == hash;
 }
-
 
 #ifndef _WIN32
 bool EncryptionFlushDirectory(const fs::path &path) {
@@ -4920,9 +5151,8 @@ VxCoreError CopyTransactionFile(const fs::path &notebook_root, const fs::path &s
 
 // The source was flushed by AtomicFileWriter inside the owned transaction directory.
 // Never publish plaintext using a replacing rename/copy, even after an absence check.
-VxCoreError PublishPlaintextTransactionFile(const fs::path &notebook_root,
-                                           const fs::path &source,
-                                           const fs::path &destination) {
+VxCoreError PublishPlaintextTransactionFile(const fs::path &notebook_root, const fs::path &source,
+                                            const fs::path &destination) {
   if (EncryptionSafePath(notebook_root, source) != VXCORE_OK ||
       EncryptionSafePath(notebook_root, destination, true) != VXCORE_OK ||
       !IsPathWithin(PathToUtf8(notebook_root), PathToUtf8(source), false) ||
@@ -4936,8 +5166,8 @@ VxCoreError PublishPlaintextTransactionFile(const fs::path &notebook_root,
 #ifdef _WIN32
   if (!MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) {
     const auto error = GetLastError();
-    return error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS
-               ? VXCORE_ERR_ALREADY_EXISTS : VXCORE_ERR_IO;
+    return error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS ? VXCORE_ERR_ALREADY_EXISTS
+                                                                       : VXCORE_ERR_IO;
   }
 #else
   // Keep the flushed staging link until committed cleanup. No replacing fallback.
@@ -4968,9 +5198,8 @@ bool EncryptionOwnsNoteIdentity(Notebook &notebook, const FolderConfig &config,
                                 const std::string &source_name, const std::string &target_name,
                                 int expected_count) {
   if (config.id == file_id ||
-      std::count_if(config.files.begin(), config.files.end(), [&](const FileRecord &file) {
-        return file.id == file_id;
-      }) != expected_count) {
+      std::count_if(config.files.begin(), config.files.end(),
+                    [&](const FileRecord &file) { return file.id == file_id; }) != expected_count) {
     return false;
   }
   if (auto *store = notebook.GetMetadataStore()) {
@@ -4982,7 +5211,8 @@ bool EncryptionOwnsNoteIdentity(Notebook &notebook, const FolderConfig &config,
     }
     if (const auto file = store->GetFile(file_id)) {
       if (expected_count == 0 || file->folder_id != config.id ||
-          (file->name != source_name && file->name != target_name)) return false;
+          (file->name != source_name && file->name != target_name))
+        return false;
     }
   }
   return true;
@@ -4996,9 +5226,8 @@ bool EncryptionTransformConfig(FolderConfig &config, const EncryptionJson &journ
   const std::string id = journal.at("fileId").get<std::string>();
   const auto modified = journal.at("modifiedUtc").get<int64_t>();
   const bool unprotect = journal.value("operation", std::string()) == "unprotect";
-  if (unprotect && (source.empty() ||
-      std::find(config.folders.begin(), config.folders.end(), PathFilename(target)) !=
-          config.folders.end())) {
+  if (unprotect && (source.empty() || std::find(config.folders.begin(), config.folders.end(),
+                                                PathFilename(target)) != config.folders.end())) {
     return false;
   }
   FileRecord *record = nullptr;
@@ -5008,7 +5237,8 @@ bool EncryptionTransformConfig(FolderConfig &config, const EncryptionJson &journ
       return false;
     }
     if (!source.empty() && file.name == PathFilename(source)) {
-      if (record || file.id != id || file.CheckProtectionMetadata() !=
+      if (record || file.id != id ||
+          file.CheckProtectionMetadata() !=
               (unprotect ? VXCORE_ERR_ENCRYPTION_LOCKED : VXCORE_OK) ||
           (unprotect && file.metadata.at(kJsonKeyEditorType) != journal.at("editorType"))) {
         return false;
@@ -5279,9 +5509,9 @@ VxCoreError BundledFolderManager::TrashFile(const std::string &file_path, bool &
 }
 
 VxCoreError BundledFolderManager::ProtectNote(const std::string &file_path, const void *body,
-                                               size_t body_size, const std::string &source_sha256,
-                                               const FileTypesConfig &file_types,
-                                               std::string &out_path) {
+                                              size_t body_size, const std::string &source_sha256,
+                                              const FileTypesConfig &file_types,
+                                              std::string &out_path) {
   out_path.clear();
   if (!EncryptionValidHash(source_sha256)) {
     return VXCORE_ERR_INVALID_PARAM;
@@ -5298,13 +5528,14 @@ VxCoreError BundledFolderManager::ProtectNote(const std::string &file_path, cons
   if (editor != "markdown" && editor != "text" && editor != "mindmap") {
     return VXCORE_ERR_UNSUPPORTED;
   }
-  return CommitEncryptedNote(path, parts.first, parts.second, editor,
-                              body, body_size, source_sha256, out_path);
+  return CommitEncryptedNote(path, parts.first, parts.second, editor, body, body_size,
+                             source_sha256, out_path);
 }
 
-VxCoreError BundledFolderManager::UnprotectNote(
-    const std::string &file_path, const void *body, size_t body_size,
-    const std::string &source_sha256, const FileTypesConfig &file_types, std::string &out_path) {
+VxCoreError BundledFolderManager::UnprotectNote(const std::string &file_path, const void *body,
+                                                size_t body_size, const std::string &source_sha256,
+                                                const FileTypesConfig &file_types,
+                                                std::string &out_path) {
   out_path.clear();
   auto error = notebook_->CheckWritable();
   if (error != VXCORE_OK) return error;
@@ -5320,8 +5551,7 @@ VxCoreError BundledFolderManager::UnprotectNote(
   for (const auto &part : input) {
     if (part == "..") return VXCORE_ERR_INVALID_PARAM;
   }
-  if (input.is_absolute() &&
-      !IsPathWithin(PathToUtf8(root), PathToUtf8(input), false)) {
+  if (input.is_absolute() && !IsPathWithin(PathToUtf8(root), PathToUtf8(input), false)) {
     return VXCORE_ERR_INVALID_PARAM;
   }
   const auto source_path = GetCleanRelativePath(file_path);
@@ -5332,8 +5562,8 @@ VxCoreError BundledFolderManager::UnprotectNote(
   const auto &parent = parts.first;
   const auto target_path = source_path.substr(0, source_path.size() - 4);
   const auto name = PathFilename(target_path);
-  if (!EncryptionRelativePath(target_path) || !IsSingleName(name) || name == "." ||
-      name == ".." || HasEncryptedSuffix(name) || name.find(':') != std::string::npos ||
+  if (!EncryptionRelativePath(target_path) || !IsSingleName(name) || name == "." || name == ".." ||
+      HasEncryptedSuffix(name) || name.find(':') != std::string::npos ||
       CleanPath(SplitPath(target_path).first) != parent) {
     return VXCORE_ERR_INVALID_PARAM;
   }
@@ -5365,9 +5595,8 @@ VxCoreError BundledFolderManager::UnprotectNote(
       !EncryptedNote::IsCanonicalUuid(record->id)) {
     return VXCORE_ERR_ENCRYPTION_FORMAT;
   }
-  if (std::count_if(config.files.begin(), config.files.end(), [&](const FileRecord &file) {
-        return file.name == parts.second;
-      }) != 1) {
+  if (std::count_if(config.files.begin(), config.files.end(),
+                    [&](const FileRecord &file) { return file.name == parts.second; }) != 1) {
     return VXCORE_ERR_INVALID_STATE;
   }
   const auto file_id = record->id;
@@ -5403,12 +5632,12 @@ VxCoreError BundledFolderManager::UnprotectNote(
   }
   EncryptedNote::Key note_key;
   error = EncryptedNote::UnwrapNoteKey(envelope.notebook_id, envelope.notebook_key_id,
-                                      *notebook_key, header, note_key);
+                                       *notebook_key, header, note_key);
   if (error != VXCORE_OK) return error;
   EncryptionPlaintext plaintext;
   EncryptedNote::Fingerprint fingerprint;
   error = EncryptedNote::ReadNoteSnapshot(source, header, note_key, plaintext.body,
-                                        plaintext.manifest, &fingerprint);
+                                          plaintext.manifest, &fingerprint);
   if (error != VXCORE_OK) return error;
   if (EncryptionHex(fingerprint) != source_sha256) return VXCORE_ERR_FILE_CHANGED_OUTSIDE;
   const auto editor = plaintext.manifest.at(kJsonKeyEditorType).get<std::string>();
@@ -5450,16 +5679,23 @@ VxCoreError BundledFolderManager::UnprotectNote(
       !IsPathWithin(PathToUtf8(root), PathToUtf8(directory), false)) {
     return VXCORE_ERR_INVALID_PARAM;
   }
-  EncryptionJson journal = {
-      {"version", key_source->IsLegacy() ? 3 : 4}, {"operation", "unprotect"},
-      {"transactionId", transaction_id},
-      {"notebookId", notebook_->GetId()}, {"phase", "prepared"}, {"parentPath", parent},
-      {"sourcePath", source_path}, {"targetPath", target_path}, {"fileId", file_id},
-      {"documentId", header.document_id}, {"editorType", editor},
-      {"modifiedUtc", GetCurrentTimestampMillis()},
-      {"beforeConfigSha256", EncryptionHashBytes(config_bytes)}, {"afterConfigSha256", ""},
-      {"objects", EncryptionJson::array()}, {"preconditions", std::move(preconditions)},
-      {"cleanup", std::move(cleanup)}};
+  EncryptionJson journal = {{"version", key_source->IsLegacy() ? 3 : 4},
+                            {"operation", "unprotect"},
+                            {"transactionId", transaction_id},
+                            {"notebookId", notebook_->GetId()},
+                            {"phase", "prepared"},
+                            {"parentPath", parent},
+                            {"sourcePath", source_path},
+                            {"targetPath", target_path},
+                            {"fileId", file_id},
+                            {"documentId", header.document_id},
+                            {"editorType", editor},
+                            {"modifiedUtc", GetCurrentTimestampMillis()},
+                            {"beforeConfigSha256", EncryptionHashBytes(config_bytes)},
+                            {"afterConfigSha256", ""},
+                            {"objects", EncryptionJson::array()},
+                            {"preconditions", std::move(preconditions)},
+                            {"cleanup", std::move(cleanup)}};
   if (!EncryptionTransformConfig(config, journal)) return VXCORE_ERR_INVALID_STATE;
   journal["afterConfigSha256"] = EncryptionHashBytes(config.ToJson().dump(2));
   std::string result = target_path;
@@ -5494,7 +5730,8 @@ VxCoreError BundledFolderManager::UnprotectNote(
     if (error != VXCORE_OK) return fail(error);
     std::string hash;
     if ((error = EncryptionHashFile(staged, hash)) != VXCORE_OK) return fail(error);
-    journal["objects"].push_back({{"objectId", object_id}, {"kind", "plaintext"}, {"sha256", hash}});
+    journal["objects"].push_back(
+        {{"objectId", object_id}, {"kind", "plaintext"}, {"sha256", hash}});
     if ((error = key_source->Revalidate()) != VXCORE_OK) return fail(error);
     if (!EncryptionMatches(root, config_path, journal["beforeConfigSha256"].get<std::string>())) {
       return fail(VXCORE_ERR_FILE_CHANGED_OUTSIDE);
@@ -5516,7 +5753,8 @@ VxCoreError BundledFolderManager::UnprotectNote(
       }
     }
 #ifndef _WIN32
-    for (const auto &dir : {directory, directory.parent_path(), metadata / "vx_transfer", metadata}) {
+    for (const auto &dir :
+         {directory, directory.parent_path(), metadata / "vx_transfer", metadata}) {
       if (!EncryptionFlushDirectory(dir)) return fail(VXCORE_ERR_IO);
     }
 #endif
@@ -5562,8 +5800,7 @@ VxCoreError BundledFolderManager::CreateEncryptedNote(
     return VXCORE_ERR_UNSUPPORTED;
   }
   const auto parent = GetCleanRelativePath(parent_path);
-  return CommitEncryptedNote("", parent, name, editor_type, body, body_size,
-                              "", out_id);
+  return CommitEncryptedNote("", parent, name, editor_type, body, body_size, "", out_id);
 }
 
 VxCoreError BundledFolderManager::CommitEncryptedNote(
@@ -5574,9 +5811,9 @@ VxCoreError BundledFolderManager::CommitEncryptedNote(
   if (notebook_->CheckWritable() != VXCORE_OK) {
     return notebook_->CheckWritable();
   }
-  if ((!body && body_size) || !EncryptionRelativePath(parent_path, true) ||
-      !IsSingleName(name) || name == "." || name == ".." ||
-      name.find(':') != std::string::npos || name.find('\0') != std::string::npos ||
+  if ((!body && body_size) || !EncryptionRelativePath(parent_path, true) || !IsSingleName(name) ||
+      name == "." || name == ".." || name.find(':') != std::string::npos ||
+      name.find('\0') != std::string::npos ||
       (editor_type != "markdown" && editor_type != "text" && editor_type != "mindmap") ||
       PathToUtf8(PathFromUtf8(name).extension()) == ".vne") {
     return VXCORE_ERR_INVALID_PARAM;
@@ -5689,15 +5926,23 @@ VxCoreError BundledFolderManager::CommitEncryptedNote(
       !IsPathWithin(PathToUtf8(root), PathToUtf8(directory), false)) {
     return VXCORE_ERR_INVALID_PARAM;
   }
-  EncryptionJson journal = {
-      {"version", 4}, {"operation", "protect"}, {"transactionId", transaction_id},
-      {"notebookId", notebook_->GetId()},
-      {"phase", "prepared"}, {"parentPath", parent_path}, {"sourcePath", source_path},
-      {"targetPath", target_path}, {"fileId", file_id}, {"documentId", document_id},
-      {"editorType", editor_type}, {"modifiedUtc", GetCurrentTimestampMillis()},
-      {"beforeConfigSha256", EncryptionHashBytes(config_bytes)}, {"afterConfigSha256", ""},
-      {"objects", EncryptionJson::array()}, {"preconditions", std::move(preconditions)},
-      {"cleanup", std::move(cleanup)}};
+  EncryptionJson journal = {{"version", 4},
+                            {"operation", "protect"},
+                            {"transactionId", transaction_id},
+                            {"notebookId", notebook_->GetId()},
+                            {"phase", "prepared"},
+                            {"parentPath", parent_path},
+                            {"sourcePath", source_path},
+                            {"targetPath", target_path},
+                            {"fileId", file_id},
+                            {"documentId", document_id},
+                            {"editorType", editor_type},
+                            {"modifiedUtc", GetCurrentTimestampMillis()},
+                            {"beforeConfigSha256", EncryptionHashBytes(config_bytes)},
+                            {"afterConfigSha256", ""},
+                            {"objects", EncryptionJson::array()},
+                            {"preconditions", std::move(preconditions)},
+                            {"cleanup", std::move(cleanup)}};
   if (!EncryptionTransformConfig(config, journal)) {
     return VXCORE_ERR_INVALID_STATE;
   }
@@ -5731,8 +5976,8 @@ VxCoreError BundledFolderManager::CommitEncryptedNote(
     EncryptedNote::ObjectHeader note_header;
     const auto staged_note = directory / "note.vne";
     error = EncryptedNote::WriteNoteSnapshot(staged_note, envelope, *notebook_key, note_key,
-                                           document_id, plaintext.body, plaintext.manifest,
-                                           &note_header);
+                                             document_id, plaintext.body, plaintext.manifest,
+                                             &note_header);
     if (error == VXCORE_OK) {
       error = EncryptedNote::VerifyObject(staged_note, note_header, note_key);
     }
@@ -5748,8 +5993,8 @@ VxCoreError BundledFolderManager::CommitEncryptedNote(
     if ((error = EncryptionHashFile(note_stage, note_hash)) != VXCORE_OK) {
       return fail(error);
     }
-    journal["objects"].push_back({{"objectId", note_header.object_id},
-                                  {"kind", "note"}, {"sha256", note_hash}});
+    journal["objects"].push_back(
+        {{"objectId", note_header.object_id}, {"kind", "note"}, {"sha256", note_hash}});
     // Recheck every captured source and the complete metadata identity immediately
     // before preparation, while originals still exist and no live target is touched.
     if (!EncryptionMatches(root, config_path, journal["beforeConfigSha256"].get<std::string>())) {
@@ -5763,16 +6008,18 @@ VxCoreError BundledFolderManager::CommitEncryptedNote(
     }
     if (!source_path.empty()) {
       const auto backup = PathFromUtf8(notebook_->GetAbsolutePath(source_path) + ".vswp");
-      const bool captured = std::any_of(journal["preconditions"].begin(),
-          journal["preconditions"].end(), [&](const EncryptionJson &condition) {
-        return condition["path"] == PathToGenericUtf8(backup);
-      });
+      const bool captured =
+          std::any_of(journal["preconditions"].begin(), journal["preconditions"].end(),
+                      [&](const EncryptionJson &condition) {
+                        return condition["path"] == PathToGenericUtf8(backup);
+                      });
       if (!EncryptionExists(backup, exists) || (exists && !captured)) {
         return fail(VXCORE_ERR_FILE_CHANGED_OUTSIDE);
       }
     }
 #ifndef _WIN32
-    for (const auto &dir : {directory, directory.parent_path(), metadata / "vx_transfer", metadata}) {
+    for (const auto &dir :
+         {directory, directory.parent_path(), metadata / "vx_transfer", metadata}) {
       if (!EncryptionFlushDirectory(dir)) {
         return fail(VXCORE_ERR_IO);
       }
@@ -5788,11 +6035,11 @@ VxCoreError BundledFolderManager::CommitEncryptedNote(
     }
     prepared = true;
     notebook_->SetEncryptionRecoveryRequired(true);
-    #ifndef _WIN32
+#ifndef _WIN32
     if (!EncryptionFlushDirectory(directory)) {
       return fail(VXCORE_ERR_IO);
     }
-    #endif
+#endif
     error = CompleteEncryptionTransaction(directory, journal);
     if (error != VXCORE_OK) {
       return fail(error);
@@ -5816,8 +6063,8 @@ VxCoreError BundledFolderManager::CommitEncryptedNote(
   }
 }
 
-VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
-    const fs::path &directory, EncryptionJson &journal) {
+VxCoreError BundledFolderManager::CompleteEncryptionTransaction(const fs::path &directory,
+                                                                EncryptionJson &journal) {
   notebook_->SetEncryptionRecoveryRequired(true);
   if (journal.is_object() && journal.value("operation", EncryptionJson()) == "relocate") {
     return CompleteProtectedRelocation(directory, journal);
@@ -5829,24 +6076,24 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
   }
   const bool self_contained = journal["version"] == 4;
   const bool unprotect = (journal["version"] == 3 || self_contained) &&
-      journal.value("operation", EncryptionJson()) == "unprotect";
+                         journal.value("operation", EncryptionJson()) == "unprotect";
   if (self_contained && !unprotect && journal.value("operation", EncryptionJson()) != "protect") {
     return recovery;
   }
   if (unprotect || self_contained) {
-    if (!EncryptionExactKeys(journal, {"version", "operation", "transactionId", "notebookId",
-                                        "phase", "parentPath", "sourcePath", "targetPath", "fileId",
-                                        "documentId", "editorType", "modifiedUtc",
-                                        "beforeConfigSha256", "afterConfigSha256", "objects",
-                                        "preconditions", "cleanup"})) {
+    if (!EncryptionExactKeys(
+            journal,
+            {"version", "operation", "transactionId", "notebookId", "phase", "parentPath",
+             "sourcePath", "targetPath", "fileId", "documentId", "editorType", "modifiedUtc",
+             "beforeConfigSha256", "afterConfigSha256", "objects", "preconditions", "cleanup"})) {
       return recovery;
     }
   } else if (journal["version"] != 2 ||
-             !EncryptionExactKeys(journal, {"version", "transactionId", "notebookId", "phase",
-                                             "parentPath", "sourcePath", "targetPath", "fileId",
-                                             "documentId", "editorType", "modifiedUtc",
-                                             "beforeConfigSha256", "afterConfigSha256", "objects",
-                                             "preconditions", "cleanup"})) {
+             !EncryptionExactKeys(
+                 journal, {"version", "transactionId", "notebookId", "phase", "parentPath",
+                           "sourcePath", "targetPath", "fileId", "documentId", "editorType",
+                           "modifiedUtc", "beforeConfigSha256", "afterConfigSha256", "objects",
+                           "preconditions", "cleanup"})) {
     return recovery;
   }
   if (!journal["modifiedUtc"].is_number_integer() || journal["modifiedUtc"].get<int64_t>() <= 0 ||
@@ -5854,9 +6101,9 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
       !journal["cleanup"].is_array()) {
     return recovery;
   }
-  for (const auto *field : {"transactionId", "notebookId", "phase", "parentPath",
-                            "sourcePath", "targetPath", "fileId", "documentId", "editorType",
-                            "beforeConfigSha256", "afterConfigSha256"}) {
+  for (const auto *field :
+       {"transactionId", "notebookId", "phase", "parentPath", "sourcePath", "targetPath", "fileId",
+        "documentId", "editorType", "beforeConfigSha256", "afterConfigSha256"}) {
     if (!journal[field].is_string()) {
       return recovery;
     }
@@ -5872,18 +6119,18 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
   const auto after_hash = journal["afterConfigSha256"].get<std::string>();
   const auto root = PathFromUtf8(notebook_->GetRootFolder());
   const auto metadata = PathFromUtf8(notebook_->GetMetadataFolder());
-  const auto expected_directory = metadata / "vx_transfer" / "encryption" /
-                                  PathFromUtf8(transaction_id);
+  const auto expected_directory =
+      metadata / "vx_transfer" / "encryption" / PathFromUtf8(transaction_id);
   if (journal["notebookId"] != notebook_->GetId() ||
       !EncryptedNote::IsCanonicalUuid(transaction_id) || !EncryptedNote::IsCanonicalUuid(file_id) ||
-      !EncryptedNote::IsCanonicalUuid(document_id) ||
-      !EncryptionRelativePath(parent, true) || !EncryptionRelativePath(target) ||
-      (unprotect ? (!EncryptionRelativePath(source) || !HasEncryptedSuffix(source) ||
-                    target != source.substr(0, source.size() - 4) || HasEncryptedSuffix(target) ||
-                    CleanPath(SplitPath(source).first) != parent)
-                 : ((!source.empty() &&
-                     (!EncryptionRelativePath(source) || target != source + ".vne")) ||
-                    PathToUtf8(PathFromUtf8(target).extension()) != ".vne")) ||
+      !EncryptedNote::IsCanonicalUuid(document_id) || !EncryptionRelativePath(parent, true) ||
+      !EncryptionRelativePath(target) ||
+      (unprotect
+           ? (!EncryptionRelativePath(source) || !HasEncryptedSuffix(source) ||
+              target != source.substr(0, source.size() - 4) || HasEncryptedSuffix(target) ||
+              CleanPath(SplitPath(source).first) != parent)
+           : ((!source.empty() && (!EncryptionRelativePath(source) || target != source + ".vne")) ||
+              PathToUtf8(PathFromUtf8(target).extension()) != ".vne")) ||
       CleanPath(SplitPath(target).first) != parent ||
       (journal["editorType"] != "markdown" && journal["editorType"] != "text" &&
        journal["editorType"] != "mindmap") ||
@@ -5894,10 +6141,10 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
     return recovery;
   }
   const auto target_absolute = PathFromUtf8(notebook_->GetAbsolutePath(target));
-  const auto source_absolute = unprotect
-      ? PathFromUtf8(notebook_->GetAbsolutePath(source)) : fs::path();
-  const auto target_backup = unprotect
-      ? PathFromUtf8(PathToUtf8(target_absolute) + ".vswp") : fs::path();
+  const auto source_absolute =
+      unprotect ? PathFromUtf8(notebook_->GetAbsolutePath(source)) : fs::path();
+  const auto target_backup =
+      unprotect ? PathFromUtf8(PathToUtf8(target_absolute) + ".vswp") : fs::path();
   if (unprotect) {
     bool exists = false;
     if (EncryptionSafePath(root, source_absolute, true) != VXCORE_OK ||
@@ -5934,30 +6181,31 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
     return recovery;
   }
   auto *record = FindFileRecord(config, PathFilename(target));
-  if (!record || record->id != file_id || record->CheckProtectionMetadata() !=
-          (unprotect ? VXCORE_OK : VXCORE_ERR_ENCRYPTION_LOCKED)) {
+  if (!record || record->id != file_id ||
+      record->CheckProtectionMetadata() != (unprotect ? VXCORE_OK : VXCORE_ERR_ENCRYPTION_LOCKED)) {
     return recovery;
   }
   if (unprotect) {
     if (record->metadata.contains(kJsonKeyEncrypted) ||
         record->metadata.contains(kJsonKeyEditorType) ||
-        std::count_if(config.files.begin(), config.files.end(), [&](const FileRecord &file) {
-          return file.name == PathFilename(target);
-        }) != 1 || FindFileRecord(config, PathFilename(source)) ||
+        std::count_if(config.files.begin(), config.files.end(),
+                      [&](const FileRecord &file) { return file.name == PathFilename(target); }) !=
+            1 ||
+        FindFileRecord(config, PathFilename(source)) ||
         std::find(config.folders.begin(), config.folders.end(), PathFilename(target)) !=
             config.folders.end()) {
       return recovery;
     }
   }
   if (!EncryptionOwnsNoteIdentity(*notebook_, config, parent, file_id,
-                                  source.empty() ? "" : PathFilename(source),
-                                  PathFilename(target), 1)) {
+                                  source.empty() ? "" : PathFilename(source), PathFilename(target),
+                                  1)) {
     return recovery;
   }
   std::map<std::string, std::string> conditions;
   for (const auto &condition : journal["preconditions"]) {
-    if (!EncryptionExactKeys(condition, {"path", "sha256"}) ||
-        !condition["path"].is_string() || !condition["sha256"].is_string()) {
+    if (!EncryptionExactKeys(condition, {"path", "sha256"}) || !condition["path"].is_string() ||
+        !condition["sha256"].is_string()) {
       return recovery;
     }
     const auto path = condition["path"].get<std::string>();
@@ -5976,8 +6224,8 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
   }
   std::set<std::string> cleanup_paths;
   for (const auto &entry : journal["cleanup"]) {
-    if (!EncryptionExactKeys(entry, {"path", "sha256"}) ||
-        !entry["path"].is_string() || !entry["sha256"].is_string()) {
+    if (!EncryptionExactKeys(entry, {"path", "sha256"}) || !entry["path"].is_string() ||
+        !entry["sha256"].is_string()) {
       return recovery;
     }
     const auto path = entry["path"].get<std::string>();
@@ -6004,8 +6252,8 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
       return recovery;
     }
   } else {
-    const auto key_condition = conditions.find(
-        PathToGenericUtf8(fs::weakly_canonical(metadata / "encryption.vne")));
+    const auto key_condition =
+        conditions.find(PathToGenericUtf8(fs::weakly_canonical(metadata / "encryption.vne")));
     if (key_condition == conditions.end() ||
         !EncryptionMatches(root, metadata / "encryption.vne", key_condition->second) ||
         (!source.empty() && !cleanup_paths.count(source)) ||
@@ -6034,8 +6282,8 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
     const auto id = object["objectId"].get<std::string>();
     const auto kind = object["kind"].get<std::string>();
     const auto hash = object["sha256"].get<std::string>();
-    if (!EncryptedNote::IsCanonicalUuid(id) ||
-        !EncryptionValidHash(hash) || kind != (unprotect ? "plaintext" : "note")) {
+    if (!EncryptedNote::IsCanonicalUuid(id) || !EncryptionValidHash(hash) ||
+        kind != (unprotect ? "plaintext" : "note")) {
       return recovery;
     }
     const auto &live = target_absolute;
@@ -6081,20 +6329,22 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
     if (WriteFileAtomic(directory / "journal.json", journal.dump()) != VXCORE_OK) {
       return recovery;
     }
-    #ifndef _WIN32
+#ifndef _WIN32
     if (!EncryptionFlushDirectory(directory)) {
       return recovery;
     }
-    #endif
+#endif
     if (unprotect) {
       const auto &object = journal["objects"].front();
-      const auto staged = directory / PathFromUtf8(object["objectId"].get<std::string>() + ".plain");
+      const auto staged =
+          directory / PathFromUtf8(object["objectId"].get<std::string>() + ".plain");
       bool exists = false;
       bool backup_exists = false;
       if (EncryptionSafePath(root, target_backup, true) != VXCORE_OK ||
           !EncryptionExists(target_backup, backup_exists) || backup_exists ||
           !EncryptionExists(target_absolute, exists) ||
-          (!exists && PublishPlaintextTransactionFile(root, staged, target_absolute) != VXCORE_OK) ||
+          (!exists &&
+           PublishPlaintextTransactionFile(root, staged, target_absolute) != VXCORE_OK) ||
           !EncryptionMatches(root, target_absolute, object["sha256"].get<std::string>())) {
         return recovery;
       }
@@ -6109,11 +6359,11 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
             !EncryptionMatches(root, live, object["sha256"].get<std::string>())) {
           return recovery;
         }
-        #ifndef _WIN32
+#ifndef _WIN32
         if (!EncryptionFlushAncestors(live.parent_path(), root)) {
           return recovery;
         }
-        #endif
+#endif
       }
     }
     if (unprotect) {
@@ -6127,8 +6377,7 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
       bool exists = false;
       const auto backup = PathFromUtf8(PathToUtf8(source_absolute) + ".vswp");
       if (EncryptionSafePath(root, target_backup, true) != VXCORE_OK ||
-          !EncryptionExists(target_backup, exists) || exists ||
-          !EncryptionExists(backup, exists) ||
+          !EncryptionExists(target_backup, exists) || exists || !EncryptionExists(backup, exists) ||
           (exists && !cleanup_paths.count(source + ".vswp"))) {
         return recovery;
       }
@@ -6138,11 +6387,11 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
       return recovery;
     }
   }
-  #ifndef _WIN32
+#ifndef _WIN32
   if (!EncryptionFlushAncestors(config_path.parent_path(), root)) {
     return recovery;
   }
-  #endif
+#endif
   // Update the disposable metadata index before source cleanup, including its
   // independent attachment table. Any DB failure retains the recovery journal.
   InvalidateCache(parent);
@@ -6154,9 +6403,11 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
     if (!store->BeginTransaction()) {
       return recovery;
     }
-    const bool folder_stored = store->GetFolder(config.id).has_value()
-        ? store->UpdateFolder(config.id, config.name, config.modified_utc, config.metadata.dump())
-        : store->CreateFolder(ToStoreFolderRecord(config, parent_id));
+    const bool folder_stored =
+        store->GetFolder(config.id).has_value()
+            ? store->UpdateFolder(config.id, config.name, config.modified_utc,
+                                  config.metadata.dump())
+            : store->CreateFolder(ToStoreFolderRecord(config, parent_id));
     const bool stored = store->GetFile(file_id).has_value()
                             ? store->UpdateFile(file_id, record->name, record->modified_utc,
                                                 record->metadata.dump())
@@ -6171,7 +6422,8 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
     }
   }
   for (const auto &entry : journal["cleanup"]) {
-    const auto absolute = PathFromUtf8(notebook_->GetAbsolutePath(entry["path"].get<std::string>()));
+    const auto absolute =
+        PathFromUtf8(notebook_->GetAbsolutePath(entry["path"].get<std::string>()));
     bool exists = false;
     if (!EncryptionExists(absolute, exists)) {
       return recovery;
@@ -6196,11 +6448,11 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
   if (WriteFileAtomic(directory / "journal.json", journal.dump()) != VXCORE_OK) {
     return recovery;
   }
-  #ifndef _WIN32
+#ifndef _WIN32
   if (!EncryptionFlushDirectory(directory)) {
     return recovery;
   }
-  #endif
+#endif
   if (!EncryptionRemoveStaging(root, directory)) {
     // A failed directory flush after unlinking the journal is uncertainty, not
     // rollback. Re-establish committed recovery evidence whenever storage allows.
@@ -6214,8 +6466,8 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(
   return VXCORE_OK;
 }
 
-VxCoreError BundledFolderManager::RecoverEncryptionTransactions(
-    const fs::path &directory, int *out_recovered_count) {
+VxCoreError BundledFolderManager::RecoverEncryptionTransactions(const fs::path &directory,
+                                                                int *out_recovered_count) {
   const auto root = PathFromUtf8(notebook_->GetRootFolder());
   if (out_recovered_count) {
     *out_recovered_count = 0;
@@ -6223,8 +6475,8 @@ VxCoreError BundledFolderManager::RecoverEncryptionTransactions(
   if (notebook_->IsSyncApplyInProgress()) return notebook_->CheckWritable();
   notebook_->SetEncryptionRecoveryRequired(true);
   try {
-    const auto expected = PathFromUtf8(notebook_->GetMetadataFolder()) /
-                          "vx_transfer" / "encryption";
+    const auto expected =
+        PathFromUtf8(notebook_->GetMetadataFolder()) / "vx_transfer" / "encryption";
     if (directory.lexically_normal() != expected.lexically_normal() ||
         EncryptionSafePath(root, directory) != VXCORE_OK) {
       return VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED;
@@ -6281,8 +6533,11 @@ VxCoreError BundledFolderManager::RecoverEncryptionTransactions(
 namespace {
 
 EncryptionJson NewRelocationJournal(Notebook *notebook) {
-  return {{"operation", "relocate"}, {"version", 2}, {"notebookId", notebook->GetId()},
-          {"files", EncryptionJson::array()}, {"configs", EncryptionJson::array()},
+  return {{"operation", "relocate"},
+          {"version", 2},
+          {"notebookId", notebook->GetId()},
+          {"files", EncryptionJson::array()},
+          {"configs", EncryptionJson::array()},
           {"directories", EncryptionJson::array()}};
 }
 
@@ -6298,8 +6553,10 @@ VxCoreError AddRelocationFile(const fs::path &notebook_root, EncryptionJson &jou
   std::string hash;
   const auto error = EncryptionHashFile(source, hash);
   if (error != VXCORE_OK) return error;
-  journal["files"].push_back({{"source", PathToUtf8(source)}, {"target", PathToUtf8(target)},
-                              {"sha256", hash}, {"retain", retain}});
+  journal["files"].push_back({{"source", PathToUtf8(source)},
+                              {"target", PathToUtf8(target)},
+                              {"sha256", hash},
+                              {"retain", retain}});
   return VXCORE_OK;
 }
 
@@ -6312,7 +6569,8 @@ VxCoreError AddRelocationTree(const fs::path &notebook_root, EncryptionJson &jou
   if (EncryptionSafePath(notebook_root, source) != VXCORE_OK) return VXCORE_ERR_INVALID_PARAM;
   std::error_code ec;
   if (!fs::is_directory(source, ec) || ec) return VXCORE_ERR_INVALID_PARAM;
-  journal["directories"].push_back({{"source", PathToUtf8(source)}, {"target", PathToUtf8(target)}});
+  journal["directories"].push_back(
+      {{"source", PathToUtf8(source)}, {"target", PathToUtf8(target)}});
   for (fs::directory_iterator it(source, ec), end; !ec && it != end; it.increment(ec)) {
     if (EncryptionSafePath(notebook_root, it->path()) != VXCORE_OK) return VXCORE_ERR_INVALID_PARAM;
     VxCoreError error;
@@ -6338,16 +6596,17 @@ VxCoreError AddRelocationConfig(EncryptionJson &journal, const fs::path &path,
     if (error != VXCORE_OK) return error;
   }
   const auto after = config.dump(2);
-  journal["configs"].push_back({{"path", PathToUtf8(path)}, {"before", before},
-                                {"after", after}, {"sha256", EncryptionHashBytes(after)}});
+  journal["configs"].push_back({{"path", PathToUtf8(path)},
+                                {"before", before},
+                                {"after", after},
+                                {"sha256", EncryptionHashBytes(after)}});
   return VXCORE_OK;
 }
 
-
 }  // namespace
 
-VxCoreError BundledFolderManager::MoveProtectedFile(
-    const std::string &path, const std::string &destination_folder) {
+VxCoreError BundledFolderManager::MoveProtectedFile(const std::string &path,
+                                                    const std::string &destination_folder) {
   const auto root = PathFromUtf8(notebook_->GetRootFolder());
   const auto parts = SplitPath(path);
   if (parts.first == destination_folder) return VXCORE_OK;
@@ -6361,7 +6620,8 @@ VxCoreError BundledFolderManager::MoveProtectedFile(
   const auto target = ConcatenatePaths(destination_folder, parts.second);
   const auto old_assets = PathFromUtf8(GetAssetsFolder(path));
   const auto new_assets = PathFromUtf8(GetContentPath(destination_folder)) /
-      PathFromUtf8(notebook_->GetConfig().assets_folder) / PathFromUtf8(record->id);
+                          PathFromUtf8(notebook_->GetConfig().assets_folder) /
+                          PathFromUtf8(record->id);
   auto journal = NewRelocationJournal(notebook_);
   error = AddRelocationFile(root, journal, PathFromUtf8(GetContentPath(path)),
                             PathFromUtf8(GetContentPath(target)));
@@ -6376,15 +6636,21 @@ VxCoreError BundledFolderManager::MoveProtectedFile(
   auto source_config = *source;
   auto destination_config = *destination;
   destination_config.files.push_back(*record);
-  source_config.files.erase(std::remove_if(source_config.files.begin(), source_config.files.end(),
-      [&](const FileRecord &file) { return file.id == record->id; }), source_config.files.end());
+  source_config.files.erase(
+      std::remove_if(source_config.files.begin(), source_config.files.end(),
+                     [&](const FileRecord &file) { return file.id == record->id; }),
+      source_config.files.end());
   source_config.modified_utc = destination_config.modified_utc = GetCurrentTimestampMillis();
-  if (error == VXCORE_OK) error = AddRelocationConfig(journal, PathFromUtf8(GetConfigPath(parts.first)), source_config.ToJson());
-  if (error == VXCORE_OK) error = AddRelocationConfig(journal, PathFromUtf8(GetConfigPath(destination_folder)), destination_config.ToJson());
+  if (error == VXCORE_OK)
+    error = AddRelocationConfig(journal, PathFromUtf8(GetConfigPath(parts.first)),
+                                source_config.ToJson());
+  if (error == VXCORE_OK)
+    error = AddRelocationConfig(journal, PathFromUtf8(GetConfigPath(destination_folder)),
+                                destination_config.ToJson());
   if (error == VXCORE_OK) error = CommitProtectedRelocation(journal);
   if (error == VXCORE_OK) {
-    EmitEvent(events::kFileMoved, {{kJsonKeyNotebookId, notebook_->GetId()},
-                                  {"oldPath", path}, {"newPath", target}});
+    EmitEvent(events::kFileMoved,
+              {{kJsonKeyNotebookId, notebook_->GetId()}, {"oldPath", path}, {"newPath", target}});
   }
   return error;
 }
@@ -6456,8 +6722,9 @@ VxCoreError BundledFolderManager::RecycleProtectedNode(const std::string &path, 
       return VXCORE_OK;
     };
     if (error == VXCORE_OK) error = collect_assets(path);
-    parent_config.folders.erase(std::remove(parent_config.folders.begin(),
-        parent_config.folders.end(), parts.second), parent_config.folders.end());
+    parent_config.folders.erase(
+        std::remove(parent_config.folders.begin(), parent_config.folders.end(), parts.second),
+        parent_config.folders.end());
   } else {
     const auto *record = FindFileRecord(parent_config, parts.second);
     if (!record) return VXCORE_ERR_NOT_FOUND;
@@ -6466,8 +6733,9 @@ VxCoreError BundledFolderManager::RecycleProtectedNode(const std::string &path, 
     FolderConfig recovered(PathFilename(portable_path));
     recovered.files.push_back(*record);
     const auto old_assets = PathFromUtf8(GetAssetsFolder(path)).lexically_normal();
-    const auto new_assets = (content / PathFromUtf8(notebook_->GetConfig().assets_folder) /
-                             PathFromUtf8(record->id)).lexically_normal();
+    const auto new_assets =
+        (content / PathFromUtf8(notebook_->GetConfig().assets_folder) / PathFromUtf8(record->id))
+            .lexically_normal();
     if (!IsPathWithin(PathToUtf8(recycle), PathToUtf8(new_assets), false)) {
       return VXCORE_ERR_INVALID_PARAM;
     }
@@ -6481,10 +6749,14 @@ VxCoreError BundledFolderManager::RecycleProtectedNode(const std::string &path, 
       error =
           AddRelocationFile(root, journal, backup, content / PathFromUtf8(parts.second + ".vswp"));
     }
-    if (error == VXCORE_OK) error = AddRelocationConfig(journal,
-        metadata / "contents" / PathFromUtf8(portable_path) / "vx.json", recovered.ToJson());
-    parent_config.files.erase(std::remove_if(parent_config.files.begin(), parent_config.files.end(),
-        [&](const FileRecord &file) { return file.name == parts.second; }), parent_config.files.end());
+    if (error == VXCORE_OK)
+      error = AddRelocationConfig(journal,
+                                  metadata / "contents" / PathFromUtf8(portable_path) / "vx.json",
+                                  recovered.ToJson());
+    parent_config.files.erase(
+        std::remove_if(parent_config.files.begin(), parent_config.files.end(),
+                       [&](const FileRecord &file) { return file.name == parts.second; }),
+        parent_config.files.end());
   }
   NotebookConfig portable;
   portable.id = notebook_->GetId();
@@ -6492,7 +6764,8 @@ VxCoreError BundledFolderManager::RecycleProtectedNode(const std::string &path, 
   portable.assets_folder = notebook_->GetConfig().assets_folder;
   portable.tags = notebook_->GetConfig().tags;
   portable.tags_modified_utc = notebook_->GetConfig().tags_modified_utc;
-  if (error == VXCORE_OK) error = AddRelocationConfig(journal, metadata / "config.json", portable.ToJson());
+  if (error == VXCORE_OK)
+    error = AddRelocationConfig(journal, metadata / "config.json", portable.ToJson());
   auto child_path = portable_path;
   while (error == VXCORE_OK && child_path != ".") {
     const auto ancestor = SplitPath(child_path);
@@ -6511,8 +6784,9 @@ VxCoreError BundledFolderManager::RecycleProtectedNode(const std::string &path, 
     error = source->Revalidate();
   }
   parent_config.modified_utc = GetCurrentTimestampMillis();
-  if (error == VXCORE_OK) error = AddRelocationConfig(journal,
-      PathFromUtf8(GetConfigPath(parts.first)), parent_config.ToJson());
+  if (error == VXCORE_OK)
+    error = AddRelocationConfig(journal, PathFromUtf8(GetConfigPath(parts.first)),
+                                parent_config.ToJson());
   if (error == VXCORE_OK) error = CommitProtectedRelocation(journal);
   if (error == VXCORE_OK) {
     EmitEvent(folder ? events::kFolderDeleted : events::kFileDeleted,
@@ -6521,11 +6795,10 @@ VxCoreError BundledFolderManager::RecycleProtectedNode(const std::string &path, 
   return error;
 }
 
-
 VxCoreError BundledFolderManager::CommitProtectedRelocation(EncryptionJson &journal) {
   const auto root = PathFromUtf8(notebook_->GetRootFolder());
   const auto directory = PathFromUtf8(notebook_->GetMetadataFolder()) / "vx_transfer" /
-      "encryption" / PathFromUtf8(GenerateUUID());
+                         "encryption" / PathFromUtf8(GenerateUUID());
   std::error_code ec;
   if (EncryptionSafePath(root, directory, true) != VXCORE_OK) return VXCORE_ERR_INVALID_PARAM;
   fs::create_directories(directory, ec);
@@ -6542,24 +6815,27 @@ VxCoreError BundledFolderManager::CommitProtectedRelocation(EncryptionJson &jour
   return error;
 }
 
-VxCoreError BundledFolderManager::CompleteProtectedRelocation(
-    const fs::path &directory, EncryptionJson &journal) {
+VxCoreError BundledFolderManager::CompleteProtectedRelocation(const fs::path &directory,
+                                                              EncryptionJson &journal) {
   const auto root = PathFromUtf8(notebook_->GetRootFolder());
   const auto failed = VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED;
-  if (!EncryptionExactKeys(journal, {"operation", "version", "notebookId", "files", "configs", "directories"}) ||
+  if (!EncryptionExactKeys(
+          journal, {"operation", "version", "notebookId", "files", "configs", "directories"}) ||
       journal["version"] != 2 || journal["notebookId"] != notebook_->GetId() ||
       !journal["files"].is_array() || !journal["configs"].is_array() ||
-      !journal["directories"].is_array()) return failed;
+      !journal["directories"].is_array())
+    return failed;
   const auto safe = [&](const fs::path &path) {
     return path.is_absolute() && EncryptionSafePath(root, path, true) == VXCORE_OK &&
-        (IsPathWithin(notebook_->GetRootFolder(), PathToUtf8(path), false) ||
-         IsPathWithin(GetRecycleBinPath(), PathToUtf8(path), false));
+           (IsPathWithin(notebook_->GetRootFolder(), PathToUtf8(path), false) ||
+            IsPathWithin(GetRecycleBinPath(), PathToUtf8(path), false));
   };
   std::set<std::string> targets;
   for (const auto &file : journal["files"]) {
     if (!EncryptionExactKeys(file, {"source", "target", "sha256", "retain"}) ||
-        !file["source"].is_string() || !file["target"].is_string() ||
-        !file["sha256"].is_string() || !file["retain"].is_boolean()) return failed;
+        !file["source"].is_string() || !file["target"].is_string() || !file["sha256"].is_string() ||
+        !file["retain"].is_boolean())
+      return failed;
     const auto source = PathFromUtf8(file["source"].get<std::string>());
     const auto target = PathFromUtf8(file["target"].get<std::string>());
     const auto hash = file["sha256"].get<std::string>();
@@ -6576,7 +6852,8 @@ VxCoreError BundledFolderManager::CompleteProtectedRelocation(
     const auto hash = config.at("sha256").get<std::string>();
     bool exists = false;
     if (!safe(path) || !targets.insert(PathToUtf8(path)).second ||
-        EncryptionHashBytes(after) != hash || !EncryptionExists(path, exists)) return failed;
+        EncryptionHashBytes(after) != hash || !EncryptionExists(path, exists))
+      return failed;
     const auto before = config.at("before").get<std::string>();
     if (exists ? (!EncryptionMatches(root, path, hash) && !EncryptionMatches(root, path, before))
                : !before.empty())
@@ -6604,7 +6881,8 @@ VxCoreError BundledFolderManager::CompleteProtectedRelocation(
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
     if (ec || (!EncryptionMatches(root, path, config["sha256"].get<std::string>()) &&
-        WriteFileAtomic(path, config["after"].get<std::string>()) != VXCORE_OK)) return failed;
+               WriteFileAtomic(path, config["after"].get<std::string>()) != VXCORE_OK))
+      return failed;
   }
   config_cache_.clear();
   if (SyncMetadataStoreFromConfigs() != VXCORE_OK) return failed;

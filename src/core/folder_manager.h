@@ -3,9 +3,8 @@
 
 #include <filesystem>
 #include <functional>
-#include <string>
-
 #include <nlohmann/json.hpp>
+#include <string>
 
 #include "folder.h"
 #include "notebook.h"
@@ -178,6 +177,30 @@ class FolderManager {
                                         FolderContents &out_contents) = 0;
 
   virtual void ClearCache() = 0;
+
+  // Invalidate any cached index metadata for @folder_path so the next read
+  // reloads it from disk. Default is a no-op (e.g. raw notebooks have no
+  // per-folder vx.json cache).
+  virtual void InvalidateFolderCache(const std::string &folder_path) { (void)folder_path; }
+
+  // Reload @folder_path's index metadata from disk (invalidating cache and
+  // reconciling derived store state). Default is a no-op returning VXCORE_OK.
+  virtual VxCoreError ReloadFolderFromDisk(const std::string &folder_path) {
+    (void)folder_path;
+    return VXCORE_OK;
+  }
+
+  // Re-validates whether @relative_path is still indexed by reloading the
+  // authoritative index (vx.json) from disk. For non-root folders, verifies
+  // membership in the freshly loaded parent folder's index (not merely a
+  // surviving child vx.json). Reconciles the derived store for the reloaded
+  // parent. Default returns VXCORE_OK (raw notebooks have no vx.json).
+  virtual VxCoreError ReloadAndCheckIndexed(const std::string &relative_path,
+                                            bool *out_is_folder = nullptr) {
+    (void)relative_path;
+    (void)out_is_folder;
+    return VXCORE_OK;
+  }
 
   // Get the public assets folder path for a file.
   // The path is resolved based on notebook's assetsFolder config and file's parent folder.

@@ -13,8 +13,8 @@
 #include "core/buffer_provider.h"
 #include "core/context.h"
 #include "core/folder_manager.h"
-#include "core/metadata_store.h"
 #include "core/memory_buffer_provider.h"
+#include "core/metadata_store.h"
 #include "core/notebook.h"
 #include "core/notebook_manager.h"
 #include "sync/git/git_error_translator.h"
@@ -74,14 +74,13 @@ void AddBufferSourceInfo(const vxcore::Buffer &buffer, nlohmann::json &json) {
 // Resource calls borrow an existing buffer only, without loading its note body or
 // acquiring keys. A session-restored protected note can still use plaintext assets.
 VxCoreError GetResourceBuffer(vxcore::VxCoreContext *ctx, const char *buffer_id,
-                             vxcore::Buffer *&out_buffer) {
+                              vxcore::Buffer *&out_buffer) {
   out_buffer = nullptr;
   if (!ctx->buffer_manager) return VXCORE_ERR_NOT_INITIALIZED;
   out_buffer = ctx->buffer_manager->GetBuffer(buffer_id);
   if (!out_buffer) return VXCORE_ERR_BUFFER_NOT_FOUND;
   return out_buffer->GetProvider() ? VXCORE_OK : VXCORE_ERR_UNSUPPORTED;
 }
-
 
 // Do not put provider exceptions (which may contain names or content) in logs or
 // shared context last_error. Concurrent callers use vxcore_error_message(error).
@@ -186,8 +185,18 @@ VXCORE_API VxCoreError vxcore_buffer_open(VxCoreContextHandle context, const cha
         vxcore::FolderManager *folder_manager = notebook->GetFolderManager();
         if (folder_manager &&
             !folder_manager->NodeContentExistsOnDisk(file_path, /*is_folder=*/false)) {
-          ctx->last_error = "Node no longer exists on disk";
-          return VXCORE_ERR_NODE_NOT_EXISTS;
+          bool is_folder = false;
+          VxCoreError recheck = folder_manager->ReloadAndCheckIndexed(file_path, &is_folder);
+          if (recheck != VXCORE_OK) {
+            return recheck;
+          }
+          if (is_folder) {
+            return VXCORE_ERR_NOT_FOUND;
+          }
+          if (!folder_manager->NodeContentExistsOnDisk(file_path, /*is_folder=*/false)) {
+            ctx->last_error = "Node no longer exists on disk";
+            return VXCORE_ERR_NODE_NOT_EXISTS;
+          }
         }
       }
     }
@@ -234,8 +243,8 @@ VXCORE_API VxCoreError vxcore_buffer_open_virtual(VxCoreContextHandle context, c
 }
 
 VXCORE_API VxCoreError vxcore_buffer_open_memory(VxCoreContextHandle context, const char *address,
-                                                 const char *options_json,
-                                                 const void *initial_data, size_t initial_size,
+                                                 const char *options_json, const void *initial_data,
+                                                 size_t initial_size,
                                                  const VxCoreBufferContentCallbacks *callbacks,
                                                  char **out_id) {
   if (out_id) *out_id = nullptr;
@@ -245,19 +254,22 @@ VXCORE_API VxCoreError vxcore_buffer_open_memory(VxCoreContextHandle context, co
   auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
   return ResourceResult([&]() -> VxCoreError {
     if (!ctx->buffer_manager) return VXCORE_ERR_NOT_INITIALIZED;
-    if (!ctx->buffer_manager->FindBufferByPath("", address).empty()) return VXCORE_ERR_ALREADY_EXISTS;
+    if (!ctx->buffer_manager->FindBufferByPath("", address).empty())
+      return VXCORE_ERR_ALREADY_EXISTS;
     const auto options = nlohmann::json::parse(options_json, nullptr, false);
     if (options.is_discarded()) return VXCORE_ERR_JSON_PARSE;
     std::string id;
-    const auto error = ctx->buffer_manager->OpenMemoryBuffer(address, options, initial_data,
-        initial_size, callbacks ? *callbacks : VxCoreBufferContentCallbacks{}, id);
+    const auto error = ctx->buffer_manager->OpenMemoryBuffer(
+        address, options, initial_data, initial_size,
+        callbacks ? *callbacks : VxCoreBufferContentCallbacks{}, id);
     if (error != VXCORE_OK) return error;
     *out_id = vxcore_strdup(id.c_str());
     if (!*out_id) {
       ctx->buffer_manager->CloseBuffer(id);
       return VXCORE_ERR_OUT_OF_MEMORY;
     }
-    static_cast<vxcore::MemoryBufferProvider *>(ctx->buffer_manager->GetProvider(id))->AdoptUserdata();
+    static_cast<vxcore::MemoryBufferProvider *>(ctx->buffer_manager->GetProvider(id))
+        ->AdoptUserdata();
     return VXCORE_OK;
   });
 }
@@ -323,7 +335,8 @@ VXCORE_API VxCoreError vxcore_buffer_save_status(VxCoreBufferSaveHandle handle,
 
 VXCORE_API VxCoreError vxcore_buffer_execute_save(VxCoreBufferSaveHandle handle) {
   if (!handle) return VXCORE_ERR_NULL_POINTER;
-  return ResourceResult([&]() { return reinterpret_cast<vxcore::BufferSaveSnapshot *>(handle)->Execute(); });
+  return ResourceResult(
+      [&]() { return reinterpret_cast<vxcore::BufferSaveSnapshot *>(handle)->Execute(); });
 }
 
 VXCORE_API VxCoreError vxcore_buffer_complete_save(VxCoreContextHandle context, const char *id,
@@ -591,7 +604,7 @@ VXCORE_API VxCoreError vxcore_buffer_reload(VxCoreContextHandle context, const c
 }
 
 VXCORE_API VxCoreError vxcore_buffer_check_external_changes(VxCoreContextHandle context,
-                                                             const char *id) {
+                                                            const char *id) {
   if (!context || !id) {
     return VXCORE_ERR_NULL_POINTER;
   }
@@ -1115,8 +1128,7 @@ VXCORE_API VxCoreError vxcore_buffer_get_resource_base_path(VxCoreContextHandle 
 // ============ Buffer Resources (Plaintext Files) ============
 
 VXCORE_API VxCoreError vxcore_buffer_read_resource(VxCoreContextHandle context,
-                                                   const char *buffer_id,
-                                                   const char *resource_url,
+                                                   const char *buffer_id, const char *resource_url,
                                                    VxCoreResourceReadCallback callback,
                                                    void *userdata) {
   if (!context || !buffer_id || !resource_url || !callback) return VXCORE_ERR_NULL_POINTER;

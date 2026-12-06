@@ -316,17 +316,73 @@ VxCoreError AcquireFolderListing(vxcore::VxCoreContext *ctx, const char *noteboo
     // Raw listing already reconciles disk state. Bundled existence is transient,
     // including the missing-parent guard; never persist it into folder metadata.
     if (!manager->NodeContentExistsOnDisk(path, true)) {
-      return VXCORE_ERR_NODE_NOT_EXISTS;
+      // Reload authoritative parent vx.json before declaring this folder a phantom.
+      bool is_folder = false;
+      const auto recheck = manager->ReloadAndCheckIndexed(path, &is_folder);
+      if (recheck != VXCORE_OK) {
+        return recheck;
+      }
+      if (!is_folder) {
+        return VXCORE_ERR_NOT_FOUND;
+      }
+      if (!manager->NodeContentExistsOnDisk(path, true)) {
+        return VXCORE_ERR_NODE_NOT_EXISTS;
+      }
+      const auto reload_list_err = manager->ListFolderContents(path, true, out.contents);
+      if (reload_list_err != VXCORE_OK) {
+        return reload_list_err;
+      }
     }
-    out.file_exists.reserve(out.contents.files.size());
-    for (const auto &file : out.contents.files) {
-      out.file_exists.push_back(
-          manager->NodeContentExistsOnDisk(vxcore::ConcatenatePaths(path, file.name), false));
-    }
-    out.folder_exists.reserve(out.contents.folders.size());
-    for (const auto &folder : out.contents.folders) {
-      out.folder_exists.push_back(
-          manager->NodeContentExistsOnDisk(vxcore::ConcatenatePaths(path, folder.name), true));
+
+    auto populate_exists = [&]() {
+      bool any_missing = false;
+      out.file_exists.clear();
+      out.file_exists.reserve(out.contents.files.size());
+      for (const auto &file : out.contents.files) {
+        const uint8_t exists =
+            manager->NodeContentExistsOnDisk(vxcore::ConcatenatePaths(path, file.name), false) ? 1
+                                                                                               : 0;
+        if (!exists) {
+          any_missing = true;
+        }
+        out.file_exists.push_back(exists);
+      }
+      out.folder_exists.clear();
+      out.folder_exists.reserve(out.contents.folders.size());
+      for (const auto &folder : out.contents.folders) {
+        const uint8_t exists =
+            manager->NodeContentExistsOnDisk(vxcore::ConcatenatePaths(path, folder.name), true) ? 1
+                                                                                                : 0;
+        if (!exists) {
+          any_missing = true;
+        }
+        out.folder_exists.push_back(exists);
+      }
+      return any_missing;
+    };
+
+    if (populate_exists()) {
+      // Reload vx.json from disk before flagging any child as missing, so
+      // external index updates (e.g. cloud sync) are absorbed without a false
+      // missing-node prompt.
+      for (size_t i = 0; i < out.contents.folders.size(); ++i) {
+        if (!out.folder_exists[i]) {
+          manager->InvalidateFolderCache(
+              vxcore::ConcatenatePaths(path, out.contents.folders[i].name));
+        }
+      }
+      const auto reload_err = manager->ReloadFolderFromDisk(path);
+      if (reload_err != VXCORE_OK) {
+        return reload_err;
+      }
+      const auto relist_err = manager->ListFolderContents(path, true, out.contents);
+      if (relist_err != VXCORE_OK) {
+        return relist_err;
+      }
+      if (!manager->NodeContentExistsOnDisk(path, true)) {
+        return VXCORE_ERR_NODE_NOT_EXISTS;
+      }
+      populate_exists();
     }
   }
   return VXCORE_OK;
