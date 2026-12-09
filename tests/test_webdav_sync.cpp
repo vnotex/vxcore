@@ -1053,23 +1053,26 @@ int TestIncomingConfigRestoresRouting() {
   local[kJsonKeySyncBackend] = "webdav";
   local[kJsonKeySyncRemoteUrl] = client.config.remote_url;
   local[kJsonKeyAutoSyncEnabled] = false;
+  local[kJsonKeySyncIgnoreTlsErrors] = true;
   client.Write(kConfigPath, local.dump(2));
   ASSERT_EQ(client.Attach(), VXCORE_OK);
   ASSERT_EQ(client.Sync(), VXCORE_OK);
   auto remote = Json::parse(*RemoteBytes(kConfigPath));
+  ASSERT_FALSE(remote.contains(kJsonKeySyncIgnoreTlsErrors));
   remote["description"] = "external notebook metadata";
   remote["unknownPortableKey"] = Json::array({"not removed", 17});
   remote[kJsonKeySyncEnabled] = false;
   remote[kJsonKeySyncBackend] = "git";
   remote[kJsonKeySyncRemoteUrl] = "https://other.invalid/untrusted";
   remote[kJsonKeyAutoSyncEnabled] = true;
+  remote[kJsonKeySyncIgnoreTlsErrors] = false;
   PutRemote(kConfigPath, remote.dump(2));
   ASSERT_EQ(client.Sync(), VXCORE_OK);
   const auto installed = ReadJson(client.Path(kConfigPath));
   ASSERT_EQ(installed.at("description"), "external notebook metadata");
   ASSERT_TRUE(installed.at("unknownPortableKey") == remote.at("unknownPortableKey"));
-  for (const auto *key :
-       {kJsonKeySyncEnabled, kJsonKeySyncBackend, kJsonKeySyncRemoteUrl, kJsonKeyAutoSyncEnabled})
+  for (const auto *key : {kJsonKeySyncEnabled, kJsonKeySyncBackend, kJsonKeySyncRemoteUrl,
+                          kJsonKeyAutoSyncEnabled, kJsonKeySyncIgnoreTlsErrors})
     ASSERT_TRUE(installed.at(key) == local.at(key));
   const auto cursor = RequestCursor();
   ASSERT_EQ(client.Sync(), VXCORE_OK);
@@ -3104,19 +3107,43 @@ int TestTakeOverNonEmptyUnmanagedCollection() {
   Control({{"action", "reset"}});
   PutRemote("existing.md", "already here");
   PutRemote("notes/second.md", "nested");
+  PutRemote("notes/state.json", "{\"user\":true}");
   Client client;
   client.config.takeover_remote_content = true;
   ASSERT_EQ(client.Attach(), VXCORE_OK);
   ASSERT_EQ(client.Sync(), VXCORE_OK);
   ASSERT_EQ(client.Read("existing.md"), "already here");
   ASSERT_EQ(client.Read("notes/second.md"), "nested");
+  ASSERT_EQ(client.Read("notes/state.json"), "{\"user\":true}");
   ASSERT_TRUE(Inspect(kConfigPath).value("exists", false));
   ASSERT_TRUE(CommonFile(client, "existing.md"));
   ASSERT_TRUE(CommonFile(client, "notes/second.md"));
+  ASSERT_TRUE(CommonFile(client, "notes/state.json"));
   ASSERT_EQ(client.Sync(), VXCORE_OK);
   ASSERT_EQ(client.Read("existing.md"), "already here");
   ASSERT_EQ(*RemoteBytes("existing.md"), "already here");
 
+  // Root-level VNote sync state files are rejected during takeover.
+  Control({{"action", "reset"}});
+  PutRemote("state.json", "{\"version\":1}");
+  Client root_state;
+  root_state.config.takeover_remote_content = true;
+  ASSERT_EQ(root_state.Attach(), VXCORE_ERR_INVALID_STATE);
+  ASSERT_TRUE(root_state.backend->GetLastError().find("sync state") != std::string::npos);
+
+  // ValidateCandidate honors cfg.takeover_remote_content even when member config has it false.
+  Control({{"action", "reset"}});
+  PutRemote("existing.md", "candidate takeover");
+  Client candidate_client;
+  const auto candidate_provider = Provider();
+  SyncConfig strict_member_cfg = candidate_client.config;
+  strict_member_cfg.takeover_remote_content = false;
+  WebDavSyncBackend candidate_backend(strict_member_cfg, candidate_provider);
+  SyncConfig takeover_cfg = candidate_client.config;
+  takeover_cfg.takeover_remote_content = true;
+  ASSERT_EQ(candidate_backend.ValidateCandidate(PathToUtf8(candidate_client.root), takeover_cfg,
+                                                candidate_provider, OperationId()),
+            VXCORE_OK);
   // Partial VNote metadata is never adopted, even with opt-in.
   Control({{"action", "reset"}});
   PutRemote("vx_notebook/contents/vx.json", "{}");
@@ -3142,6 +3169,173 @@ int TestTakeOverNonEmptyUnmanagedCollection() {
   ASSERT_EQ(local.Attach(), VXCORE_ERR_INVALID_STATE);
   ASSERT_TRUE(local.backend->GetLastError().find("empty local notebook root") !=
               std::string::npos);
+  return 0;
+}
+
+int TestIgnoreTlsErrorsLifecycleRotationAndRecovery() {
+  const std::string saved_ca = Environment("VXCORE_WEBDAV_TEST_CA_FILE");
+  if (saved_ca.empty()) return 0;  // Only meaningful in HTTPS/TLS fixture mode.
+
+  struct ScopedClearTestCa {
+    std::string saved;
+    explicit ScopedClearTestCa(std::string value) : saved(std::move(value)) { Set(""); }
+    ~ScopedClearTestCa() { Set(saved); }
+    static void Set(const std::string &value) {
+#ifdef _WIN32
+      _putenv_s("VXCORE_WEBDAV_TEST_CA_FILE", value.c_str());
+#else
+      if (value.empty())
+        unsetenv("VXCORE_WEBDAV_TEST_CA_FILE");
+      else
+        setenv("VXCORE_WEBDAV_TEST_CA_FILE", value.c_str(), 1);
+#endif
+    }
+  };
+
+  struct Lifecycle {
+    VxCoreSyncLifecycle *value = nullptr;
+    VxCoreSyncCancellation *cancellation = nullptr;
+    ~Lifecycle() {
+      Reset();
+      vxcore_sync_free_cancellation(cancellation);
+    }
+    void Reset() {
+      vxcore_sync_free_lifecycle(value);
+      value = nullptr;
+    }
+  };
+
+  Control({{"action", "reset"}});
+  Client client;
+  client.Write("tls.md", "tls bypass baseline");
+  const auto credentials = CredentialsJson();
+
+  // Without the test CA, strict TLS verification rejects the self-signed test server.
+  {
+    ScopedClearTestCa clear_ca(saved_ca);
+    const auto strict_cfg =
+        Json{{"backend", "webdav"}, {"remoteUrl", client.config.remote_url}}.dump();
+    ASSERT_EQ(vxcore_sync_enable(client.context.value, client.id.c_str(), strict_cfg.c_str(),
+                                 credentials.c_str()),
+              VXCORE_ERR_SYNC_NETWORK);
+
+    // Opting in allows enable, sync, and post-sync refresh (which invalidates configs_cache_).
+    const auto bypass_cfg = Json{{"backend", "webdav"},
+                                 {"remoteUrl", client.config.remote_url},
+                                 {"autoSyncEnabled", false},
+                                 {"ignoreTlsErrors", true}}
+                                .dump();
+    ASSERT_EQ(vxcore_sync_enable(client.context.value, client.id.c_str(), bypass_cfg.c_str(),
+                                 credentials.c_str()),
+              VXCORE_OK);
+  }
+
+  CoreString routing;
+  ASSERT_EQ(vxcore_notebook_get_config(client.context.value, client.id.c_str(), &routing.value),
+            VXCORE_OK);
+  auto persisted = Json::parse(routing.value);
+  persisted[kJsonKeySyncEnabled] = true;
+  persisted[kJsonKeySyncBackend] = "webdav";
+  persisted[kJsonKeySyncRemoteUrl] = client.config.remote_url;
+  persisted[kJsonKeyAutoSyncEnabled] = false;
+  persisted[kJsonKeySyncIgnoreTlsErrors] = true;
+  ASSERT_EQ(vxcore_notebook_update_config(client.context.value, client.id.c_str(),
+                                          persisted.dump().c_str()),
+            VXCORE_OK);
+
+  {
+    ScopedClearTestCa clear_ca(saved_ca);
+    ASSERT_EQ(vxcore_sync_trigger(client.context.value, client.id.c_str()), VXCORE_OK);
+    // Refresh invalidates configs_cache_, forcing GetSyncConfig() to re-hydrate from NotebookConfig.
+    ASSERT_EQ(vxcore_sync_refresh_notebook(client.context.value, client.id.c_str()), VXCORE_OK);
+  }
+
+  // Credential rotation must retain ignore_errors across cache miss and SyncLifecycle::Prepare.
+  const auto next_username = "tls-rotate-" + RandomName();
+  const auto next_password = "tls-secret-" + RandomName();
+  Control({{"action", "configure"}, {"username", next_username}, {"password", next_password}});
+  const auto next_account =
+      Json{{"extra", {{"username", next_username}, {"password", next_password}}}}.dump();
+  const auto rotate_command =
+      Json{{"version", 1}, {"operationId", OperationId()}, {"kind", "credentials"}}.dump();
+  {
+    ScopedClearTestCa clear_ca(saved_ca);
+    Lifecycle rotate;
+    ASSERT_EQ(vxcore_sync_prepare_lifecycle(client.context.value, client.id.c_str(),
+                                            rotate_command.c_str(), next_account.c_str(),
+                                            &rotate.value),
+              VXCORE_OK);
+    ASSERT_EQ(vxcore_sync_execute_lifecycle(rotate.value, nullptr), VXCORE_OK);
+    CoreString rotated;
+    ASSERT_EQ(vxcore_sync_complete_lifecycle(client.context.value, rotate.value, &rotated.value),
+              VXCORE_OK);
+    ASSERT_TRUE(Json::parse(rotated.value).at("committed").get<bool>());
+  }
+  ASSERT_EQ(client.State().at("usernameHash"), Hash(next_username));
+
+  // Interrupted rotation leaves remote/local recovery state; credentialRecovery must inherit
+  // NotebookConfig::sync_ignore_tls_errors to clean it up against the untrusted cert.
+  const auto pending_username = "tls-pending-" + RandomName();
+  const auto pending_password = "tls-pending-secret-" + RandomName();
+  Control(
+      {{"action", "configure"}, {"username", pending_username}, {"password", pending_password}});
+  const auto pending_account =
+      Json{{"extra", {{"username", pending_username}, {"password", pending_password}}}}.dump();
+  const auto pending_id = OperationId();
+  const auto pending_command =
+      Json{{"version", 1}, {"operationId", pending_id}, {"kind", "credentials"}}.dump();
+  Lifecycle pending;
+  {
+    ScopedClearTestCa clear_ca(saved_ca);
+    ASSERT_EQ(vxcore_sync_prepare_lifecycle(client.context.value, client.id.c_str(),
+                                            pending_command.c_str(), pending_account.c_str(),
+                                            &pending.value),
+              VXCORE_OK);
+  }
+  pending.cancellation = vxcore_sync_create_cancellation();
+  ASSERT_NOT_NULL(pending.cancellation);
+  FaultScope faults;
+  Control({{"action", "barrier"}, {"id", "tls-candidate-put"}, {"method", "PUT"},
+           {"phase", "after"}});
+  auto worker = std::async(std::launch::async, [&] {
+    return vxcore_sync_execute_lifecycle(pending.value, pending.cancellation);
+  });
+  const bool reached = WaitBarrier("tls-candidate-put");
+  vxcore_sync_cancel(pending.cancellation);
+  const bool timely = worker.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+  Control({{"action", "release"}, {"id", "tls-candidate-put"}});
+  ASSERT_TRUE(reached && timely);
+  ASSERT_EQ(worker.get(), VXCORE_ERR_CANCELLED);
+  CoreString cancelled;
+  ASSERT_EQ(vxcore_sync_complete_lifecycle(client.context.value, pending.value, &cancelled.value),
+            VXCORE_ERR_CANCELLED);
+  ASSERT_TRUE(Json::parse(cancelled.value).at("cleanupRequired").get<bool>());
+  pending.Reset();
+
+  {
+    ScopedClearTestCa clear_ca(saved_ca);
+    Lifecycle recovery;
+    const auto recovery_command =
+        Json{{"version", 1},
+             {"operationId", OperationId()},
+             {"kind", "credentialRecovery"},
+             {"recoveryOperationId", pending_id},
+             {"config",
+              {{"backend", "webdav"},
+               {"remoteUrl", client.config.remote_url},
+               {"autoSyncEnabled", false}}}}
+            .dump();
+    ASSERT_EQ(vxcore_sync_prepare_lifecycle(client.context.value, client.id.c_str(),
+                                            recovery_command.c_str(), pending_account.c_str(),
+                                            &recovery.value),
+              VXCORE_OK);
+    ASSERT_EQ(vxcore_sync_execute_lifecycle(recovery.value, nullptr), VXCORE_OK);
+    CoreString recovered;
+    ASSERT_EQ(
+        vxcore_sync_complete_lifecycle(client.context.value, recovery.value, &recovered.value),
+        VXCORE_OK);
+    ASSERT_FALSE(Json::parse(recovered.value).at("cleanupRequired").get<bool>());
+  }
   return 0;
 }
 
@@ -3213,6 +3407,7 @@ int main(int argc, char **argv) {
         {"invalid-metadata", TestMetadataValidationPrecedesPublication},
         {"stale-deletion", TestIncomingDeletionChecksLocalFingerprint},
         {"takeover", TestTakeOverNonEmptyUnmanagedCollection},
+        {"tls-bypass-lifecycle", TestIgnoreTlsErrorsLifecycleRotationAndRecovery},
     };
     bool found = false;
     for (const auto &test : cases) {

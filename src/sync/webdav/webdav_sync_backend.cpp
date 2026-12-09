@@ -355,8 +355,8 @@ struct WebDavSyncBackend::Impl {
   // VNote setup. Return an empty string when takeover is safe, otherwise a
   // message that tells the user what to do instead.
   std::string TakeoverRejection(const std::vector<WebDavResource> &resources,
-                                const State &baseline) const {
-    if (!config.takeover_remote_content)
+                                const State &baseline, bool takeover_remote_content) const {
+    if (!takeover_remote_content)
       return "WebDAV collection is not empty and is not managed by VNote. Use an empty "
              "collection, open an existing VNote notebook, or opt in to taking over the "
              "existing remote content.";
@@ -370,9 +370,7 @@ struct WebDavSyncBackend::Impl {
       if (r.path == "vx_notebook" || r.path.rfind("vx_notebook/", 0) == 0)
         return "WebDAV collection contains VNote metadata without a valid "
                "vx_notebook/config.json; takeover was refused.";
-      const auto slash = r.path.rfind('/');
-      const auto name = slash == std::string::npos ? r.path : r.path.substr(slash + 1);
-      if (name == "state.json" || name == "pending.json" || name == "retirement.json")
+      if (r.path == "state.json" || r.path == "pending.json" || r.path == "retirement.json")
         return "WebDAV collection contains VNote sync state; takeover was refused.";
     }
     return {};
@@ -389,16 +387,21 @@ struct WebDavSyncBackend::Impl {
   // During takeover only VNote's own metadata may pre-exist locally. Any
   // other local payload would make the download direction ambiguous.
   bool LocalRootHasOnlyMetadata(const fs::path &root) const {
-    for (fs::recursive_directory_iterator it(root), end; it != end; ++it) {
+    std::error_code ec;
+    fs::directory_iterator it(root, ec);
+    if (ec) return false;
+    for (const fs::directory_iterator end; it != end; it.increment(ec)) {
+      if (ec) return false;
       const auto relative = PathToGenericUtf8(it->path().lexically_relative(root));
-      if (relative == "vx_notebook" || relative.rfind("vx_notebook/", 0) == 0) continue;
+      if (relative == "vx_notebook") continue;
       return false;
     }
-    return true;
+    return !ec;
   }
 
   bool VerifyIdentity(WebDavTransport &transport, bool allow_empty, const State &baseline,
-                      State &storage, std::optional<uint64_t> max_bytes = std::nullopt) {
+                      State &storage, bool takeover_remote_content = false,
+                      std::optional<uint64_t> max_bytes = std::nullopt) {
     std::vector<WebDavResource> resources;
     Check(transport.List(resources));
     const WebDavResource *identity = nullptr;
@@ -427,14 +430,14 @@ struct WebDavSyncBackend::Impl {
       // Check takeover safety before the empty fast path: a collection that
       // only holds leftover scratch files or partial VNote metadata is not a
       // valid import source even though it has no ordinary resources.
-      if (config.takeover_remote_content && baseline.entries.empty()) {
-        const auto rejection = TakeoverRejection(resources, baseline);
+      if (takeover_remote_content && baseline.entries.empty()) {
+        const auto rejection = TakeoverRejection(resources, baseline, takeover_remote_content);
         if (!rejection.empty()) RejectWithMessage(rejection);
       }
       if (allow_empty && baseline.entries.empty() && (!ordinary || own_parent_only))
         return true;
       if (allow_empty) {
-        const auto rejection = TakeoverRejection(resources, baseline);
+        const auto rejection = TakeoverRejection(resources, baseline, takeover_remote_content);
         if (rejection.empty()) return true;
         RejectWithMessage(rejection);
       }
@@ -446,7 +449,7 @@ struct WebDavSyncBackend::Impl {
   }
 
   void VerifyIdentity(WebDavTransport &transport, bool allow_empty) {
-    bootstrap = VerifyIdentity(transport, allow_empty, state, state);
+    bootstrap = VerifyIdentity(transport, allow_empty, state, state, config.takeover_remote_content);
   }
 
   void ProbeCleanup(WebDavTransport &transport, State &probe) {
@@ -682,7 +685,8 @@ struct WebDavSyncBackend::Impl {
     // Once creation starts even an IO/cancellation failure may retain a recovery directory.
     candidate_cleanup_required.store(true);
     probe.OpenCandidate(path, notebook_id, transport->CanonicalRoot(), username, operation_id, true);
-    const bool empty = VerifyIdentity(*transport, true, baseline, probe, 16 * 1024 * 1024);
+    const bool empty = VerifyIdentity(*transport, true, baseline, probe,
+                                      cfg.takeover_remote_content, 16 * 1024 * 1024);
     const char *step = "validating candidate capability";
     Probe(*transport, probe, step);
     probe.RemoveCandidate();

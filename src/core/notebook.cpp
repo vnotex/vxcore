@@ -215,6 +215,10 @@ NotebookConfig NotebookConfig::FromJson(const nlohmann::json &json) {
   if (json.contains(kJsonKeyAutoSyncEnabled) && json[kJsonKeyAutoSyncEnabled].is_boolean()) {
     config.auto_sync_enabled = json[kJsonKeyAutoSyncEnabled].get<bool>();
   }
+  if (json.contains(kJsonKeySyncIgnoreTlsErrors) &&
+      json[kJsonKeySyncIgnoreTlsErrors].is_boolean()) {
+    config.sync_ignore_tls_errors = json[kJsonKeySyncIgnoreTlsErrors].get<bool>();
+  }
   return config;
 }
 
@@ -242,6 +246,7 @@ nlohmann::json NotebookConfig::ToJson() const {
   json[kJsonKeySyncBackend] = sync_backend;
   json[kJsonKeySyncRemoteUrl] = sync_remote_url;
   json[kJsonKeyAutoSyncEnabled] = auto_sync_enabled;
+  json[kJsonKeySyncIgnoreTlsErrors] = sync_ignore_tls_errors;
   if (encryption_initialized.has_value()) {
     json[kJsonKeyEncryptionInitialized] = *encryption_initialized;
   }

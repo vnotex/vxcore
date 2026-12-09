@@ -262,13 +262,15 @@ int test_notebook_config_sync_fields() {
   ASSERT_EQ(config["syncEnabled"].get<bool>(), false);
   ASSERT_EQ(config["syncBackend"].get<std::string>(), "");
   ASSERT_EQ(config["autoSyncEnabled"].get<bool>(), true);
+  ASSERT_EQ(config["syncIgnoreTlsErrors"].get<bool>(), false);
   vxcore_string_free(config_json);
 
   // Update with sync fields
   err = vxcore_notebook_update_config(
       ctx, notebook_id,
       "{\"syncEnabled\":true,\"syncBackend\":\"git\","
-      "\"syncRemoteUrl\":\"https://example.com/repo.git\",\"autoSyncEnabled\":false}");
+      "\"syncRemoteUrl\":\"https://example.com/repo.git\",\"autoSyncEnabled\":false,"
+      "\"syncIgnoreTlsErrors\":true}");
   ASSERT_EQ(err, VXCORE_OK);
 
   // Read back and verify
@@ -282,7 +284,23 @@ int test_notebook_config_sync_fields() {
   ASSERT_EQ(updated["syncBackend"].get<std::string>(), "git");
   ASSERT_EQ(updated["syncRemoteUrl"].get<std::string>(), "https://example.com/repo.git");
   ASSERT_EQ(updated["autoSyncEnabled"].get<bool>(), false);
+  ASSERT_EQ(updated["syncIgnoreTlsErrors"].get<bool>(), true);
   vxcore_string_free(updated_json);
+
+  // Clearing syncIgnoreTlsErrors back to false must persist on disk.
+  err = vxcore_notebook_update_config(
+      ctx, notebook_id,
+      "{\"syncEnabled\":true,\"syncBackend\":\"git\","
+      "\"syncRemoteUrl\":\"https://example.com/repo.git\",\"autoSyncEnabled\":false,"
+      "\"syncIgnoreTlsErrors\":false}");
+  ASSERT_EQ(err, VXCORE_OK);
+  char *cleared_json = nullptr;
+  err = vxcore_notebook_get_config(ctx, notebook_id, &cleared_json);
+  ASSERT_EQ(err, VXCORE_OK);
+  ASSERT_NOT_NULL(cleared_json);
+  nlohmann::json cleared = nlohmann::json::parse(cleared_json);
+  ASSERT_EQ(cleared["syncIgnoreTlsErrors"].get<bool>(), false);
+  vxcore_string_free(cleared_json);
 
   vxcore_string_free(notebook_id);
   vxcore_context_destroy(ctx);
@@ -1258,6 +1276,35 @@ int test_recycle_bin_cleanup_marks_internal_path_dirty_only() {
   return 0;
 }
 
+int test_sync_ignore_tls_errors_rejected_for_non_webdav() {
+  std::cout << "  Running test_sync_ignore_tls_errors_rejected_for_non_webdav..." << std::endl;
+  const std::string root = get_test_path("test_sync_ignore_tls_non_webdav");
+  cleanup_test_dir(root);
+
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), "{\"name\":\"TlsBypassGuard\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  const char *git_cfg =
+      R"({"backend":"git","remoteUrl":"https://example.invalid/repo.git","ignoreTlsErrors":true})";
+  ASSERT_EQ(vxcore_sync_enable(ctx, notebook_id, git_cfg, nullptr), VXCORE_ERR_UNSUPPORTED);
+
+  const char *jgy_cfg =
+      R"({"backend":"jianguoyun","remoteUrl":"https://dav.jianguoyun.com/dav/notes/","ignoreTlsErrors":true})";
+  ASSERT_EQ(vxcore_sync_enable(ctx, notebook_id, jgy_cfg, nullptr), VXCORE_ERR_UNSUPPORTED);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
+  std::cout << "  \xE2\x9C\x93 test_sync_ignore_tls_errors_rejected_for_non_webdav passed"
+            << std::endl;
+  return 0;
+}
+
 int main() {
   std::cout << "Running sync tests..." << std::endl;
 
@@ -1290,6 +1337,7 @@ int main() {
   RUN_TEST(test_rename_folder_triggers_sync_chain_via_persistence);
   RUN_TEST(test_auto_sync_disabled_suppresses_should_run);
   RUN_TEST(test_recycle_bin_cleanup_marks_internal_path_dirty_only);
+  RUN_TEST(test_sync_ignore_tls_errors_rejected_for_non_webdav);
 
   std::cout << "\xE2\x9C\x93 All sync tests passed" << std::endl;
   return 0;

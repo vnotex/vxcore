@@ -699,6 +699,7 @@ VxCoreError SyncManager::GetSyncConfig(const std::string &notebook_id, SyncConfi
   out_config.backend = nc.sync_backend;
   out_config.remote_url = nc.sync_remote_url;
   out_config.auto_sync_enabled = nc.auto_sync_enabled;
+  out_config.tls_policy.ignore_errors = nc.sync_ignore_tls_errors;
 
   // Do not overwrite a config published while the owner read was in flight,
   // or consume the capacity reserved for a prepared account publication.

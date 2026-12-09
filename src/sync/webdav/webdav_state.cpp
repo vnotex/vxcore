@@ -320,15 +320,15 @@ Json NotebookJson(const fs::path &file, const std::string &notebook_id, FileAcce
 }
 std::string ProjectConfig(const Json &json) {
   auto projected = json;
-  for (const char *key :
-       {kJsonKeySyncEnabled, kJsonKeySyncBackend, kJsonKeySyncRemoteUrl, kJsonKeyAutoSyncEnabled})
+  for (const char *key : {kJsonKeySyncEnabled, kJsonKeySyncBackend, kJsonKeySyncRemoteUrl,
+                          kJsonKeyAutoSyncEnabled, kJsonKeySyncIgnoreTlsErrors})
     projected.erase(key);
   return projected.dump();
 }
 std::string RestoreRouting(const std::string &projected, const Json &current) {
   auto json = Json::parse(projected);
-  for (const char *key :
-       {kJsonKeySyncEnabled, kJsonKeySyncBackend, kJsonKeySyncRemoteUrl, kJsonKeyAutoSyncEnabled}) {
+  for (const char *key : {kJsonKeySyncEnabled, kJsonKeySyncBackend, kJsonKeySyncRemoteUrl,
+                          kJsonKeyAutoSyncEnabled, kJsonKeySyncIgnoreTlsErrors}) {
     json.erase(key);
     if (current.contains(key)) json[key] = current.at(key);
   }

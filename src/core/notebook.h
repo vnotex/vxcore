@@ -58,6 +58,7 @@ struct VXCORE_API NotebookConfig {
   std::string sync_backend;
   std::string sync_remote_url;
   bool auto_sync_enabled = true;
+  bool sync_ignore_tls_errors = false;
   // Unknown until new-notebook creation or explicit legacy reconciliation.
   std::optional<bool> encryption_initialized;
 

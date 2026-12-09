@@ -172,6 +172,9 @@ VxCoreError SyncLifecycle::Prepare(VxCoreContext &context, const char *notebook_
         Require(!facts.at("credentialValidation").get<bool>(), VXCORE_ERR_INVALID_STATE);
     }
     if (!rotation) task->config_ = ParseConfig(command.at("config"));
+    if (recovery) {
+      task->config_.tls_policy.ignore_errors = task->notebook_->GetConfig().sync_ignore_tls_errors;
+    }
     if (clone) {
       task->config_.private_clone = true;
       const auto &limits = command.at("limits");
@@ -196,7 +199,9 @@ VxCoreError SyncLifecycle::Prepare(VxCoreContext &context, const char *notebook_
       Require(task->kind_ != "enable" || !task->previous_backend_, VXCORE_ERR_ALREADY_INITIALIZED);
       const auto phase = manager.deferred_phases_.find(task->notebook_id_);
       Require(phase == manager.deferred_phases_.end(), VXCORE_ERR_SYNC_IN_PROGRESS);
+      const bool ignore_tls_errors = task->config_.tls_policy.ignore_errors;
       task->config_.tls_policy = manager.tls_policy_;
+      task->config_.tls_policy.ignore_errors = ignore_tls_errors;
       manager.lifecycle_leases_.emplace(task->lease_key_, task.get());
       task->leased_ = true;
     }
