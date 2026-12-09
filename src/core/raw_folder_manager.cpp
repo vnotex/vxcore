@@ -6,6 +6,19 @@
 #include <map>
 #include <set>
 #include <sstream>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef CreateFile
+#undef DeleteFile
+#undef CopyFile
+#undef MoveFile
+#endif
 
 #include "core/content_processor/asset_utils.h"
 #include "core/content_processor/content_processor.h"
@@ -13,11 +26,64 @@
 #include "notebook.h"
 #include "utils/file_utils.h"
 #include "utils/logger.h"
+#include "utils/string_utils.h"
 #include "utils/utils.h"
 
 namespace fs = std::filesystem;
 
 namespace vxcore {
+
+namespace {
+
+constexpr auto kSearchCacheTtl = std::chrono::seconds(8);
+constexpr size_t kMaxCachedSearchDirs = 4096;
+
+struct SearchCacheGuard {
+  std::function<void()> fn;
+  ~SearchCacheGuard() {
+    if (fn) {
+      fn();
+    }
+  }
+};
+
+bool IsIgnoredRawEntryName(const std::string &name, const std::vector<std::string> &ignored) {
+  if (name.empty() || name[0] == '.') {
+    return true;
+  }
+  return !ignored.empty() && MatchesPatterns(name, ignored);
+}
+
+#ifdef _WIN32
+std::wstring Utf8ToWideLocal(const std::string &utf8) {
+  if (utf8.empty()) {
+    return {};
+  }
+  const int needed =
+      MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+  if (needed <= 0) {
+    return {};
+  }
+  std::wstring wide(static_cast<size_t>(needed), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), needed);
+  return wide;
+}
+
+std::string WideToUtf8Local(const wchar_t *wide) {
+  if (!wide || wide[0] == L'\0') {
+    return {};
+  }
+  const int needed = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+  if (needed <= 1) {
+    return {};
+  }
+  std::string utf8(static_cast<size_t>(needed - 1), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8.data(), needed, nullptr, nullptr);
+  return utf8;
+}
+#endif
+
+}  // namespace
 
 RawFolderManager::RawFolderManager(Notebook *notebook) : FolderManager(notebook) {
   assert(notebook && notebook->GetType() == NotebookType::Raw);
@@ -194,6 +260,9 @@ VxCoreError RawFolderManager::SyncFolderFromFilesystem(const std::string &folder
   // Scan filesystem
   std::set<std::string> fs_files;
   std::set<std::string> fs_folders;
+  std::set<std::string> ignored_existing_files;
+  std::set<std::string> ignored_existing_folders;
+  const std::vector<std::string> ignored = notebook_->GetConfig().ignored;
 
   try {
     for (const auto &entry : fs::directory_iterator(abs_fs_path)) {
@@ -204,10 +273,19 @@ VxCoreError RawFolderManager::SyncFolderFromFilesystem(const std::string &folder
         continue;
       }
 
+      const bool is_ignored = !ignored.empty() && MatchesPatterns(entry_name, ignored);
       if (entry.is_directory()) {
-        fs_folders.insert(entry_name);
+        if (is_ignored) {
+          ignored_existing_folders.insert(std::move(entry_name));
+        } else {
+          fs_folders.insert(std::move(entry_name));
+        }
       } else if (entry.is_regular_file()) {
-        fs_files.insert(entry_name);
+        if (is_ignored) {
+          ignored_existing_files.insert(std::move(entry_name));
+        } else {
+          fs_files.insert(std::move(entry_name));
+        }
       }
     }
   } catch (const std::exception &e) {
@@ -215,20 +293,63 @@ VxCoreError RawFolderManager::SyncFolderFromFilesystem(const std::string &folder
     return VXCORE_ERR_IO;
   }
 
-  // Begin transaction for batch operations
-  store->BeginTransaction();
+  auto file_exists_on_disk = [&](const std::string &name) {
+    return fs_files.find(name) != fs_files.end() ||
+           ignored_existing_files.find(name) != ignored_existing_files.end();
+  };
+  auto folder_exists_on_disk = [&](const std::string &name) {
+    return fs_folders.find(name) != fs_folders.end() ||
+           ignored_existing_folders.find(name) != ignored_existing_folders.end();
+  };
 
-  // Remove stale DB file records (files no longer on filesystem)
+  bool needs_db_write = false;
   for (const auto &[name, record] : db_file_map) {
-    if (fs_files.find(name) == fs_files.end()) {
-      store->DeleteFile(record.id);
+    if (!file_exists_on_disk(name)) {
+      needs_db_write = true;
+      break;
+    }
+  }
+  if (!needs_db_write) {
+    for (const auto &[name, record] : db_folder_map) {
+      if (!folder_exists_on_disk(name)) {
+        needs_db_write = true;
+        break;
+      }
+    }
+  }
+  if (!needs_db_write) {
+    for (const auto &file_name : fs_files) {
+      if (db_file_map.find(file_name) == db_file_map.end()) {
+        needs_db_write = true;
+        break;
+      }
+    }
+  }
+  if (!needs_db_write) {
+    for (const auto &folder_name : fs_folders) {
+      if (db_folder_map.find(folder_name) == db_folder_map.end()) {
+        needs_db_write = true;
+        break;
+      }
     }
   }
 
-  // Remove stale DB folder records
-  for (const auto &[name, record] : db_folder_map) {
-    if (fs_folders.find(name) == fs_folders.end()) {
-      store->DeleteFolder(record.id);
+  // Begin transaction only when DB writes are actually required.
+  if (needs_db_write) {
+    store->BeginTransaction();
+
+    // Remove stale DB file records (files no longer on filesystem; preserve ignored-but-existing).
+    for (const auto &[name, record] : db_file_map) {
+      if (!file_exists_on_disk(name)) {
+        store->DeleteFile(record.id);
+      }
+    }
+
+    // Remove stale DB folder records (preserve ignored-but-existing subtrees).
+    for (const auto &[name, record] : db_folder_map) {
+      if (!folder_exists_on_disk(name)) {
+        store->DeleteFolder(record.id);
+      }
     }
   }
 
@@ -289,27 +410,29 @@ VxCoreError RawFolderManager::SyncFolderFromFilesystem(const std::string &folder
   }
 
   // Sync folders: ensure DB records exist for filesystem folders
-  for (const auto &folder_name : fs_folders) {
-    auto it = db_folder_map.find(folder_name);
-    if (it == db_folder_map.end()) {
-      // New folder — create DB record
-      auto now = GetCurrentTimestampMillis();
-      StoreFolderRecord new_record;
-      new_record.id = GenerateUUID();
-      new_record.parent_id = folder_db_id;
-      new_record.name = folder_name;
-      new_record.created_utc = now;
-      new_record.modified_utc = now;
-      new_record.metadata = "{}";
+  if (needs_db_write) {
+    for (const auto &folder_name : fs_folders) {
+      auto it = db_folder_map.find(folder_name);
+      if (it == db_folder_map.end()) {
+        // New folder — create DB record
+        auto now = GetCurrentTimestampMillis();
+        StoreFolderRecord new_record;
+        new_record.id = GenerateUUID();
+        new_record.parent_id = folder_db_id;
+        new_record.name = folder_name;
+        new_record.created_utc = now;
+        new_record.modified_utc = now;
+        new_record.metadata = "{}";
 
-      store->CreateFolder(new_record);
+        store->CreateFolder(new_record);
 
-      // Store in map for later use
-      db_folder_map[folder_name] = new_record;
+        // Store in map for later use
+        db_folder_map[folder_name] = new_record;
+      }
     }
-  }
 
-  store->CommitTransaction();
+    store->CommitTransaction();
+  }
 
   return VXCORE_OK;
 }
@@ -436,6 +559,7 @@ VxCoreError RawFolderManager::CreateFolder(const std::string &parent_path,
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
+  SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
   VXCORE_LOG_INFO("RawFolderManager::CreateFolder: parent=%s, name=%s", parent_path.c_str(),
                   folder_name.c_str());
 
@@ -501,6 +625,7 @@ VxCoreError RawFolderManager::DeleteFolder(const std::string &folder_path) {
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
+  SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
   VXCORE_LOG_INFO("RawFolderManager::DeleteFolder: path=%s", folder_path.c_str());
 
   VxCoreError err = InitRootFolder();
@@ -652,6 +777,7 @@ VxCoreError RawFolderManager::RenameFolder(const std::string &folder_path,
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
+  SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
   VXCORE_LOG_INFO("RawFolderManager::RenameFolder: path=%s, new_name=%s", folder_path.c_str(),
                   new_name.c_str());
 
@@ -713,6 +839,7 @@ VxCoreError RawFolderManager::MoveFolder(const std::string &src_path,
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
+  SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
   VXCORE_LOG_INFO("RawFolderManager::MoveFolder: src=%s, dest=%s", src_path.c_str(),
                   dest_parent_path.c_str());
 
@@ -910,6 +1037,7 @@ VxCoreError RawFolderManager::CopyFolder(const std::string &src_path,
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
+  SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
   VXCORE_LOG_INFO("RawFolderManager::CopyFolder: src=%s, dest=%s, name=%s", src_path.c_str(),
                   dest_parent_path.c_str(), new_name.c_str());
 
@@ -989,6 +1117,7 @@ VxCoreError RawFolderManager::CreateFile(const std::string &folder_path,
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
+  SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
   VxCoreError err = InitRootFolder();
   if (err != VXCORE_OK) {
     return err;
@@ -1052,6 +1181,7 @@ VxCoreError RawFolderManager::DeleteFile(const std::string &file_path) {
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
+  SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
   VxCoreError err = InitRootFolder();
   if (err != VXCORE_OK) {
     return err;
@@ -1286,6 +1416,7 @@ VxCoreError RawFolderManager::RenameFile(const std::string &file_path,
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
+  SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
   VxCoreError err = InitRootFolder();
   if (err != VXCORE_OK) {
     return err;
@@ -1345,6 +1476,7 @@ VxCoreError RawFolderManager::MoveFile(const std::string &file_path,
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
+  SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
   VxCoreError err = InitRootFolder();
   if (err != VXCORE_OK) {
     return err;
@@ -1464,6 +1596,7 @@ VxCoreError RawFolderManager::CopyFile(const std::string &file_path,
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
+  SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
   VxCoreError err = InitRootFolder();
   if (err != VXCORE_OK) {
     return err;
@@ -1613,6 +1746,7 @@ VxCoreError RawFolderManager::ImportFile(const std::string &folder_path,
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
+  SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
   VXCORE_LOG_INFO("ImportFile: folder=%s, external_file=%s", folder_path.c_str(),
                   external_file_path.c_str());
 
@@ -1703,6 +1837,7 @@ VxCoreError RawFolderManager::ImportFolder(const std::string &dest_folder_path,
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
+  SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
   VXCORE_LOG_INFO("ImportFolder: dest=%s, external=%s, suffix_allowlist=%s",
                   dest_folder_path.c_str(), external_folder_path.c_str(), suffix_allowlist.c_str());
 
@@ -2083,7 +2218,11 @@ VxCoreError RawFolderManager::ListFolderContents(const std::string &folder_path,
 
   // Filter to only folders that exist on filesystem (SyncFolderFromFilesystem already cleaned
   // stale)
+  const std::vector<std::string> ignored = notebook_->GetConfig().ignored;
   for (const auto &sf : db_folders) {
+    if (IsIgnoredRawEntryName(sf.name, ignored)) {
+      continue;
+    }
     if (!include_folders_info) {
       // Name-only placeholder (critical for SearchManager traversal)
       out_contents.folders.emplace_back(sf.name);
@@ -2105,6 +2244,12 @@ VxCoreError RawFolderManager::ListFolderContents(const std::string &folder_path,
   return VXCORE_OK;
 }
 
+void RawFolderManager::InvalidateSearchCache() {
+  std::lock_guard<std::mutex> lock(search_cache_mutex_);
+  ++search_cache_generation_;
+  search_cache_.clear();
+}
+
 VxCoreError RawFolderManager::ListFolderContentsForSearch(
     const std::string &folder_path, bool include_folders_info, bool populate_timestamps,
     FolderContents &out_contents, const std::function<bool()> &is_cancelled) {
@@ -2117,63 +2262,187 @@ VxCoreError RawFolderManager::ListFolderContentsForSearch(
 
   const auto clean_path = GetCleanRelativePath(folder_path);
   const bool is_root = clean_path.empty() || clean_path == ".";
+  const std::string cache_key = is_root ? "." : clean_path;
   const std::string abs_path_str = is_root
                                        ? notebook_->GetRootFolder()
                                        : ConcatenatePaths(notebook_->GetRootFolder(), clean_path);
-  const auto abs_fs_path = PathFromUtf8(abs_path_str);
 
-  std::error_code ec;
-  if (!fs::is_directory(abs_fs_path, ec) || ec) {
-    return VXCORE_ERR_NOT_FOUND;
-  }
-
+  const std::vector<std::string> ignored = notebook_->GetConfig().ignored;
+  uint64_t snapshot_gen = 0;
   std::vector<std::string> fs_files;
   std::vector<std::string> fs_folders;
-  fs::directory_iterator it(abs_fs_path, fs::directory_options::skip_permission_denied, ec);
-  if (ec) {
-    VXCORE_LOG_WARN("ListFolderContentsForSearch: Failed to open directory: %s",
-                    ec.message().c_str());
-    return VXCORE_ERR_IO;
+  bool cache_hit = false;
+
+  {
+    std::lock_guard<std::mutex> lock(search_cache_mutex_);
+    if (search_cache_ignored_ != ignored) {
+      search_cache_.clear();
+      search_cache_ignored_ = ignored;
+      ++search_cache_generation_;
+    }
+    snapshot_gen = search_cache_generation_;
+    if (!populate_timestamps) {
+      auto it = search_cache_.find(cache_key);
+      if (it != search_cache_.end()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - it->second.timestamp < kSearchCacheTtl) {
+          fs_files = it->second.files;
+          fs_folders = it->second.folders;
+          cache_hit = true;
+        } else {
+          search_cache_.erase(it);
+        }
+      }
+    }
   }
 
-  const fs::directory_iterator end;
-  size_t entry_count = 0;
-  for (; it != end; it.increment(ec)) {
-    if (is_cancelled && (++entry_count & 63U) == 0 && is_cancelled()) {
-      return VXCORE_ERR_CANCELLED;
+  if (!cache_hit) {
+    bool cacheable = true;
+#ifdef _WIN32
+    const std::wstring wide_dir = Utf8ToWideLocal(abs_path_str);
+    if (wide_dir.empty()) {
+      return VXCORE_ERR_NOT_FOUND;
     }
-    if (ec) {
-      ec.clear();
-      continue;
+    std::wstring pattern = wide_dir;
+    if (pattern.back() != L'\\' && pattern.back() != L'/') {
+      pattern.push_back(L'\\');
+    }
+    pattern.push_back(L'*');
+
+    WIN32_FIND_DATAW ffd{};
+    HANDLE hfind = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &ffd, FindExSearchNameMatch,
+                                    nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (hfind == INVALID_HANDLE_VALUE) {
+      const DWORD err = GetLastError();
+      if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES) {
+        return VXCORE_OK;
+      }
+      if (err == ERROR_PATH_NOT_FOUND || err == ERROR_DIRECTORY) {
+        return VXCORE_ERR_NOT_FOUND;
+      }
+      return VXCORE_ERR_IO;
     }
 
-    std::string entry_name = PathToUtf8(it->path().filename());
-    if (entry_name.empty() || entry_name[0] == '.') {
-      continue;
-    }
+    struct FindHandleGuard {
+      HANDLE h = INVALID_HANDLE_VALUE;
+      ~FindHandleGuard() {
+        if (h != INVALID_HANDLE_VALUE) {
+          FindClose(h);
+        }
+      }
+    } find_guard{hfind};
 
-    std::error_code status_ec;
-    const auto st = it->symlink_status(status_ec);
-    if (status_ec || fs::is_symlink(st)) {
-      continue;
-    }
+    size_t entry_count = 0;
+    do {
+      if (is_cancelled && (++entry_count & 63U) == 0 && is_cancelled()) {
+        return VXCORE_ERR_CANCELLED;
+      }
 
-    if (st.type() == fs::file_type::directory) {
-      if (IsReparsePoint(ConcatenatePaths(abs_path_str, entry_name), true)) {
+      const wchar_t *wname = ffd.cFileName;
+      if (!wname || wname[0] == L'\0' || wname[0] == L'.') {
         continue;
       }
-      fs_folders.push_back(std::move(entry_name));
-    } else if (st.type() == fs::file_type::regular) {
-      fs_files.push_back(std::move(entry_name));
+
+      const DWORD attrs = ffd.dwFileAttributes;
+      if ((attrs & FILE_ATTRIBUTE_DEVICE) != 0) {
+        continue;
+      }
+
+      const bool is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+      const bool is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+      if (is_dir) {
+        if (is_reparse) {
+          continue;
+        }
+      } else if (is_reparse && (ffd.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
+                                ffd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT)) {
+        continue;
+      }
+
+      std::string entry_name = WideToUtf8Local(wname);
+      if (IsIgnoredRawEntryName(entry_name, ignored)) {
+        continue;
+      }
+
+      if (is_dir) {
+        fs_folders.push_back(std::move(entry_name));
+      } else {
+        fs_files.push_back(std::move(entry_name));
+      }
+    } while (FindNextFileW(hfind, &ffd) != 0);
+    const DWORD enum_err = GetLastError();
+    if (enum_err != ERROR_NO_MORE_FILES) {
+      VXCORE_LOG_WARN("ListFolderContentsForSearch: FindNextFileW failed: path=%s err=%lu",
+                      abs_path_str.c_str(), static_cast<unsigned long>(enum_err));
+      return VXCORE_ERR_IO;
+    }
+#else
+    const auto abs_fs_path = PathFromUtf8(abs_path_str);
+    std::error_code ec;
+    if (!fs::is_directory(abs_fs_path, ec) || ec) {
+      return VXCORE_ERR_NOT_FOUND;
+    }
+
+    fs::directory_iterator it(abs_fs_path, ec);
+    if (ec) {
+      VXCORE_LOG_WARN("ListFolderContentsForSearch: Failed to open directory: %s",
+                      ec.message().c_str());
+      return VXCORE_ERR_IO;
+    }
+
+    const fs::directory_iterator end;
+    size_t entry_count = 0;
+    for (; !ec && it != end; it.increment(ec)) {
+      if (is_cancelled && (++entry_count & 63U) == 0 && is_cancelled()) {
+        return VXCORE_ERR_CANCELLED;
+      }
+
+      std::string entry_name = PathToUtf8(it->path().filename());
+      if (IsIgnoredRawEntryName(entry_name, ignored)) {
+        continue;
+      }
+      std::error_code status_ec;
+      const auto st = it->symlink_status(status_ec);
+      if (status_ec) {
+        cacheable = false;
+        continue;
+      }
+      if (fs::is_symlink(st)) {
+        continue;
+      }
+
+      if (st.type() == fs::file_type::directory) {
+        fs_folders.push_back(std::move(entry_name));
+      } else if (st.type() == fs::file_type::regular) {
+        fs_files.push_back(std::move(entry_name));
+      }
+    }
+    if (ec) {
+      VXCORE_LOG_WARN("ListFolderContentsForSearch: Directory iteration failed: %s",
+                      ec.message().c_str());
+      return VXCORE_ERR_IO;
+    }
+#endif
+
+    if (is_cancelled && is_cancelled()) {
+      return VXCORE_ERR_CANCELLED;
+    }
+
+    std::sort(fs_files.begin(), fs_files.end());
+    std::sort(fs_folders.begin(), fs_folders.end());
+
+    // Generation-checked publication: never publish cancelled, incomplete, or superseded scans.
+    if (cacheable) {
+      std::lock_guard<std::mutex> lock(search_cache_mutex_);
+      if (search_cache_generation_ == snapshot_gen && search_cache_.size() < kMaxCachedSearchDirs) {
+        CachedSearchDir entry;
+        entry.files = fs_files;
+        entry.folders = fs_folders;
+        entry.timestamp = std::chrono::steady_clock::now();
+        search_cache_[cache_key] = std::move(entry);
+      }
     }
   }
-
-  if (is_cancelled && is_cancelled()) {
-    return VXCORE_ERR_CANCELLED;
-  }
-
-  std::sort(fs_files.begin(), fs_files.end());
-  std::sort(fs_folders.begin(), fs_folders.end());
 
   out_contents.files.reserve(fs_files.size());
   for (auto &file_name : fs_files) {
@@ -2209,11 +2478,47 @@ VxCoreError RawFolderManager::ListFolderContentsForSearch(
   return VXCORE_OK;
 }
 
+VxCoreError RawFolderManager::GetFileRecordForSearch(const std::string &file_path,
+                                                     bool populate_timestamps,
+                                                     FileRecord &out_record) {
+  const auto clean_path = GetCleanRelativePath(file_path);
+  if (clean_path.empty() || clean_path == ".") {
+    return VXCORE_ERR_NOT_FOUND;
+  }
+  const std::string abs_path = ConcatenatePaths(notebook_->GetRootFolder(), clean_path);
+  const auto fs_path = PathFromUtf8(abs_path);
+  std::error_code ec;
+  const auto st = fs::symlink_status(fs_path, ec);
+  if (ec || fs::is_symlink(st) || st.type() != fs::file_type::regular) {
+    return VXCORE_ERR_NOT_FOUND;
+  }
+
+  out_record = FileRecord();
+  const auto [parent, name] = SplitPath(clean_path);
+  (void)parent;
+  out_record.name = name;
+  out_record.metadata = nlohmann::json::object();
+  if (populate_timestamps) {
+    GetFilesystemTimes(abs_path, &out_record.created_utc, &out_record.modified_utc);
+  }
+  return VXCORE_OK;
+}
+
+void RawFolderManager::GetEncryptedMarkedPaths(std::unordered_set<std::string> &out_paths) {
+  auto *store = notebook_->GetMetadataStore();
+  if (!store || !store->IsOpen()) {
+    return;
+  }
+  for (auto &path : store->ListEncryptedMarkedFilePaths()) {
+    out_paths.insert(NormalizePathForComparison(GetCleanRelativePath(path)));
+  }
+}
+
 void RawFolderManager::EnrichSearchMatch(const std::string &relative_path, bool is_folder,
                                          std::string &io_id, int64_t &io_created_utc,
-                                         int64_t &io_modified_utc) {
+                                         int64_t &io_modified_utc, bool populate_timestamps) {
   const auto clean_path = GetCleanRelativePath(relative_path);
-  if (io_created_utc == 0 && io_modified_utc == 0) {
+  if (populate_timestamps && io_created_utc == 0 && io_modified_utc == 0) {
     const std::string abs_path = (clean_path.empty() || clean_path == ".")
                                      ? notebook_->GetRootFolder()
                                      : ConcatenatePaths(notebook_->GetRootFolder(), clean_path);
@@ -2247,7 +2552,6 @@ void RawFolderManager::EnrichSearchMatch(const std::string &relative_path, bool 
     io_id = FindFolderIdByPath(store, root_id, clean_path);
   }
 }
-
 VxCoreError RawFolderManager::ListExternalNodes(const std::string &folder_path,
                                                 FolderContents &out_contents) {
   (void)folder_path;
@@ -2256,7 +2560,15 @@ VxCoreError RawFolderManager::ListExternalNodes(const std::string &folder_path,
   return VXCORE_OK;
 }
 
-void RawFolderManager::ClearCache() { root_folder_id_.clear(); }
+void RawFolderManager::ClearCache() {
+  root_folder_id_.clear();
+  InvalidateSearchCache();
+}
+
+VxCoreError RawFolderManager::MoveToRecycleBin(const std::filesystem::path &source_path) {
+  SearchCacheGuard cache_guard{[this]() { InvalidateSearchCache(); }};
+  return FolderManager::MoveToRecycleBin(source_path);
+}
 
 VxCoreError RawFolderManager::IndexNode(const std::string &node_path) {
   (void)node_path;

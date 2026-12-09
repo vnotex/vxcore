@@ -5,6 +5,7 @@
 #include <functional>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <unordered_set>
 
 #include "folder.h"
 #include "notebook.h"
@@ -166,16 +167,39 @@ class FolderManager {
     return ListFolderContents(folder_path, include_folders_info, out_contents);
   }
 
+  // Lightweight read-only single-file lookup for explicit-input search.
+  // Defaults to GetFileInfo(); raw notebooks override to avoid SQLite sync.
+  virtual VxCoreError GetFileRecordForSearch(const std::string &file_path, bool populate_timestamps,
+                                             FileRecord &out_record) {
+    (void)populate_timestamps;
+    const FileRecord *record = nullptr;
+    const VxCoreError err = GetFileInfo(file_path, &record);
+    if (err != VXCORE_OK) {
+      return err;
+    }
+    if (record) {
+      out_record = *record;
+    }
+    return VXCORE_OK;
+  }
+
+  // Populates @out_paths with normalized relative paths of files carrying an
+  // "encrypted" metadata marker in the store (read-only). Default is a no-op.
+  virtual void GetEncryptedMarkedPaths(std::unordered_set<std::string> &out_paths) {
+    (void)out_paths;
+  }
+
   // Optional read-only metadata enrichment for retained search matches (e.g.
   // filesystem timestamps and existing cached UUIDs for raw notebooks).
   virtual void EnrichSearchMatch(const std::string &relative_path, bool is_folder,
                                  std::string &io_id, int64_t &io_created_utc,
-                                 int64_t &io_modified_utc) {
+                                 int64_t &io_modified_utc, bool populate_timestamps = true) {
     (void)relative_path;
     (void)is_folder;
     (void)io_id;
     (void)io_created_utc;
     (void)io_modified_utc;
+    (void)populate_timestamps;
   }
 
   // Atomically rewrite the order of a folder's children (files / subfolders)

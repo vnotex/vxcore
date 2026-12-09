@@ -1,7 +1,12 @@
 #ifndef VXCORE_RAW_FOLDER_MANAGER_H_
 #define VXCORE_RAW_FOLDER_MANAGER_H_
 
+#include <chrono>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "folder.h"
 #include "folder_manager.h"
@@ -70,8 +75,12 @@ class RawFolderManager : public FolderManager {
   VxCoreError ListFolderContentsForSearch(const std::string &folder_path, bool include_folders_info,
                                           bool populate_timestamps, FolderContents &out_contents,
                                           const std::function<bool()> &is_cancelled = {}) override;
+  VxCoreError GetFileRecordForSearch(const std::string &file_path, bool populate_timestamps,
+                                     FileRecord &out_record) override;
+  void GetEncryptedMarkedPaths(std::unordered_set<std::string> &out_paths) override;
   void EnrichSearchMatch(const std::string &relative_path, bool is_folder, std::string &io_id,
-                         int64_t &io_created_utc, int64_t &io_modified_utc) override;
+                         int64_t &io_created_utc, int64_t &io_modified_utc,
+                         bool populate_timestamps = true) override;
 
   VxCoreError SetChildrenOrder(const std::string &folder_path,
                                const std::string &ordered_json) override;
@@ -83,6 +92,7 @@ class RawFolderManager : public FolderManager {
   VxCoreError UnindexNode(const std::string &node_path) override;
 
   void ClearCache() override;
+  VxCoreError MoveToRecycleBin(const std::filesystem::path &source_path) override;
 
  private:
   VxCoreError InitRootFolder();
@@ -92,6 +102,18 @@ class RawFolderManager : public FolderManager {
   VxCoreError ProcessCopiedRawFolderTree(const std::string &dest_abs_path,
                                          const std::string &src_rel_path,
                                          const std::string &parent_folder_id);
+  void InvalidateSearchCache();
+
+  struct CachedSearchDir {
+    std::vector<std::string> files;
+    std::vector<std::string> folders;
+    std::chrono::steady_clock::time_point timestamp;
+  };
+
+  mutable std::mutex search_cache_mutex_;
+  std::unordered_map<std::string, CachedSearchDir> search_cache_;
+  std::vector<std::string> search_cache_ignored_;
+  uint64_t search_cache_generation_ = 0;
 
   std::string root_folder_id_;
   FileRecord last_queried_file_;

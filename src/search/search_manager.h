@@ -3,6 +3,7 @@
 
 #include <functional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "search_file_info.h"
@@ -60,19 +61,18 @@ class SearchManager {
   void SetCancelCallback(VxCoreCancelCallback callback, void *userdata);
 
  private:
-  std::vector<SearchFileInfo> GetAllFiles(const SearchScope &scope,
-                                          const SearchInputFiles *input_files, bool include_folders,
-                                          size_t *encrypted_skipped,
-                                          bool lightweight_listing = false);
+  std::vector<SearchFileInfo> GetAllFiles(
+      const SearchScope &scope, const SearchInputFiles *input_files, bool include_folders,
+      size_t *encrypted_skipped, bool lightweight_listing = false,
+      const std::unordered_set<std::string> *encrypted_marked_paths = nullptr);
 
   std::vector<SearchFileInfo> FilterFilesByTagsAndDate(std::vector<SearchFileInfo> files,
                                                        const SearchScope &scope);
 
-  std::vector<SearchFileInfo> FetchFilesToSearch(const SearchScope &scope,
-                                                 const std::string &input_files_json,
-                                                 bool include_folders,
-                                                 size_t *encrypted_skipped = nullptr,
-                                                 bool lightweight_listing = false);
+  std::vector<SearchFileInfo> FetchFilesToSearch(
+      const SearchScope &scope, const std::string &input_files_json, bool include_folders,
+      size_t *encrypted_skipped = nullptr, bool lightweight_listing = false,
+      const std::unordered_set<std::string> *encrypted_marked_paths = nullptr);
   void FilterDefaultContentFileTypes(std::vector<SearchFileInfo> &files,
                                      const SearchScope &scope) const;
 
@@ -96,17 +96,24 @@ class SearchManager {
 
   bool IsCancelled() const;
 
-  VxCoreError CollectFilesInFolder(const std::string &folder_path, const SearchScope &scope,
-                                   const std::vector<std::string> &lower_path_patterns,
-                                   const std::vector<std::string> &lower_exclude_path_patterns,
-                                   bool include_folders, std::vector<SearchFileInfo> &out_files,
-                                   size_t *encrypted_skipped,
-                                   const FileMatchFilter *early_filter = nullptr,
-                                   bool lightweight_listing = false);
+  VxCoreError CollectFilesInFolder(
+      const std::string &folder_path, const SearchScope &scope,
+      const std::vector<std::string> &lower_path_patterns,
+      const std::vector<std::string> &lower_exclude_path_patterns, bool include_folders,
+      std::vector<SearchFileInfo> &out_files, size_t *encrypted_skipped,
+      const FileMatchFilter *early_filter = nullptr, bool lightweight_listing = false,
+      const std::unordered_set<std::string> *encrypted_marked_paths = nullptr);
 
-  bool SkipEncryptedCandidate(const std::string &path, const FileRecord &record,
-                              const SearchScope &scope, size_t &encrypted_skipped) const;
+  VxCoreError CollectFilesBfs(const std::string &start_folder, const SearchScope &scope,
+                              const std::vector<std::string> &lower_path_patterns,
+                              const std::vector<std::string> &lower_exclude_path_patterns,
+                              bool include_folders, const FileMatchFilter &early_filter,
+                              std::vector<SearchFileInfo> &out_files);
 
+  bool SkipEncryptedCandidate(
+      const std::string &path, const FileRecord &record, const SearchScope &scope,
+      size_t &encrypted_skipped,
+      const std::unordered_set<std::string> *encrypted_marked_paths = nullptr) const;
   bool MatchesTags(const std::vector<std::string> &file_tags,
                    const std::vector<std::string> &search_tags,
                    const std::string &tag_operator) const;

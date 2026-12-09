@@ -79,8 +79,8 @@ bool SqliteMetadataStore::PurgeDeletedContent() {
     return false;
   }
   auto checkpoint = [&]() {
-    const int result = sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE,
-                                                nullptr, nullptr);
+    const int result =
+        sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
     if (result != SQLITE_OK) {
       last_error_ = "Metadata checkpoint failed: " + db_manager_->GetLastError();
       return false;
@@ -220,7 +220,8 @@ VxCoreError SqliteMetadataStore::InsertFolder(const StoreFolderRecord &folder) {
   return VXCORE_OK;
 }
 
-bool SqliteMetadataStore::UpdateFolder(const std::string &folder_id, const std::string &name,                                       int64_t modified_utc, const std::string &metadata) {
+bool SqliteMetadataStore::UpdateFolder(const std::string &folder_id, const std::string &name,
+                                       int64_t modified_utc, const std::string &metadata) {
   if (!IsOpen()) {
     last_error_ = "Store not open";
     return false;
@@ -373,6 +374,13 @@ bool SqliteMetadataStore::MoveFolder(const std::string &folder_id,
   }
 
   return true;
+}
+
+std::vector<std::string> SqliteMetadataStore::ListEncryptedMarkedFilePaths() {
+  if (!IsOpen()) {
+    return {};
+  }
+  return file_db_->ListEncryptedMarkedFilePaths();
 }
 
 // --- File Operations ---

@@ -1,8 +1,8 @@
 #ifndef VXCORE_FILE_UTILS_H
 #define VXCORE_FILE_UTILS_H
 
-#include <cstdio>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <nlohmann/json.hpp>
@@ -75,6 +75,10 @@ inline std::string CleanPath(const std::string &path) {
   return CleanFsPath(PathFromUtf8(path));
 }
 
+// Returns a filesystem-aware comparison key for a cleaned relative path:
+// Unicode-invariant uppercase on Windows (matching NTFS $UpCase), exact case on POSIX.
+std::string NormalizePathForComparison(const std::string &clean_path);
+
 // UTF-8-safe filesystem query wrappers.
 // Use these instead of calling std::filesystem functions with raw std::string paths.
 inline bool PathExists(const std::string &utf8_path) {
@@ -114,8 +118,7 @@ enum class ReparseState { kNo, kYes, kError };
 // Tri-state reparse-point probe. Never follows the link. Prefer this over
 // IsReparsePoint when the caller needs to distinguish a stat failure (an IO
 // error worth reporting) from a confirmed link (a skip).
-ReparseState CheckReparsePoint(const std::string &path,
-                               FileAccess access = FileAccess::kDefault);
+ReparseState CheckReparsePoint(const std::string &path, FileAccess access = FileAccess::kDefault);
 
 // True if |path| is a reparse point.
 // Windows: any FILE_ATTRIBUTE_REPARSE_POINT, which covers symlinks, directory
@@ -142,7 +145,7 @@ VxCoreError GetFileIdentity(const std::filesystem::path &path, FileIdentity &out
 // One same-volume atomic attempt; never replaces a destination or copies bytes.
 // Callers own any bounded Windows sharing-violation retry policy.
 VxCoreError RenameNoReplace(const std::filesystem::path &from, const std::filesystem::path &to,
-                           FileAccess access = FileAccess::kDefault);
+                            FileAccess access = FileAccess::kDefault);
 
 // POSIX checks directory fsync and close. Windows only verifies an ordinary
 // directory: durability relies on checked file flushes and WRITE_THROUGH moves,

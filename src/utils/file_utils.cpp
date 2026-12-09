@@ -149,9 +149,7 @@ using PathView = std::basic_string_view<FsPath::value_type>;
   // Never attach paths: these exceptions can cross credential/state boundaries.
   throw std::filesystem::filesystem_error("Private filesystem operation failed", error);
 }
-[[noreturn]] void PrivateFailure(std::errc error) {
-  PrivateFailure(std::make_error_code(error));
-}
+[[noreturn]] void PrivateFailure(std::errc error) { PrivateFailure(std::make_error_code(error)); }
 
 bool PrivateSeparator(FsPath::value_type ch) {
 #ifdef _WIN32
@@ -172,8 +170,8 @@ void ValidatePrivateComponent(PathView part) {
       PrivateFailure(std::errc::invalid_argument);
     }
 #ifdef _WIN32
-    if (ch < 32 || ch == L'<' || ch == L'>' || ch == L'"' || ch == L'|' ||
-        ch == L'?' || ch == L'*') {
+    if (ch < 32 || ch == L'<' || ch == L'>' || ch == L'"' || ch == L'|' || ch == L'?' ||
+        ch == L'*') {
       PrivateFailure(std::errc::invalid_argument);
     }
     if (ch >= 0xd800 && ch <= 0xdbff) {
@@ -200,14 +198,13 @@ void ValidatePrivateComponent(PathView part) {
     }
     return true;
   };
-  if (equals_ascii(stem, L"CON") || equals_ascii(stem, L"PRN") ||
-      equals_ascii(stem, L"AUX") || equals_ascii(stem, L"NUL") ||
-      equals_ascii(stem, L"CONIN$") || equals_ascii(stem, L"CONOUT$") ||
-      equals_ascii(stem, L"CLOCK$") ||
+  if (equals_ascii(stem, L"CON") || equals_ascii(stem, L"PRN") || equals_ascii(stem, L"AUX") ||
+      equals_ascii(stem, L"NUL") || equals_ascii(stem, L"CONIN$") ||
+      equals_ascii(stem, L"CONOUT$") || equals_ascii(stem, L"CLOCK$") ||
       (stem.size() == 4 &&
        (equals_ascii(stem.substr(0, 3), L"COM") || equals_ascii(stem.substr(0, 3), L"LPT")) &&
-       ((stem[3] >= L'1' && stem[3] <= L'9') || stem[3] == 0xb9 ||
-        stem[3] == 0xb2 || stem[3] == 0xb3))) {
+       ((stem[3] >= L'1' && stem[3] <= L'9') || stem[3] == 0xb9 || stem[3] == 0xb2 ||
+        stem[3] == 0xb3))) {
     PrivateFailure(std::errc::invalid_argument);
   }
 #endif
@@ -252,9 +249,10 @@ size_t ValidatePrivateSpelling(const FsPath &path) {
 
 VxCoreError PrivateMappedError(const std::error_code &error) {
 #ifdef _WIN32
-  SetLastError(error.category() == std::system_category() ? static_cast<DWORD>(error.value()) :
-               error == std::errc::invalid_argument ? ERROR_INVALID_PARAMETER :
-               error == std::errc::not_enough_memory ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_DATA);
+  SetLastError(error.category() == std::system_category() ? static_cast<DWORD>(error.value())
+               : error == std::errc::invalid_argument     ? ERROR_INVALID_PARAMETER
+               : error == std::errc::not_enough_memory    ? ERROR_NOT_ENOUGH_MEMORY
+                                                          : ERROR_INVALID_DATA);
 #endif
   if (error == std::errc::not_enough_memory) return VXCORE_ERR_OUT_OF_MEMORY;
   return error == std::errc::invalid_argument ? VXCORE_ERR_INVALID_PARAM : VXCORE_ERR_IO;
@@ -277,20 +275,23 @@ PrivateNode ProbePrivateNode(const FsPath &path, bool identity = false) {
   PrivateNode node;
   const NativePathArgument argument(path, FileAccess::kPrivate);
 #ifdef _WIN32
-  HANDLE handle = CreateFileW(argument.c_str(), FILE_READ_ATTRIBUTES,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                              OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-                              nullptr);
+  HANDLE handle =
+      CreateFileW(argument.c_str(), FILE_READ_ATTRIBUTES,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                  FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
   if (handle == INVALID_HANDLE_VALUE) {
     const DWORD error = GetLastError();
     if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return node;
     PrivateFailure(std::error_code(static_cast<int>(error), std::system_category()));
   }
   DWORD error = ERROR_SUCCESS;
-  if (!GetFileInformationByHandle(handle, &node.info)) error = GetLastError();
+  if (!GetFileInformationByHandle(handle, &node.info))
+    error = GetLastError();
   else if (GetFileType(handle) != FILE_TYPE_DISK ||
-           (node.info.dwFileAttributes & FILE_ATTRIBUTE_DEVICE) != 0) error = ERROR_INVALID_DATA;
-  else if (identity && !GetFileInformationByHandleEx(handle, FileIdInfo, &node.id, sizeof(node.id))) {
+           (node.info.dwFileAttributes & FILE_ATTRIBUTE_DEVICE) != 0)
+    error = ERROR_INVALID_DATA;
+  else if (identity &&
+           !GetFileInformationByHandleEx(handle, FileIdInfo, &node.id, sizeof(node.id))) {
     error = GetLastError();
   }
   if (!CloseHandle(handle) && error == ERROR_SUCCESS) error = GetLastError();
@@ -300,7 +301,8 @@ PrivateNode ProbePrivateNode(const FsPath &path, bool identity = false) {
   node.reparse = (node.info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
   node.status.directory = (node.info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
   node.status.regular = !node.status.directory;
-  node.status.size = (static_cast<uint64_t>(node.info.nFileSizeHigh) << 32) | node.info.nFileSizeLow;
+  node.status.size =
+      (static_cast<uint64_t>(node.info.nFileSizeHigh) << 32) | node.info.nFileSizeLow;
   node.status.modified = (static_cast<uint64_t>(node.info.ftLastWriteTime.dwHighDateTime) << 32) |
                          node.info.ftLastWriteTime.dwLowDateTime;
 #else
@@ -340,7 +342,8 @@ FileIdentity PrivateIdentity(const PrivateNode &node) {
 #ifdef _WIN32
   identity.device = node.id.VolumeSerialNumber;
   std::memcpy(&identity.low, node.id.FileId.Identifier, sizeof(identity.low));
-  std::memcpy(&identity.high, node.id.FileId.Identifier + sizeof(identity.low), sizeof(identity.high));
+  std::memcpy(&identity.high, node.id.FileId.Identifier + sizeof(identity.low),
+              sizeof(identity.high));
   identity.links = node.info.nNumberOfLinks;
 #else
   identity.device = static_cast<uint64_t>(node.info.st_dev);
@@ -484,7 +487,8 @@ bool MakeDirectory(const FsPath &path) {
 
 void CreateDirectories(const FsPath &path) {
   // One root-to-leaf walk, not a fresh walk for every missing component.
-  if (!WalkPrivatePath(path, true).status.exists) PrivateFailure(std::errc::no_such_file_or_directory);
+  if (!WalkPrivatePath(path, true).status.exists)
+    PrivateFailure(std::errc::no_such_file_or_directory);
 }
 
 bool Remove(const FsPath &path) {
@@ -495,7 +499,8 @@ bool Remove(const FsPath &path) {
   }
   const NativePathArgument argument(path, FileAccess::kPrivate);
 #ifdef _WIN32
-  if (status.directory ? RemoveDirectoryW(argument.c_str()) : DeleteFileW(argument.c_str())) return true;
+  if (status.directory ? RemoveDirectoryW(argument.c_str()) : DeleteFileW(argument.c_str()))
+    return true;
   const DWORD error = GetLastError();
   if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return false;
   PrivateFailure(std::error_code(static_cast<int>(error), std::system_category()));
@@ -532,7 +537,9 @@ void VisitDirectory(const FsPath &path, const std::function<void(const FsPath &)
   }
   struct SearchGuard {
     HANDLE handle;
-    ~SearchGuard() { if (handle != INVALID_HANDLE_VALUE) FindClose(handle); }
+    ~SearchGuard() {
+      if (handle != INVALID_HANDLE_VALUE) FindClose(handle);
+    }
   } guard{search};
   for (;;) {
     const PathView name(entry.cFileName);
@@ -570,7 +577,9 @@ void VisitDirectory(const FsPath &path, const std::function<void(const FsPath &)
   }
   struct DirectoryGuard {
     DIR *directory;
-    ~DirectoryGuard() { if (directory) ::closedir(directory); }
+    ~DirectoryGuard() {
+      if (directory) ::closedir(directory);
+    }
   } guard{directory};
   for (;;) {
     errno = 0;
@@ -626,16 +635,15 @@ bool GetFilesystemTimes(const std::string &utf8_path, int64_t *out_created_ms,
       const int64_t modified = static_cast<int64_t>(node.info.st_mtim.tv_sec) * 1000 +
                                node.info.st_mtim.tv_nsec / 1000000;
       int64_t created = modified;
-#if defined(__linux__) && defined(STATX_BTIME) && \
-    (!defined(__ANDROID__) || __ANDROID_API__ >= 30)
+#if defined(__linux__) && defined(STATX_BTIME) && (!defined(__ANDROID__) || __ANDROID_API__ >= 30)
       struct statx info{};
       const NativePathArgument argument(path, access);
       if (::statx(AT_FDCWD, argument.c_str(), AT_SYMLINK_NOFOLLOW | AT_STATX_SYNC_AS_STAT,
                   STATX_BTIME | STATX_TYPE, &info) == 0) {
         if (!S_ISREG(info.stx_mode) && !S_ISDIR(info.stx_mode)) return false;
         if (info.stx_mask & STATX_BTIME) {
-          created = static_cast<int64_t>(info.stx_btime.tv_sec) * 1000 +
-                    info.stx_btime.tv_nsec / 1000000;
+          created =
+              static_cast<int64_t>(info.stx_btime.tv_sec) * 1000 + info.stx_btime.tv_nsec / 1000000;
         }
       } else if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) {
         return false;
@@ -675,8 +683,7 @@ bool GetFilesystemTimes(const std::string &utf8_path, int64_t *out_created_ms,
   return true;
 #else
   // Linux / other POSIX: prefer statx for birth time; fall back to stat.
-#if defined(__linux__) && defined(STATX_BTIME) && \
-    (!defined(__ANDROID__) || __ANDROID_API__ >= 30)
+#if defined(__linux__) && defined(STATX_BTIME) && (!defined(__ANDROID__) || __ANDROID_API__ >= 30)
   struct statx stx;
   if (::statx(AT_FDCWD, utf8_path.c_str(), AT_STATX_SYNC_AS_STAT, STATX_BTIME | STATX_MTIME,
               &stx) == 0) {
@@ -684,8 +691,7 @@ bool GetFilesystemTimes(const std::string &utf8_path, int64_t *out_created_ms,
         static_cast<int64_t>(stx.stx_mtime.tv_sec) * 1000 + stx.stx_mtime.tv_nsec / 1000000;
     int64_t created = modified;
     if (stx.stx_mask & STATX_BTIME) {
-      created =
-          static_cast<int64_t>(stx.stx_btime.tv_sec) * 1000 + stx.stx_btime.tv_nsec / 1000000;
+      created = static_cast<int64_t>(stx.stx_btime.tv_sec) * 1000 + stx.stx_btime.tv_nsec / 1000000;
     }
     if (created <= 0) created = modified;  // birth time absent/zero -> fall back to modified
     if (out_modified_ms) *out_modified_ms = modified;
@@ -788,8 +794,8 @@ bool IsReparsePoint(const std::string &path, bool on_error) {
 }
 
 bool FileIdentity::SameObject(const FileIdentity &other) const noexcept {
-  return device != 0 && (low != 0 || high != 0) && device == other.device &&
-         low == other.low && high == other.high && directory == other.directory;
+  return device != 0 && (low != 0 || high != 0) && device == other.device && low == other.low &&
+         high == other.high && directory == other.directory;
 }
 
 VxCoreError GetFileIdentity(const std::filesystem::path &path, FileIdentity &out,
@@ -824,17 +830,16 @@ VxCoreError GetFileIdentity(const std::filesystem::path &path, FileIdentity &out
   }
   FileIdentity identity;
 #ifdef _WIN32
-  HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                              OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-                              nullptr);
+  HANDLE handle = CreateFileW(
+      path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
   if (handle == INVALID_HANDLE_VALUE) return VXCORE_ERR_IO;
   BY_HANDLE_FILE_INFORMATION info{};
   FILE_ID_INFO id{};
-  const bool valid = GetFileType(handle) == FILE_TYPE_DISK &&
-                     GetFileInformationByHandle(handle, &info) &&
-                     (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) == 0 &&
-                     GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id));
+  const bool valid =
+      GetFileType(handle) == FILE_TYPE_DISK && GetFileInformationByHandle(handle, &info) &&
+      (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) == 0 &&
+      GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id));
   const bool closed = CloseHandle(handle) != 0;
   if (!valid || !closed) return VXCORE_ERR_IO;
   identity.device = id.VolumeSerialNumber;
@@ -860,10 +865,12 @@ VxCoreError GetFileIdentity(const std::filesystem::path &path, FileIdentity &out
 }
 
 VxCoreError RenameNoReplace(const std::filesystem::path &from, const std::filesystem::path &to,
-                           FileAccess access) {
+                            FileAccess access) {
   if (from.empty() || to.empty() ||
-      from.native().find(std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos ||
-      to.native().find(std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos) {
+      from.native().find(std::filesystem::path::value_type{}) !=
+          std::filesystem::path::string_type::npos ||
+      to.native().find(std::filesystem::path::value_type{}) !=
+          std::filesystem::path::string_type::npos) {
 #ifdef _WIN32
     SetLastError(ERROR_INVALID_PARAMETER);
 #endif
@@ -876,25 +883,26 @@ VxCoreError RenameNoReplace(const std::filesystem::path &from, const std::filesy
     }
     const NativePathArgument source(from, access), destination(to, access);
 #ifdef _WIN32
-  if (MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) return VXCORE_OK;
-  const DWORD error = GetLastError();
-  return error == ERROR_NOT_ENOUGH_MEMORY || error == ERROR_OUTOFMEMORY
-             ? VXCORE_ERR_OUT_OF_MEMORY : VXCORE_ERR_IO;
+    if (MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) return VXCORE_OK;
+    const DWORD error = GetLastError();
+    return error == ERROR_NOT_ENOUGH_MEMORY || error == ERROR_OUTOFMEMORY ? VXCORE_ERR_OUT_OF_MEMORY
+                                                                          : VXCORE_ERR_IO;
 #elif defined(__linux__)
-  // Bionic's renameat2 wrapper requires API30; the raw syscall works at minAPI28.
+    // Bionic's renameat2 wrapper requires API30; the raw syscall works at minAPI28.
 #ifdef SYS_renameat2
-  if (::syscall(SYS_renameat2, AT_FDCWD, source.c_str(), AT_FDCWD, destination.c_str(), RENAME_NOREPLACE) == 0) {
-    return VXCORE_OK;
-  }
-  return errno == ENOMEM ? VXCORE_ERR_OUT_OF_MEMORY : VXCORE_ERR_IO;
+    if (::syscall(SYS_renameat2, AT_FDCWD, source.c_str(), AT_FDCWD, destination.c_str(),
+                  RENAME_NOREPLACE) == 0) {
+      return VXCORE_OK;
+    }
+    return errno == ENOMEM ? VXCORE_ERR_OUT_OF_MEMORY : VXCORE_ERR_IO;
 #else
-  return VXCORE_ERR_UNSUPPORTED;
+    return VXCORE_ERR_UNSUPPORTED;
 #endif
 #elif defined(__APPLE__)
-  if (::renamex_np(source.c_str(), destination.c_str(), RENAME_EXCL) == 0) return VXCORE_OK;
-  return errno == ENOMEM ? VXCORE_ERR_OUT_OF_MEMORY : VXCORE_ERR_IO;
+    if (::renamex_np(source.c_str(), destination.c_str(), RENAME_EXCL) == 0) return VXCORE_OK;
+    return errno == ENOMEM ? VXCORE_ERR_OUT_OF_MEMORY : VXCORE_ERR_IO;
 #else
-  return VXCORE_ERR_UNSUPPORTED;
+    return VXCORE_ERR_UNSUPPORTED;
 #endif
   } catch (const std::bad_alloc &) {
 #ifdef _WIN32
@@ -948,27 +956,27 @@ VxCoreError FlushDirectory(const std::filesystem::path &path, FileAccess access)
   }
 #else
   try {
-  if (access == FileAccess::kPrivate && !private_io::IsDirectory(path)) return VXCORE_ERR_IO;
-  if (path.empty() || path.native().find('\0') != std::string::npos) {
-    return VXCORE_ERR_INVALID_PARAM;
-  }
-  if (!path.has_filename() && path.has_relative_path()) {
-    try {
-      return FlushDirectory(path.parent_path(), access);
-    } catch (const std::bad_alloc &) {
-      return VXCORE_ERR_OUT_OF_MEMORY;
-    } catch (...) {
-      return VXCORE_ERR_IO;
+    if (access == FileAccess::kPrivate && !private_io::IsDirectory(path)) return VXCORE_ERR_IO;
+    if (path.empty() || path.native().find('\0') != std::string::npos) {
+      return VXCORE_ERR_INVALID_PARAM;
     }
-  }
-  const NativePathArgument argument(path, access);
-  const int fd = ::open(argument.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0) return errno == ENOMEM ? VXCORE_ERR_OUT_OF_MEMORY : VXCORE_ERR_IO;
-  const int flushed = ::fsync(fd);
-  const int flush_error = errno;
-  const int closed = ::close(fd);
-  if (flushed != 0) return flush_error == ENOMEM ? VXCORE_ERR_OUT_OF_MEMORY : VXCORE_ERR_IO;
-  return closed == 0 ? VXCORE_OK : VXCORE_ERR_IO;
+    if (!path.has_filename() && path.has_relative_path()) {
+      try {
+        return FlushDirectory(path.parent_path(), access);
+      } catch (const std::bad_alloc &) {
+        return VXCORE_ERR_OUT_OF_MEMORY;
+      } catch (...) {
+        return VXCORE_ERR_IO;
+      }
+    }
+    const NativePathArgument argument(path, access);
+    const int fd = ::open(argument.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return errno == ENOMEM ? VXCORE_ERR_OUT_OF_MEMORY : VXCORE_ERR_IO;
+    const int flushed = ::fsync(fd);
+    const int flush_error = errno;
+    const int closed = ::close(fd);
+    if (flushed != 0) return flush_error == ENOMEM ? VXCORE_ERR_OUT_OF_MEMORY : VXCORE_ERR_IO;
+    return closed == 0 ? VXCORE_OK : VXCORE_ERR_IO;
   } catch (const std::bad_alloc &) {
     return VXCORE_ERR_OUT_OF_MEMORY;
   } catch (const std::filesystem::filesystem_error &error) {
@@ -1246,7 +1254,8 @@ void ValidatePrivatePublication(const FsPath &temporary, const FileIdentity &own
   FileIdentity current;
   const auto error = GetFileIdentity(temporary, current, FileAccess::kPrivate);
   if (error != VXCORE_OK) {
-    PrivateFailure(error == VXCORE_ERR_OUT_OF_MEMORY ? std::errc::not_enough_memory : std::errc::io_error);
+    PrivateFailure(error == VXCORE_ERR_OUT_OF_MEMORY ? std::errc::not_enough_memory
+                                                     : std::errc::io_error);
   }
   if (!owned.SameObject(current) || current.directory || current.links != 1) {
     PrivateFailure(std::errc::io_error);
@@ -1315,7 +1324,8 @@ VxCoreError AtomicFileWriter::Open() {
     if (access_ == FileAccess::kPrivate) {
       const auto destination = private_io::Status(path_);
       if ((destination.exists && !destination.regular) ||
-          !private_io::IsDirectory(path_.parent_path())) return error_ = VXCORE_ERR_IO;
+          !private_io::IsDirectory(path_.parent_path()))
+        return error_ = VXCORE_ERR_IO;
     }
 
     // Exclusivity, not name unpredictability, prevents reuse of another writer's
@@ -1329,7 +1339,7 @@ VxCoreError AtomicFileWriter::Open() {
     for (int attempt = 0; attempt < kAtomicTempAttempts; ++attempt) {
       temp_path_ = path_;
       temp_path_ += PathFromUtf8(".tmp-" + std::to_string(process_id) + "-" +
-                                std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
+                                 std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
 #ifdef _WIN32
       if (access_ == FileAccess::kDefault) {
         // The destination can fit MAX_PATH while our exclusive temporary sibling does not.
@@ -1344,13 +1354,14 @@ VxCoreError AtomicFileWriter::Open() {
         }
       }
       const NativePathArgument argument(temp_path_, access_);
-      const int fd = _wopen(argument.c_str(),
-                           _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT,
-                           _S_IREAD | _S_IWRITE);
+      const int fd =
+          _wopen(argument.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT,
+                 _S_IREAD | _S_IWRITE);
 #else
       const NativePathArgument argument(temp_path_, access_);
-      const int fd = ::open(argument.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC |
-                            (access_ == FileAccess::kPrivate ? O_NOFOLLOW : 0),
+      const int fd = ::open(argument.c_str(),
+                            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC |
+                                (access_ == FileAccess::kPrivate ? O_NOFOLLOW : 0),
                             S_IRUSR | S_IWUSR);
 #endif
       if (fd < 0) {
@@ -1393,7 +1404,8 @@ VxCoreError AtomicFileWriter::Open() {
   } catch (const std::bad_alloc &) {
     return error_ = VXCORE_ERR_OUT_OF_MEMORY;
   } catch (const std::filesystem::filesystem_error &error) {
-    return error_ = access_ == FileAccess::kPrivate ? PrivateMappedError(error.code()) : VXCORE_ERR_IO;
+    return error_ =
+               access_ == FileAccess::kPrivate ? PrivateMappedError(error.code()) : VXCORE_ERR_IO;
   } catch (...) {
     return error_ = VXCORE_ERR_IO;
   }
@@ -1474,8 +1486,9 @@ VxCoreError AtomicFileWriter::Commit() {
 #endif
       if (!ec) {
         owns_temp_ = false;
-        return error_ = access_ == FileAccess::kPrivate ? FlushDirectory(path_.parent_path(), access_)
-                                                       : VXCORE_OK;
+        return error_ = access_ == FileAccess::kPrivate
+                            ? FlushDirectory(path_.parent_path(), access_)
+                            : VXCORE_OK;
       }
       if (ec == std::errc::not_enough_memory) {
         return error_ = VXCORE_ERR_OUT_OF_MEMORY;
@@ -1488,7 +1501,8 @@ VxCoreError AtomicFileWriter::Commit() {
   } catch (const std::bad_alloc &) {
     return error_ = VXCORE_ERR_OUT_OF_MEMORY;
   } catch (const std::filesystem::filesystem_error &error) {
-    return error_ = access_ == FileAccess::kPrivate ? PrivateMappedError(error.code()) : VXCORE_ERR_IO;
+    return error_ =
+               access_ == FileAccess::kPrivate ? PrivateMappedError(error.code()) : VXCORE_ERR_IO;
   } catch (...) {
     return error_ = VXCORE_ERR_IO;
   }
@@ -1545,7 +1559,8 @@ VxCoreError AtomicFileWriter::CommitNoReplace() {
   } catch (const std::bad_alloc &) {
     return error_ = VXCORE_ERR_OUT_OF_MEMORY;
   } catch (const std::filesystem::filesystem_error &error) {
-    return error_ = access_ == FileAccess::kPrivate ? PrivateMappedError(error.code()) : VXCORE_ERR_IO;
+    return error_ =
+               access_ == FileAccess::kPrivate ? PrivateMappedError(error.code()) : VXCORE_ERR_IO;
   } catch (...) {
     return error_ = VXCORE_ERR_IO;
   }
@@ -1574,6 +1589,47 @@ VxCoreError LoadJsonFile(const std::filesystem::path &path, nlohmann::json &out_
   } catch (...) {
     return VXCORE_ERR_IO;
   }
+}
+
+std::string NormalizePathForComparison(const std::string &clean_path) {
+#ifdef _WIN32
+  if (clean_path.empty()) {
+    return clean_path;
+  }
+  const int wlen = MultiByteToWideChar(CP_UTF8, 0, clean_path.data(),
+                                       static_cast<int>(clean_path.size()), nullptr, 0);
+  if (wlen <= 0) {
+    return clean_path;
+  }
+  std::wstring wide(static_cast<size_t>(wlen), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, 0, clean_path.data(), static_cast<int>(clean_path.size()),
+                          wide.data(), wlen) != wlen) {
+    return clean_path;
+  }
+  const int folded_len = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, wide.data(), wlen,
+                                       nullptr, 0, nullptr, nullptr, 0);
+  if (folded_len <= 0) {
+    return clean_path;
+  }
+  std::wstring folded(static_cast<size_t>(folded_len), L'\0');
+  if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, wide.data(), wlen, folded.data(),
+                    folded_len, nullptr, nullptr, 0) != folded_len) {
+    return clean_path;
+  }
+  const int utf8_len =
+      WideCharToMultiByte(CP_UTF8, 0, folded.data(), folded_len, nullptr, 0, nullptr, nullptr);
+  if (utf8_len <= 0) {
+    return clean_path;
+  }
+  std::string out(static_cast<size_t>(utf8_len), '\0');
+  if (WideCharToMultiByte(CP_UTF8, 0, folded.data(), folded_len, out.data(), utf8_len, nullptr,
+                          nullptr) != utf8_len) {
+    return clean_path;
+  }
+  return out;
+#else
+  return clean_path;
+#endif
 }
 
 }  // namespace vxcore

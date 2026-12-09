@@ -5548,6 +5548,485 @@ int test_search_files_early_stop_and_cancel() {
   return 0;
 }
 
+int test_raw_content_search_readonly_uuid_and_encrypted_parity() {
+  std::cout << "  Running test_raw_content_search_readonly_uuid_and_encrypted_parity..."
+            << std::endl;
+  const std::string root = get_test_path("test_raw_content_readonly_parity");
+  cleanup_test_dir(root);
+
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), "{\"name\":\"Raw Content Parity\"}",
+                                   VXCORE_NOTEBOOK_RAW, &notebook_id),
+            VXCORE_OK);
+
+  auto write_text = [](const std::filesystem::path &p, const char *text) {
+    std::ofstream f(p, std::ios::binary);
+    ASSERT(f.is_open());
+    f << text;
+    ASSERT(f.good());
+    return 0;
+  };
+  auto view_str = [](const VxCoreUtf8View &v) -> std::string {
+    return (v.data && v.size > 0) ? std::string(v.data, v.size) : std::string();
+  };
+
+  // 1. Indexed file with cached UUID.
+  char *indexed_id_c = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "indexed.md", &indexed_id_c), VXCORE_OK);
+  const std::string indexed_id = indexed_id_c;
+  vxcore_string_free(indexed_id_c);
+  ASSERT_EQ(write_text(std::filesystem::path(root) / "indexed.md", "findme indexed\n"), 0);
+
+  // 2. Metadata-marked encrypted file without .vne suffix.
+  char *secret_id_c = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "secret_marked.md", &secret_id_c), VXCORE_OK);
+  vxcore_string_free(secret_id_c);
+  ASSERT_EQ(write_text(std::filesystem::path(root) / "secret_marked.md", "findme secret\n"), 0);
+  ASSERT_EQ(
+      vxcore_node_update_metadata(ctx, notebook_id, "secret_marked.md", "{\"encrypted\":true}"),
+      VXCORE_OK);
+  char *enc_sub_id_c = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "enc_sub", &enc_sub_id_c), VXCORE_OK);
+  vxcore_string_free(enc_sub_id_c);
+  char *nested_secret_id_c = nullptr;
+  ASSERT_EQ(
+      vxcore_file_create(ctx, notebook_id, "enc_sub", "nested_secret.md", &nested_secret_id_c),
+      VXCORE_OK);
+  vxcore_string_free(nested_secret_id_c);
+  ASSERT_EQ(
+      write_text(std::filesystem::path(root) / "enc_sub" / "nested_secret.md", "findme nested\n"),
+      0);
+  ASSERT_EQ(vxcore_node_update_metadata(ctx, notebook_id, "enc_sub/nested_secret.md",
+                                        "{\"encrypted\":true}"),
+            VXCORE_OK);
+  char *unicode_secret_id_c = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".",
+                               "\xc3\x89"
+                               "cole.md",
+                               &unicode_secret_id_c),
+            VXCORE_OK);
+  vxcore_string_free(unicode_secret_id_c);
+  ASSERT_EQ(write_text(std::filesystem::path(root) / std::filesystem::u8path("\xc3\x89"
+                                                                             "cole.md"),
+                       "findme unicode\n"),
+            0);
+  ASSERT_EQ(vxcore_node_update_metadata(ctx, notebook_id,
+                                        "\xc3\x89"
+                                        "cole.md",
+                                        "{\"encrypted\":true}"),
+            VXCORE_OK);
+  char *sigma_secret_id_c = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "\xcf\x83.md", &sigma_secret_id_c),
+            VXCORE_OK);
+  vxcore_string_free(sigma_secret_id_c);
+  ASSERT_EQ(write_text(std::filesystem::path(root) / std::filesystem::u8path("\xcf\x83.md"),
+                       "findme sigma\n"),
+            0);
+  ASSERT_EQ(vxcore_node_update_metadata(ctx, notebook_id, "\xcf\x83.md", "{\"encrypted\":true}"),
+            VXCORE_OK);
+
+  // 3. Disk-only files (never synced to SQLite).
+  std::filesystem::create_directories(std::filesystem::path(root) / "sub");
+  ASSERT_EQ(write_text(std::filesystem::path(root) / "disk_only.md", "findme disk\n"), 0);
+  ASSERT_EQ(
+      write_text(std::filesystem::path(root) / "sub" / "explicit_target.md", "findme explicit\n"),
+      0);
+  ASSERT_EQ(write_text(std::filesystem::path(root) / "sub" / "sibling.md", "findme sibling\n"), 0);
+
+  const char *content_query = R"({"pattern":"findme","maxResults":50})";
+
+  // Blob content search: indexed.md keeps cached UUID, disk_only.md stays id-less, secret skipped.
+  VxCoreContentSearchResult *blob = nullptr;
+  ASSERT_EQ(vxcore_search_content_typed(ctx, notebook_id, content_query, nullptr, &blob),
+            VXCORE_OK);
+  ASSERT_NOT_NULL(blob);
+  const VxCoreContentSearchView *blob_view = vxcore_content_search_result_view(blob);
+  ASSERT_EQ(blob_view->encrypted_skipped_count, static_cast<size_t>(4));
+  ASSERT_EQ(blob_view->file_count, static_cast<size_t>(4));
+  bool saw_indexed = false;
+  bool saw_disk_only = false;
+  for (size_t i = 0; i < blob_view->file_count; ++i) {
+    const std::string p = view_str(blob_view->files[i].path);
+    const std::string id = view_str(blob_view->files[i].id);
+    ASSERT(p != "secret_marked.md" && p != "enc_sub/nested_secret.md" &&
+           p != "\xc3\x89"
+                "cole.md" &&
+           p != "\xcf\x83.md");
+    if (p == "indexed.md") {
+      saw_indexed = true;
+      ASSERT_EQ(id, indexed_id);
+    } else if (p == "disk_only.md") {
+      saw_disk_only = true;
+      ASSERT(id.empty());
+    }
+  }
+  ASSERT(saw_indexed);
+  ASSERT(saw_disk_only);
+  vxcore_content_search_result_free(blob);
+  blob = nullptr;
+
+  // Streaming content search with batch_size=1: same UUID preservation and encrypted skip count.
+  struct StreamAccum {
+    std::mutex mu;
+    std::map<std::string, std::string> ids_by_path;
+    size_t encrypted_skipped = 0;
+  } accum;
+  auto batch_cb = [](int batch_index, int /*total*/, const VxCoreContentSearchView *view,
+                     void *ud) {
+    auto *a = static_cast<StreamAccum *>(ud);
+    std::lock_guard<std::mutex> lock(a->mu);
+    if (batch_index == 0) {
+      a->encrypted_skipped = view->encrypted_skipped_count;
+    }
+    for (size_t i = 0; i < view->file_count; ++i) {
+      const auto &f = view->files[i];
+      std::string p = (f.path.data && f.path.size > 0) ? std::string(f.path.data, f.path.size) : "";
+      std::string id = (f.id.data && f.id.size > 0) ? std::string(f.id.data, f.id.size) : "";
+      a->ids_by_path[p] = id;
+    }
+  };
+  ASSERT_EQ(vxcore_search_content_streaming_typed(ctx, notebook_id, content_query, nullptr, 1,
+                                                  batch_cb, &accum, nullptr),
+            VXCORE_OK);
+  ASSERT_EQ(accum.encrypted_skipped, static_cast<size_t>(4));
+  ASSERT_EQ(accum.ids_by_path.size(), static_cast<size_t>(4));
+  ASSERT_EQ(accum.ids_by_path["indexed.md"], indexed_id);
+  ASSERT(accum.ids_by_path["disk_only.md"].empty());
+  ASSERT(accum.ids_by_path.find("secret_marked.md") == accum.ids_by_path.end());
+  ASSERT(accum.ids_by_path.find("enc_sub/nested_secret.md") == accum.ids_by_path.end());
+  ASSERT(accum.ids_by_path.find("\xc3\x89"
+                                "cole.md") == accum.ids_by_path.end());
+  ASSERT(accum.ids_by_path.find("\xcf\x83.md") == accum.ids_by_path.end());
+
+#ifdef _WIN32
+  // Windows case-insensitive path aliases must still hit the encrypted-marker set in both
+  // blob and streaming content search (explicit files and folder-scoped queries).
+  const std::string upper_explicit =
+      std::string(R"({"files":["SECRET_MARKED.md","ENC_SUB/NESTED_SECRET.md",")") +
+      "\xc3\xa9"
+      "cole.md" +
+      R"(",")" + "\xce\xa3.md" + R"("]})";
+  ASSERT_EQ(
+      vxcore_search_content_typed(ctx, notebook_id, content_query, upper_explicit.c_str(), &blob),
+      VXCORE_OK);
+  ASSERT_NOT_NULL(blob);
+  ASSERT_EQ(vxcore_content_search_result_view(blob)->file_count, static_cast<size_t>(0));
+  ASSERT_EQ(vxcore_content_search_result_view(blob)->encrypted_skipped_count,
+            static_cast<size_t>(4));
+  vxcore_content_search_result_free(blob);
+  blob = nullptr;
+
+  StreamAccum alias_accum;
+  ASSERT_EQ(
+      vxcore_search_content_streaming_typed(ctx, notebook_id, content_query, upper_explicit.c_str(),
+                                            1, batch_cb, &alias_accum, nullptr),
+      VXCORE_OK);
+  ASSERT_EQ(alias_accum.ids_by_path.size(), static_cast<size_t>(0));
+  ASSERT_EQ(alias_accum.encrypted_skipped, static_cast<size_t>(4));
+
+  const char *upper_scope_query =
+      R"({"pattern":"findme","maxResults":50,"scope":{"folderPath":"ENC_SUB"}})";
+  ASSERT_EQ(vxcore_search_content_typed(ctx, notebook_id, upper_scope_query, nullptr, &blob),
+            VXCORE_OK);
+  ASSERT_NOT_NULL(blob);
+  ASSERT_EQ(vxcore_content_search_result_view(blob)->file_count, static_cast<size_t>(0));
+  ASSERT_EQ(vxcore_content_search_result_view(blob)->encrypted_skipped_count,
+            static_cast<size_t>(1));
+  vxcore_content_search_result_free(blob);
+  blob = nullptr;
+
+  StreamAccum scope_accum;
+  ASSERT_EQ(vxcore_search_content_streaming_typed(ctx, notebook_id, upper_scope_query, nullptr, 1,
+                                                  batch_cb, &scope_accum, nullptr),
+            VXCORE_OK);
+  ASSERT_EQ(scope_accum.ids_by_path.size(), static_cast<size_t>(0));
+  ASSERT_EQ(scope_accum.encrypted_skipped, static_cast<size_t>(1));
+#endif
+
+  // Explicit disk-only input file must NOT sync SQLite for the target or its sibling.
+  const char *explicit_input = R"({"files":["sub/explicit_target.md"]})";
+  ASSERT_EQ(vxcore_search_content_typed(ctx, notebook_id, content_query, explicit_input, &blob),
+            VXCORE_OK);
+  ASSERT_NOT_NULL(blob);
+  const VxCoreContentSearchView *exp_view = vxcore_content_search_result_view(blob);
+  ASSERT_EQ(exp_view->file_count, static_cast<size_t>(1));
+  ASSERT_EQ(view_str(exp_view->files[0].path), std::string("sub/explicit_target.md"));
+  ASSERT(view_str(exp_view->files[0].id).empty());
+  vxcore_content_search_result_free(blob);
+
+  // Confirm neither explicit_target.md nor sibling.md gained a SQLite UUID.
+  VxCoreFileSearchResult *file_check = nullptr;
+  ASSERT_EQ(
+      vxcore_search_files_ex_typed(
+          ctx, notebook_id,
+          R"({"pattern":"","includeFiles":true,"includeFolders":false,"scope":{"folderPath":"sub"}})",
+          nullptr, nullptr, nullptr, &file_check),
+      VXCORE_OK);
+  const VxCoreFileSearchView *fc_view = vxcore_file_search_result_view(file_check);
+  ASSERT_EQ(fc_view->file_count, static_cast<size_t>(2));
+  for (size_t i = 0; i < fc_view->file_count; ++i) {
+    ASSERT(view_str(fc_view->files[i].id).empty());
+  }
+  vxcore_file_search_result_free(file_check);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
+  std::cout << "  \xe2\x9c\x93 test_raw_content_search_readonly_uuid_and_encrypted_parity passed"
+            << std::endl;
+  return 0;
+}
+
+int test_raw_search_ignored_bfs_and_cache() {
+  std::cout << "  Running test_raw_search_ignored_bfs_and_cache..." << std::endl;
+  const std::string root = get_test_path("test_raw_search_ignored_bfs_cache");
+  cleanup_test_dir(root);
+
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(),
+                                   "{\"name\":\"Raw Opt\",\"ignored\":[\"ignored_dir\",\"*.bak\"]}",
+                                   VXCORE_NOTEBOOK_RAW, &notebook_id),
+            VXCORE_OK);
+
+  auto write_text = [](const std::filesystem::path &p, const char *text) {
+    FILE *f = std::fopen(p.string().c_str(), "wb");
+    ASSERT_NOT_NULL(f);
+    std::fputs(text, f);
+    std::fclose(f);
+    return 0;
+  };
+  auto view_str = [](const VxCoreUtf8View &v) -> std::string {
+    return (v.data && v.size > 0) ? std::string(v.data, v.size) : std::string();
+  };
+
+  std::filesystem::create_directories(std::filesystem::path(root) / "ignored_dir");
+  std::filesystem::create_directories(std::filesystem::path(root) / "a_dir" / "d1" / "d2");
+  std::filesystem::create_directories(std::filesystem::path(root) / "z_dir");
+  ASSERT_EQ(write_text(std::filesystem::path(root) / "ignored_dir" / "skip.md", "tok\n"), 0);
+  ASSERT_EQ(write_text(std::filesystem::path(root) / "backup.bak", "tok\n"), 0);
+  ASSERT_EQ(write_text(std::filesystem::path(root) / "a_dir" / "d1" / "d2" / "deep.md", "tok\n"),
+            0);
+  ASSERT_EQ(write_text(std::filesystem::path(root) / "z_dir" / "shallow.md", "tok\n"), 0);
+
+  // 1. config.ignored prunes ignored_dir and *.bak from both SearchFiles and SearchContent.
+  VxCoreFileSearchResult *files_res = nullptr;
+  ASSERT_EQ(
+      vxcore_search_files_ex_typed(
+          ctx, notebook_id,
+          R"({"pattern":"","includeFiles":true,"includeFolders":true,"matchTarget":"name","maxResults":50})",
+          nullptr, nullptr, nullptr, &files_res),
+      VXCORE_OK);
+  const VxCoreFileSearchView *fv = vxcore_file_search_result_view(files_res);
+  for (size_t i = 0; i < fv->file_count; ++i) {
+    const std::string p = view_str(fv->files[i].path);
+    ASSERT(p.find("ignored_dir") == std::string::npos);
+    ASSERT(p.find("backup.bak") == std::string::npos);
+  }
+  vxcore_file_search_result_free(files_res);
+  files_res = nullptr;
+
+  // Content search also respects config.ignored.
+  VxCoreContentSearchResult *content_res = nullptr;
+  ASSERT_EQ(vxcore_search_content_typed(ctx, notebook_id, R"({"pattern":"tok","maxResults":50})",
+                                        nullptr, &content_res),
+            VXCORE_OK);
+  ASSERT_NOT_NULL(content_res);
+  const VxCoreContentSearchView *cv = vxcore_content_search_result_view(content_res);
+  ASSERT_EQ(cv->file_count, static_cast<size_t>(2));
+  for (size_t i = 0; i < cv->file_count; ++i) {
+    const std::string p = view_str(cv->files[i].path);
+    ASSERT(p.find("ignored_dir") == std::string::npos);
+    ASSERT(p.find("backup.bak") == std::string::npos);
+  }
+  vxcore_content_search_result_free(content_res);
+  content_res = nullptr;
+
+  // Ordinary folder listing agrees with search on config.ignored.
+  VxCoreFolderListing *root_listing = nullptr;
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, ".", &root_listing), VXCORE_OK);
+  const auto *rv = vxcore_folder_listing_view(root_listing);
+  for (size_t i = 0; i < rv->folder_count; ++i) {
+    ASSERT(view_str(rv->folders[i].name) != "ignored_dir");
+  }
+  for (size_t i = 0; i < rv->file_count; ++i) {
+    ASSERT(view_str(rv->files[i].name) != "backup.bak");
+  }
+  vxcore_folder_listing_free(root_listing);
+
+  // 2. BFS early-stop: shallow z_dir/shallow.md (depth 1) beats a_dir/d1/d2/deep.md (depth 3).
+  ASSERT_EQ(
+      vxcore_search_files_ex_typed(
+          ctx, notebook_id,
+          R"({"pattern":".md","includeFiles":true,"includeFolders":false,"matchTarget":"name","maxResults":1})",
+          nullptr, nullptr, nullptr, &files_res),
+      VXCORE_OK);
+  ASSERT_EQ(vxcore_file_search_result_view(files_res)->file_count, static_cast<size_t>(1));
+  ASSERT_EQ(view_str(vxcore_file_search_result_view(files_res)->files[0].path),
+            std::string("z_dir/shallow.md"));
+  vxcore_file_search_result_free(files_res);
+  files_res = nullptr;
+
+  // 3. Cache invalidation on CreateFile / DeleteFile + dateFilter on warmed cache.
+  char *created_id = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "z_dir", "created_via_api.md", &created_id),
+            VXCORE_OK);
+  vxcore_string_free(created_id);
+
+  ASSERT_EQ(
+      vxcore_search_files_ex_typed(
+          ctx, notebook_id,
+          R"({"pattern":"created_via_api","includeFiles":true,"includeFolders":false,"matchTarget":"name","maxResults":10})",
+          nullptr, nullptr, nullptr, &files_res),
+      VXCORE_OK);
+  ASSERT_EQ(vxcore_file_search_result_view(files_res)->file_count, static_cast<size_t>(1));
+  vxcore_file_search_result_free(files_res);
+  files_res = nullptr;
+
+  ASSERT_EQ(vxcore_node_delete(ctx, notebook_id, "z_dir/created_via_api.md"), VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_search_files_ex_typed(
+          ctx, notebook_id,
+          R"({"pattern":"created_via_api","includeFiles":true,"includeFolders":false,"matchTarget":"name","maxResults":10})",
+          nullptr, nullptr, nullptr, &files_res),
+      VXCORE_OK);
+  ASSERT_EQ(vxcore_file_search_result_view(files_res)->file_count, static_cast<size_t>(0));
+  vxcore_file_search_result_free(files_res);
+  files_res = nullptr;
+
+  // Date filter on warmed cache still populates fresh timestamps.
+  ASSERT_EQ(
+      vxcore_search_files_ex_typed(
+          ctx, notebook_id,
+          R"({"pattern":"shallow","includeFiles":true,"includeFolders":false,"maxResults":10,"scope":{"dateFilter":{"field":"modified","from":1,"to":4102444800000}}})",
+          nullptr, nullptr, nullptr, &files_res),
+      VXCORE_OK);
+  ASSERT_EQ(vxcore_file_search_result_view(files_res)->file_count, static_cast<size_t>(1));
+  vxcore_file_search_result_free(files_res);
+  files_res = nullptr;
+
+  // Updating config.ignored immediately invalidates the warmed search cache.
+  ASSERT_EQ(vxcore_notebook_update_config(ctx, notebook_id,
+                                          "{\"name\":\"Raw Opt\",\"ignored\":[\"*.bak\"]}"),
+            VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_search_files_ex_typed(
+          ctx, notebook_id,
+          R"({"pattern":"skip","includeFiles":true,"includeFolders":false,"matchTarget":"name","maxResults":10})",
+          nullptr, nullptr, nullptr, &files_res),
+      VXCORE_OK);
+  ASSERT_EQ(vxcore_file_search_result_view(files_res)->file_count, static_cast<size_t>(1));
+  ASSERT_EQ(view_str(vxcore_file_search_result_view(files_res)->files[0].path),
+            std::string("ignored_dir/skip.md"));
+  vxcore_file_search_result_free(files_res);
+  files_res = nullptr;
+
+  // Ignore -> list -> unignore preserves SQLite UUIDs and encrypted markers for existing entries.
+  char *keep_file_id_c = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "keep_meta.md", &keep_file_id_c), VXCORE_OK);
+  const std::string keep_file_id = keep_file_id_c;
+  vxcore_string_free(keep_file_id_c);
+  ASSERT_EQ(write_text(std::filesystem::path(root) / "keep_meta.md", "secret_token\n"), 0);
+  ASSERT_EQ(vxcore_node_update_metadata(ctx, notebook_id, "keep_meta.md", "{\"encrypted\":true}"),
+            VXCORE_OK);
+
+  char *keep_dir_id_c = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "keep_dir", &keep_dir_id_c), VXCORE_OK);
+  vxcore_string_free(keep_dir_id_c);
+  char *keep_sub_id_c = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "keep_dir", "child.md", &keep_sub_id_c),
+            VXCORE_OK);
+  const std::string keep_sub_id = keep_sub_id_c;
+  vxcore_string_free(keep_sub_id_c);
+  ASSERT_EQ(write_text(std::filesystem::path(root) / "keep_dir" / "child.md", "secret_token\n"), 0);
+  ASSERT_EQ(
+      vxcore_node_update_metadata(ctx, notebook_id, "keep_dir/child.md", "{\"encrypted\":true}"),
+      VXCORE_OK);
+
+  ASSERT_EQ(vxcore_notebook_update_config(
+                ctx, notebook_id,
+                "{\"name\":\"Raw Opt\",\"ignored\":[\"*.bak\",\"keep_meta.md\",\"keep_dir\"]}"),
+            VXCORE_OK);
+  VxCoreFolderListing *ignored_listing = nullptr;
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, ".", &ignored_listing), VXCORE_OK);
+  for (size_t i = 0; i < vxcore_folder_listing_view(ignored_listing)->file_count; ++i) {
+    ASSERT(view_str(vxcore_folder_listing_view(ignored_listing)->files[i].name) != "keep_meta.md");
+  }
+  for (size_t i = 0; i < vxcore_folder_listing_view(ignored_listing)->folder_count; ++i) {
+    ASSERT(view_str(vxcore_folder_listing_view(ignored_listing)->folders[i].name) != "keep_dir");
+  }
+  vxcore_folder_listing_free(ignored_listing);
+
+  // Unignore and confirm UUIDs and encrypted markers survived.
+  ASSERT_EQ(vxcore_notebook_update_config(ctx, notebook_id,
+                                          "{\"name\":\"Raw Opt\",\"ignored\":[\"*.bak\"]}"),
+            VXCORE_OK);
+  VxCoreFolderListing *restored_root = nullptr;
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, ".", &restored_root), VXCORE_OK);
+  bool found_keep_file = false;
+  for (size_t i = 0; i < vxcore_folder_listing_view(restored_root)->file_count; ++i) {
+    if (view_str(vxcore_folder_listing_view(restored_root)->files[i].name) == "keep_meta.md") {
+      found_keep_file = true;
+      ASSERT_EQ(view_str(vxcore_folder_listing_view(restored_root)->files[i].id), keep_file_id);
+    }
+  }
+  ASSERT(found_keep_file);
+  vxcore_folder_listing_free(restored_root);
+
+  VxCoreFolderListing *restored_sub = nullptr;
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, "keep_dir", &restored_sub),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_folder_listing_view(restored_sub)->file_count, static_cast<size_t>(1));
+  ASSERT_EQ(view_str(vxcore_folder_listing_view(restored_sub)->files[0].id), keep_sub_id);
+  vxcore_folder_listing_free(restored_sub);
+
+  ASSERT_EQ(
+      vxcore_search_content_typed(ctx, notebook_id, R"({"pattern":"secret_token","maxResults":50})",
+                                  nullptr, &content_res),
+      VXCORE_OK);
+  ASSERT_EQ(vxcore_content_search_result_view(content_res)->file_count, static_cast<size_t>(0));
+  ASSERT_EQ(vxcore_content_search_result_view(content_res)->encrypted_skipped_count,
+            static_cast<size_t>(2));
+  vxcore_content_search_result_free(content_res);
+  content_res = nullptr;
+
+  // 4. No-op SyncFolderFromFilesystem preserves UUIDs, and same-count rename on disk still syncs.
+  VxCoreFolderListing *listing1 = nullptr;
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, "z_dir", &listing1), VXCORE_OK);
+  const auto *v1 = vxcore_folder_listing_view(listing1);
+  ASSERT_EQ(v1->file_count, static_cast<size_t>(1));
+  const std::string uuid1 = view_str(v1->files[0].id);
+  ASSERT(!uuid1.empty());
+  vxcore_folder_listing_free(listing1);
+
+  VxCoreFolderListing *listing2 = nullptr;
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, "z_dir", &listing2), VXCORE_OK);
+  const auto *v2 = vxcore_folder_listing_view(listing2);
+  ASSERT_EQ(v2->file_count, static_cast<size_t>(1));
+  ASSERT_EQ(view_str(v2->files[0].id), uuid1);
+  vxcore_folder_listing_free(listing2);
+
+  std::filesystem::rename(std::filesystem::path(root) / "z_dir" / "shallow.md",
+                          std::filesystem::path(root) / "z_dir" / "renamed.md");
+  VxCoreFolderListing *listing3 = nullptr;
+  ASSERT_EQ(vxcore_folder_list_children_typed(ctx, notebook_id, "z_dir", &listing3), VXCORE_OK);
+  const auto *v3 = vxcore_folder_listing_view(listing3);
+  ASSERT_EQ(v3->file_count, static_cast<size_t>(1));
+  ASSERT_EQ(view_str(v3->files[0].name), std::string("renamed.md"));
+  vxcore_folder_listing_free(listing3);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
+  std::cout << "  \xe2\x9c\x93 test_raw_search_ignored_bfs_and_cache passed" << std::endl;
+  return 0;
+}
+
 int main() {
   vxcore_set_test_mode(1);
   vxcore_clear_test_directory();
@@ -5634,6 +6113,8 @@ int main() {
   RUN_TEST(test_content_search_regex_multibyte_columns);
   RUN_TEST(test_raw_search_files_readonly_metadata_and_date_filter);
   RUN_TEST(test_search_files_early_stop_and_cancel);
+  RUN_TEST(test_raw_content_search_readonly_uuid_and_encrypted_parity);
+  RUN_TEST(test_raw_search_ignored_bfs_and_cache);
 
   std::cout << "All search tests passed!" << std::endl;
   return 0;
