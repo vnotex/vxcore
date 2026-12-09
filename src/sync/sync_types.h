@@ -85,6 +85,9 @@ struct SyncConfig {
   SyncCloneLimits clone_limits;
   // Runtime-only admission from prepared lifecycle; legacy clone keeps default body IO.
   bool private_clone = false;
+  // Runtime-only, one-shot opt-in: take over a non-empty WebDAV collection that
+  // has no VNote identity. Never serialized to the notebook config.
+  bool takeover_remote_content = false;
 
   static VXCORE_API SyncConfig FromJson(const nlohmann::json &json);
   VXCORE_API nlohmann::json ToJson() const;

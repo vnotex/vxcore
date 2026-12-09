@@ -27,6 +27,9 @@ SyncConfig SyncConfig::FromJson(const nlohmann::json &json) {
     config.backend_options = json[kJsonKeyBackendOptions];
   if (json.contains(kJsonKeyAutoCommitMerges) && json[kJsonKeyAutoCommitMerges].is_boolean())
     config.auto_commit_merges = json[kJsonKeyAutoCommitMerges].get<bool>();
+  if (json.contains(kJsonKeyTakeoverRemoteContent) &&
+      json[kJsonKeyTakeoverRemoteContent].is_boolean())
+    config.takeover_remote_content = json[kJsonKeyTakeoverRemoteContent].get<bool>();
   return config;
 }
 

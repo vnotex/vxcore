@@ -350,6 +350,53 @@ struct WebDavSyncBackend::Impl {
     it->second = std::move(actual);
   }
 
+  // A non-empty collection without vx_notebook/config.json is only adoptable
+  // when the caller explicitly opted in and there is no trace of a previous
+  // VNote setup. Return an empty string when takeover is safe, otherwise a
+  // message that tells the user what to do instead.
+  std::string TakeoverRejection(const std::vector<WebDavResource> &resources,
+                                const State &baseline) const {
+    if (!config.takeover_remote_content)
+      return "WebDAV collection is not empty and is not managed by VNote. Use an empty "
+             "collection, open an existing VNote notebook, or opt in to taking over the "
+             "existing remote content.";
+    if (!baseline.entries.empty())
+      return "WebDAV takeover requires a notebook without an existing sync baseline.";
+    for (const auto &r : resources) {
+      if (r.path.empty()) continue;
+      if (IsScratch(r.path))
+        return "WebDAV collection contains leftover synchronization scratch files; takeover "
+               "was refused.";
+      if (r.path == "vx_notebook" || r.path.rfind("vx_notebook/", 0) == 0)
+        return "WebDAV collection contains VNote metadata without a valid "
+               "vx_notebook/config.json; takeover was refused.";
+      const auto slash = r.path.rfind('/');
+      const auto name = slash == std::string::npos ? r.path : r.path.substr(slash + 1);
+      if (name == "state.json" || name == "pending.json" || name == "retirement.json")
+        return "WebDAV collection contains VNote sync state; takeover was refused.";
+    }
+    return {};
+  }
+
+  void RejectWithMessage(const std::string &message) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      last_error = message;
+    }
+    throw Failure{VXCORE_ERR_INVALID_STATE};
+  }
+
+  // During takeover only VNote's own metadata may pre-exist locally. Any
+  // other local payload would make the download direction ambiguous.
+  bool LocalRootHasOnlyMetadata(const fs::path &root) const {
+    for (fs::recursive_directory_iterator it(root), end; it != end; ++it) {
+      const auto relative = PathToGenericUtf8(it->path().lexically_relative(root));
+      if (relative == "vx_notebook" || relative.rfind("vx_notebook/", 0) == 0) continue;
+      return false;
+    }
+    return true;
+  }
+
   bool VerifyIdentity(WebDavTransport &transport, bool allow_empty, const State &baseline,
                       State &storage, std::optional<uint64_t> max_bytes = std::nullopt) {
     std::vector<WebDavResource> resources;
@@ -377,8 +424,21 @@ struct WebDavSyncBackend::Impl {
         if (!r.path.empty() && !IsScratch(r.path) &&
             !(r.path == "vx_notebook" && r.kind == WebDavResourceKind::kCollection))
           own_parent_only = false;
-      Require(allow_empty && baseline.entries.empty() && (!ordinary || own_parent_only));
-      return true;
+      // Check takeover safety before the empty fast path: a collection that
+      // only holds leftover scratch files or partial VNote metadata is not a
+      // valid import source even though it has no ordinary resources.
+      if (config.takeover_remote_content && baseline.entries.empty()) {
+        const auto rejection = TakeoverRejection(resources, baseline);
+        if (!rejection.empty()) RejectWithMessage(rejection);
+      }
+      if (allow_empty && baseline.entries.empty() && (!ordinary || own_parent_only))
+        return true;
+      if (allow_empty) {
+        const auto rejection = TakeoverRejection(resources, baseline);
+        if (rejection.empty()) return true;
+        RejectWithMessage(rejection);
+      }
+      throw Failure{VXCORE_ERR_INVALID_STATE};
     }
     auto downloaded = Download(transport, *identity, storage, max_bytes);
     storage.RemoveSnapshot(downloaded.snapshot);
@@ -541,6 +601,9 @@ struct WebDavSyncBackend::Impl {
       fs::path config_file;
       Check(WebDavTransport::ResolveLocalPath(root_path, kConfigPath, config_file));
       const auto notebook = NotebookJson(config_file);
+      if (config.takeover_remote_content && !LocalRootHasOnlyMetadata(root_path))
+        RejectWithMessage("WebDAV takeover requires an empty local notebook root; move your "
+                          "local notes away before importing the remote collection.");
       std::string username;
       step = "initializing the HTTP transport";
       transport = Session(username, true);
@@ -589,6 +652,9 @@ struct WebDavSyncBackend::Impl {
     Require(!prepared && !exchanged, VXCORE_ERR_SYNC_IN_PROGRESS);
     std::string notebook_id;
     const auto path = CandidateRoot(root, cfg, operation_id, notebook_id);
+    if (cfg.takeover_remote_content && !LocalRootHasOnlyMetadata(path))
+      RejectWithMessage("WebDAV takeover requires an empty local notebook root; move your "
+                        "local notes away before importing the remote collection.");
     fs::path parent;
     Check(WebDavTransport::ResolveLocalPath(
         path, std::string(kPrivatePath) + "/credential-validation", parent, FileAccess::kPrivate));
