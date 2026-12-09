@@ -57,10 +57,14 @@ struct SyncConflictInfo {
 struct SyncTlsPolicy {
   VxCoreSyncTlsVerifier verifier = nullptr;
   void *userdata = nullptr;
+  // Explicit, insecure opt-in: skip peer/hostname verification and certificate
+  // revocation checks. WebDAV only; never enabled by default.
+  bool ignore_errors = false;
 };
 
 // Zero fields preserve the desktop backend defaults. Prepared clone supplies
-// every bound; neither this nor the trust policy is serialized by ToJson().
+// every bound; neither this nor the TLS verifier callback is serialized by
+// ToJson() (the ignore_errors opt-in is).
 struct SyncCloneLimits {
   uint64_t max_file_bytes = 0;
   uint64_t max_total_bytes = 0;
