@@ -67,6 +67,11 @@ class RawFolderManager : public FolderManager {
   VxCoreError FindFilesByTag(const std::string &tag_name, std::string &out_files_json) override;
   VxCoreError ListFolderContents(const std::string &folder_path, bool include_folders_info,
                                  FolderContents &out_contents) override;
+  VxCoreError ListFolderContentsForSearch(const std::string &folder_path, bool include_folders_info,
+                                          bool populate_timestamps, FolderContents &out_contents,
+                                          const std::function<bool()> &is_cancelled = {}) override;
+  void EnrichSearchMatch(const std::string &relative_path, bool is_folder, std::string &io_id,
+                         int64_t &io_created_utc, int64_t &io_modified_utc) override;
 
   VxCoreError SetChildrenOrder(const std::string &folder_path,
                                const std::string &ordered_json) override;
@@ -82,9 +87,8 @@ class RawFolderManager : public FolderManager {
  private:
   VxCoreError InitRootFolder();
   VxCoreError EnsureFolderAncestorChain(const std::string &folder_path);
-  VxCoreError SyncFolderFromFilesystem(const std::string &folder_path,
-                                        FolderContents &out_contents,
-                                        bool populate_fs_times = true);
+  VxCoreError SyncFolderFromFilesystem(const std::string &folder_path, FolderContents &out_contents,
+                                       bool populate_fs_times = true);
   VxCoreError ProcessCopiedRawFolderTree(const std::string &dest_abs_path,
                                          const std::string &src_rel_path,
                                          const std::string &parent_folder_id);

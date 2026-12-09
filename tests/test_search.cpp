@@ -5295,6 +5295,259 @@ int test_content_search_regex_multibyte_columns() {
   return 0;
 }
 
+int test_raw_search_files_readonly_metadata_and_date_filter() {
+  std::cout << "  Running test_raw_search_files_readonly_metadata_and_date_filter..." << std::endl;
+  const std::string root = get_test_path("test_raw_search_readonly_meta");
+  cleanup_test_dir(root);
+  const std::string outside = get_test_path("test_raw_search_outside");
+  cleanup_test_dir(outside);
+
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), "{\"name\":\"Raw Search Readonly\"}",
+                                   VXCORE_NOTEBOOK_RAW, &notebook_id),
+            VXCORE_OK);
+
+  // 1. Create one file via vxcore_file_create so it has a cached UUID in metadata.db.
+  char *indexed_id_c = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "indexed.md", &indexed_id_c), VXCORE_OK);
+  const std::string indexed_id = indexed_id_c;
+  vxcore_string_free(indexed_id_c);
+  ASSERT(!indexed_id.empty());
+
+  // 2. Create disk-only files/subfolders, a hidden dir, and (if permitted) a directory symlink.
+  std::filesystem::create_directories(std::filesystem::path(root) / "sub");
+  std::filesystem::create_directories(std::filesystem::path(root) / ".hidden_dir");
+  std::filesystem::create_directories(std::filesystem::path(outside));
+  auto write_file = [](const std::filesystem::path &p) {
+    FILE *f = std::fopen(p.string().c_str(), "wb");
+    ASSERT_NOT_NULL(f);
+    std::fputs("# note\n", f);
+    std::fclose(f);
+    return 0;
+  };
+  ASSERT_EQ(write_file(std::filesystem::path(root) / "disk_only.md"), 0);
+  ASSERT_EQ(write_file(std::filesystem::path(root) / "sub" / "nested.md"), 0);
+  ASSERT_EQ(write_file(std::filesystem::path(root) / ".hidden_dir" / "secret.md"), 0);
+  ASSERT_EQ(write_file(std::filesystem::path(outside) / "linked.md"), 0);
+
+  std::error_code sym_ec;
+  std::filesystem::create_directory_symlink(std::filesystem::path(outside),
+                                            std::filesystem::path(root) / "linked_dir", sym_ec);
+  const bool symlink_created = !sym_ec;
+
+  const char *query_json = R"({
+    "pattern": "",
+    "includeFiles": true,
+    "includeFolders": true,
+    "matchTarget": "name",
+    "maxResults": 50
+  })";
+  VxCoreFileSearchResult *typed = nullptr;
+  ASSERT_EQ(
+      vxcore_search_files_ex_typed(ctx, notebook_id, query_json, nullptr, nullptr, nullptr, &typed),
+      VXCORE_OK);
+  ASSERT_NOT_NULL(typed);
+
+  const VxCoreFileSearchView *view = vxcore_file_search_result_view(typed);
+  ASSERT_NOT_NULL(view);
+
+  bool saw_indexed = false;
+  bool saw_disk_only = false;
+  bool saw_nested = false;
+  bool saw_sub_folder = false;
+  auto view_str = [](const VxCoreUtf8View &v) -> std::string {
+    return (v.data && v.size > 0) ? std::string(v.data, v.size) : std::string();
+  };
+  for (size_t i = 0; i < view->file_count; ++i) {
+    const auto &e = view->files[i];
+    const std::string path = view_str(e.path);
+    const std::string id = view_str(e.id);
+    ASSERT(path.find(".hidden_dir") == std::string::npos);
+    ASSERT(path.find("secret.md") == std::string::npos);
+    if (symlink_created) {
+      ASSERT(path.find("linked_dir") == std::string::npos);
+      ASSERT(path.find("linked.md") == std::string::npos);
+    }
+    if (path == "indexed.md") {
+      saw_indexed = true;
+      ASSERT(!e.is_folder);
+      ASSERT_EQ(id, indexed_id);
+      ASSERT(e.modified_utc > 0);
+    } else if (path == "disk_only.md") {
+      saw_disk_only = true;
+      ASSERT(!e.is_folder);
+      // Must not mutate SQLite to fabricate an ID for disk-only files during search.
+      ASSERT(id.empty());
+      ASSERT(e.modified_utc > 0);
+    } else if (path == "sub/nested.md") {
+      saw_nested = true;
+      ASSERT(!e.is_folder);
+      ASSERT(id.empty());
+      ASSERT(e.modified_utc > 0);
+    } else if (path == "sub") {
+      saw_sub_folder = true;
+      ASSERT(e.is_folder);
+      ASSERT(e.modified_utc > 0);
+    }
+  }
+  ASSERT(saw_indexed);
+  ASSERT(saw_disk_only);
+  ASSERT(saw_nested);
+  ASSERT(saw_sub_folder);
+  vxcore_file_search_result_free(typed);
+  typed = nullptr;
+
+  // 3. Verify date filter on raw notebook still populates timestamps before filtering.
+  const char *date_match_query = R"({
+    "pattern": ".md",
+    "includeFiles": true,
+    "includeFolders": false,
+    "maxResults": 50,
+    "scope": {
+      "dateFilter": {
+        "field": "modified",
+        "from": 1,
+        "to": 4102444800000
+      }
+    }
+  })";
+  ASSERT_EQ(vxcore_search_files_ex_typed(ctx, notebook_id, date_match_query, nullptr, nullptr,
+                                         nullptr, &typed),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_file_search_result_view(typed)->file_count, static_cast<size_t>(3));
+  vxcore_file_search_result_free(typed);
+  typed = nullptr;
+
+  const char *date_miss_query = R"({
+    "pattern": ".md",
+    "includeFiles": true,
+    "includeFolders": false,
+    "maxResults": 50,
+    "scope": {
+      "dateFilter": {
+        "field": "modified",
+        "from": 4102444800000
+      }
+    }
+  })";
+  ASSERT_EQ(vxcore_search_files_ex_typed(ctx, notebook_id, date_miss_query, nullptr, nullptr,
+                                         nullptr, &typed),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_file_search_result_view(typed)->file_count, static_cast<size_t>(0));
+  vxcore_file_search_result_free(typed);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
+  cleanup_test_dir(outside);
+  std::cout << "  \xe2\x9c\x93 test_raw_search_files_readonly_metadata_and_date_filter passed"
+            << std::endl;
+  return 0;
+}
+
+int test_search_files_early_stop_and_cancel() {
+  std::cout << "  Running test_search_files_early_stop_and_cancel..." << std::endl;
+  const std::string root = get_test_path("test_search_files_early_stop_cancel");
+  cleanup_test_dir(root);
+
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), "{\"name\":\"Raw Cancel Test\"}",
+                                   VXCORE_NOTEBOOK_RAW, &notebook_id),
+            VXCORE_OK);
+
+  std::filesystem::create_directories(std::filesystem::path(root) / "a_dir");
+  std::filesystem::create_directories(std::filesystem::path(root) / "z_dir");
+  auto touch = [](const std::filesystem::path &p) {
+    FILE *f = std::fopen(p.string().c_str(), "wb");
+    ASSERT_NOT_NULL(f);
+    std::fclose(f);
+    return 0;
+  };
+  for (int i = 1; i <= 3; ++i) {
+    ASSERT_EQ(touch(std::filesystem::path(root) / "a_dir" / ("hit_" + std::to_string(i) + ".md")),
+              0);
+  }
+  for (int i = 0; i < 200; ++i) {
+    ASSERT_EQ(touch(std::filesystem::path(root) / "z_dir" / ("other_" + std::to_string(i) + ".md")),
+              0);
+  }
+
+  struct CancelCounter {
+    int calls = 0;
+    int cancel_at = -1;
+  };
+  auto cb = [](void *userdata) -> int {
+    auto *c = static_cast<CancelCounter *>(userdata);
+    ++c->calls;
+    return (c->cancel_at > 0 && c->calls >= c->cancel_at) ? 1 : 0;
+  };
+
+  // 1. Early-stop proof: maxResults=2 in a_dir must stop before walking z_dir's 200 files.
+  CancelCounter early_counter;
+  const char *early_query = R"({
+    "pattern": "hit",
+    "includeFiles": true,
+    "includeFolders": true,
+    "matchTarget": "name",
+    "maxResults": 2
+  })";
+  VxCoreFileSearchResult *typed = nullptr;
+  ASSERT_EQ(vxcore_search_files_ex_typed(ctx, notebook_id, early_query, nullptr, cb, &early_counter,
+                                         &typed),
+            VXCORE_OK);
+  ASSERT_NOT_NULL(typed);
+  ASSERT_EQ(vxcore_file_search_result_view(typed)->file_count, static_cast<size_t>(2));
+  ASSERT_EQ(vxcore_file_search_result_view(typed)->truncated, 1);
+  // Walking z_dir's 200 files alone would invoke cancel_cb > 200 times.
+  ASSERT(early_counter.calls < 50);
+  vxcore_file_search_result_free(typed);
+  typed = nullptr;
+
+  // 2. Deterministic in-flight cancellation during large-directory enumeration:
+  //    scope directly to z_dir (200 files) so cancel_cb triggers inside the every-64-entry
+  //    directory_iterator poll (call 1 = SearchFiles entry, call 2 = CollectFilesInFolder entry,
+  //    call 3 = ListFolderContentsForSearch entry, call 4 = entry 64, call 5 = entry 128).
+  CancelCounter cancel_counter;
+  cancel_counter.cancel_at = 5;
+  const char *other_query = R"({
+    "pattern": "other",
+    "includeFiles": true,
+    "includeFolders": false,
+    "matchTarget": "name",
+    "maxResults": 50,
+    "scope": {
+      "folderPath": "z_dir",
+      "recursive": false
+    }
+  })";
+  ASSERT_EQ(vxcore_search_files_ex_typed(ctx, notebook_id, other_query, nullptr, cb,
+                                         &cancel_counter, &typed),
+            VXCORE_ERR_CANCELLED);
+  ASSERT(typed == nullptr);
+  ASSERT_EQ(cancel_counter.calls, 5);
+
+  // 3. Replacement search immediately after cancellation succeeds.
+  ASSERT_EQ(vxcore_search_files_ex_typed(ctx, notebook_id, other_query, nullptr, nullptr, nullptr,
+                                         &typed),
+            VXCORE_OK);
+  ASSERT_NOT_NULL(typed);
+  ASSERT_EQ(vxcore_file_search_result_view(typed)->file_count, static_cast<size_t>(50));
+  ASSERT_EQ(vxcore_file_search_result_view(typed)->truncated, 1);
+  vxcore_file_search_result_free(typed);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
+  std::cout << "  \xe2\x9c\x93 test_search_files_early_stop_and_cancel passed" << std::endl;
+  return 0;
+}
+
 int main() {
   vxcore_set_test_mode(1);
   vxcore_clear_test_directory();
@@ -5379,6 +5632,8 @@ int main() {
   RUN_TEST(test_raw_search_content_in_subfolder);
   RUN_TEST(test_content_search_long_unicode_line_columns);
   RUN_TEST(test_content_search_regex_multibyte_columns);
+  RUN_TEST(test_raw_search_files_readonly_metadata_and_date_filter);
+  RUN_TEST(test_search_files_early_stop_and_cancel);
 
   std::cout << "All search tests passed!" << std::endl;
   return 0;

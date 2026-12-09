@@ -405,6 +405,7 @@ namespace {
 
 VxCoreError SearchFilesTyped(VxCoreContextHandle context, const char *notebook_id,
                              const char *query_json, const char *input_files_json,
+                             VxCoreCancelCallback cancel_cb, void *cancel_userdata,
                              VxCoreFileSearchResult **out_result, bool by_tags) {
   if (out_result) {
     *out_result = nullptr;
@@ -421,6 +422,9 @@ VxCoreError SearchFilesTyped(VxCoreContextHandle context, const char *notebook_i
     }
     auto manager = by_tags ? std::make_unique<vxcore::SearchManager>(notebook)
                            : CreateSearchManager(ctx, notebook, nullptr, nullptr);
+    if (!by_tags && cancel_cb) {
+      manager->SetCancelCallback(cancel_cb, cancel_userdata);
+    }
     vxcore::FileSearchResult result;
     const std::string input = input_files_json ? input_files_json : "";
     const auto err = by_tags ? manager->SearchByTags(query_json, input, result)
@@ -491,14 +495,26 @@ VXCORE_API VxCoreError vxcore_search_files_typed(VxCoreContextHandle context,
                                                  const char *notebook_id, const char *query_json,
                                                  const char *input_files_json,
                                                  VxCoreFileSearchResult **out_result) {
-  return SearchFilesTyped(context, notebook_id, query_json, input_files_json, out_result, false);
+  return SearchFilesTyped(context, notebook_id, query_json, input_files_json, nullptr, nullptr,
+                          out_result, false);
+}
+
+VXCORE_API VxCoreError vxcore_search_files_ex_typed(VxCoreContextHandle context,
+                                                    const char *notebook_id, const char *query_json,
+                                                    const char *input_files_json,
+                                                    VxCoreCancelCallback cancel_cb,
+                                                    void *cancel_userdata,
+                                                    VxCoreFileSearchResult **out_result) {
+  return SearchFilesTyped(context, notebook_id, query_json, input_files_json, cancel_cb,
+                          cancel_userdata, out_result, false);
 }
 
 VXCORE_API VxCoreError vxcore_search_by_tags_typed(VxCoreContextHandle context,
                                                    const char *notebook_id, const char *query_json,
                                                    const char *input_files_json,
                                                    VxCoreFileSearchResult **out_result) {
-  return SearchFilesTyped(context, notebook_id, query_json, input_files_json, out_result, true);
+  return SearchFilesTyped(context, notebook_id, query_json, input_files_json, nullptr, nullptr,
+                          out_result, true);
 }
 
 VXCORE_API VxCoreError vxcore_search_content_typed(VxCoreContextHandle context,

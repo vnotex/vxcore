@@ -8,6 +8,7 @@
 #include "search_file_info.h"
 #include "search_query.h"
 #include "simple_search_backend.h"
+#include "vxcore/vxcore_results.h"
 #include "vxcore/vxcore_types.h"
 
 namespace vxcore {
@@ -56,11 +57,13 @@ class SearchManager {
 
   void SetWorkQueue(WorkQueue *queue);
   void SetCancelFlag(const volatile int *flag);
+  void SetCancelCallback(VxCoreCancelCallback callback, void *userdata);
 
  private:
   std::vector<SearchFileInfo> GetAllFiles(const SearchScope &scope,
                                           const SearchInputFiles *input_files, bool include_folders,
-                                          size_t *encrypted_skipped);
+                                          size_t *encrypted_skipped,
+                                          bool lightweight_listing = false);
 
   std::vector<SearchFileInfo> FilterFilesByTagsAndDate(std::vector<SearchFileInfo> files,
                                                        const SearchScope &scope);
@@ -68,7 +71,8 @@ class SearchManager {
   std::vector<SearchFileInfo> FetchFilesToSearch(const SearchScope &scope,
                                                  const std::string &input_files_json,
                                                  bool include_folders,
-                                                 size_t *encrypted_skipped = nullptr);
+                                                 size_t *encrypted_skipped = nullptr,
+                                                 bool lightweight_listing = false);
   void FilterDefaultContentFileTypes(std::vector<SearchFileInfo> &files,
                                      const SearchScope &scope) const;
 
@@ -83,11 +87,22 @@ class SearchManager {
                                                     const std::string &tag_operator,
                                                     int max_results);
 
-  void CollectFilesInFolder(const std::string &folder_path, const SearchScope &scope,
-                            const std::vector<std::string> &lower_path_patterns,
-                            const std::vector<std::string> &lower_exclude_path_patterns,
-                            bool include_folders, std::vector<SearchFileInfo> &out_files,
-                            size_t *encrypted_skipped);
+  struct FileMatchFilter {
+    std::string lower_pattern;
+    bool include_files = true;
+    bool include_folders = true;
+    int max_results = 0;
+  };
+
+  bool IsCancelled() const;
+
+  VxCoreError CollectFilesInFolder(const std::string &folder_path, const SearchScope &scope,
+                                   const std::vector<std::string> &lower_path_patterns,
+                                   const std::vector<std::string> &lower_exclude_path_patterns,
+                                   bool include_folders, std::vector<SearchFileInfo> &out_files,
+                                   size_t *encrypted_skipped,
+                                   const FileMatchFilter *early_filter = nullptr,
+                                   bool lightweight_listing = false);
 
   bool SkipEncryptedCandidate(const std::string &path, const FileRecord &record,
                               const SearchScope &scope, size_t &encrypted_skipped) const;
@@ -104,6 +119,8 @@ class SearchManager {
   SimpleSearchBackend search_backend_;
   const FileTypesConfig *file_types_ = nullptr;
   const volatile int *cancel_flag_ = nullptr;
+  VxCoreCancelCallback cancel_cb_ = nullptr;
+  void *cancel_userdata_ = nullptr;
 };
 
 }  // namespace vxcore

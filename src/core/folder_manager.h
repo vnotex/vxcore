@@ -150,6 +150,34 @@ class FolderManager {
   virtual VxCoreError ListFolderContents(const std::string &folder_path, bool include_folders_info,
                                          FolderContents &out_contents) = 0;
 
+  // Lightweight read-only folder listing for search traversal.
+  // Defaults to ListFolderContents(); raw notebooks override this to scan the
+  // filesystem directly without mutating SQLite metadata, polling @is_cancelled
+  // between entries and returning VXCORE_ERR_CANCELLED if triggered.
+  virtual VxCoreError ListFolderContentsForSearch(const std::string &folder_path,
+                                                  bool include_folders_info,
+                                                  bool populate_timestamps,
+                                                  FolderContents &out_contents,
+                                                  const std::function<bool()> &is_cancelled = {}) {
+    (void)populate_timestamps;
+    if (is_cancelled && is_cancelled()) {
+      return VXCORE_ERR_CANCELLED;
+    }
+    return ListFolderContents(folder_path, include_folders_info, out_contents);
+  }
+
+  // Optional read-only metadata enrichment for retained search matches (e.g.
+  // filesystem timestamps and existing cached UUIDs for raw notebooks).
+  virtual void EnrichSearchMatch(const std::string &relative_path, bool is_folder,
+                                 std::string &io_id, int64_t &io_created_utc,
+                                 int64_t &io_modified_utc) {
+    (void)relative_path;
+    (void)is_folder;
+    (void)io_id;
+    (void)io_created_utc;
+    (void)io_modified_utc;
+  }
+
   // Atomically rewrite the order of a folder's children (files / subfolders)
   // in its persisted config. The submitted JSON has shape:
   //   {"folders":["<name1>", ...], "files":["<name1>", ...]}

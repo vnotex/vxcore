@@ -144,9 +144,8 @@ VxCoreError RawFolderManager::SyncFolderFromFilesystem(const std::string &folder
   const bool is_root = clean_path.empty() || clean_path == ".";
 
   // Get absolute filesystem path
-  std::string abs_path_str =
-      is_root ? notebook_->GetRootFolder()
-              : ConcatenatePaths(notebook_->GetRootFolder(), clean_path);
+  std::string abs_path_str = is_root ? notebook_->GetRootFolder()
+                                     : ConcatenatePaths(notebook_->GetRootFolder(), clean_path);
   auto abs_fs_path = PathFromUtf8(abs_path_str);
 
   if (!fs::is_directory(abs_fs_path)) {
@@ -448,10 +447,9 @@ VxCoreError RawFolderManager::CreateFolder(const std::string &parent_path,
   const auto clean_parent = GetCleanRelativePath(parent_path);
 
   // Build absolute path for the new folder
-  std::string parent_abs =
-      (clean_parent.empty() || clean_parent == ".")
-          ? notebook_->GetRootFolder()
-          : ConcatenatePaths(notebook_->GetRootFolder(), clean_parent);
+  std::string parent_abs = (clean_parent.empty() || clean_parent == ".")
+                               ? notebook_->GetRootFolder()
+                               : ConcatenatePaths(notebook_->GetRootFolder(), clean_parent);
   std::string new_abs = ConcatenatePaths(parent_abs, folder_name);
   auto new_fs_path = PathFromUtf8(new_abs);
 
@@ -747,10 +745,9 @@ VxCoreError RawFolderManager::MoveFolder(const std::string &src_path,
   }
 
   // Ensure dest parent exists on filesystem
-  std::string dest_parent_abs =
-      (clean_dest.empty() || clean_dest == ".")
-          ? notebook_->GetRootFolder()
-          : ConcatenatePaths(notebook_->GetRootFolder(), clean_dest);
+  std::string dest_parent_abs = (clean_dest.empty() || clean_dest == ".")
+                                    ? notebook_->GetRootFolder()
+                                    : ConcatenatePaths(notebook_->GetRootFolder(), clean_dest);
   if (!fs::is_directory(PathFromUtf8(dest_parent_abs))) {
     return VXCORE_ERR_NOT_FOUND;
   }
@@ -783,9 +780,9 @@ VxCoreError RawFolderManager::MoveFolder(const std::string &src_path,
   return VXCORE_OK;
 }
 
-VxCoreError RawFolderManager::ProcessCopiedRawFolderTree(
-    const std::string &dest_abs_path, const std::string &src_rel_path,
-    const std::string &parent_folder_id) {
+VxCoreError RawFolderManager::ProcessCopiedRawFolderTree(const std::string &dest_abs_path,
+                                                         const std::string &src_rel_path,
+                                                         const std::string &parent_folder_id) {
   auto *store = notebook_->GetMetadataStore();
   if (!store) {
     return VXCORE_ERR_INVALID_STATE;
@@ -832,8 +829,7 @@ VxCoreError RawFolderManager::ProcessCopiedRawFolderTree(
         std::string sub_src_rel = ConcatenatePaths(src_rel_path, entry_name);
         VxCoreError err = ProcessCopiedRawFolderTree(sub_dest_abs, sub_src_rel, new_folder_id);
         if (err != VXCORE_OK) {
-          VXCORE_LOG_WARN("ProcessCopiedRawFolderTree: failed on subfolder %s",
-                          entry_name.c_str());
+          VXCORE_LOG_WARN("ProcessCopiedRawFolderTree: failed on subfolder %s", entry_name.c_str());
           return err;
         }
       } else if (entry.is_regular_file()) {
@@ -875,8 +871,7 @@ VxCoreError RawFolderManager::ProcessCopiedRawFolderTree(
             std::string content;
             VxCoreError read_err = ReadFile(entry.path(), content);
             if (read_err == VXCORE_OK) {
-              std::string old_relative_assets =
-                  ConcatenatePaths(assets_folder_name, old_file_uuid);
+              std::string old_relative_assets = ConcatenatePaths(assets_folder_name, old_file_uuid);
               std::string new_relative_assets = ConcatenatePaths(assets_folder_name, new_file_id);
               std::string rewritten =
                   handler->RewriteAssetLinks(content, old_relative_assets, new_relative_assets);
@@ -911,8 +906,7 @@ VxCoreError RawFolderManager::ProcessCopiedRawFolderTree(
 
 VxCoreError RawFolderManager::CopyFolder(const std::string &src_path,
                                          const std::string &dest_parent_path,
-                                         const std::string &new_name,
-                                         std::string &out_folder_id) {
+                                         const std::string &new_name, std::string &out_folder_id) {
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
@@ -991,8 +985,7 @@ VxCoreError RawFolderManager::CopyFolder(const std::string &src_path,
 }
 
 VxCoreError RawFolderManager::CreateFile(const std::string &folder_path,
-                                         const std::string &file_name,
-                                         std::string &out_file_id) {
+                                         const std::string &file_name, std::string &out_file_id) {
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
@@ -1003,9 +996,9 @@ VxCoreError RawFolderManager::CreateFile(const std::string &folder_path,
 
   const auto clean_folder = GetCleanRelativePath(folder_path);
   const bool is_root = clean_folder.empty() || clean_folder == ".";
-  const std::string folder_abs =
-      is_root ? notebook_->GetRootFolder()
-              : ConcatenatePaths(notebook_->GetRootFolder(), clean_folder);
+  const std::string folder_abs = is_root
+                                     ? notebook_->GetRootFolder()
+                                     : ConcatenatePaths(notebook_->GetRootFolder(), clean_folder);
   const std::string file_abs = ConcatenatePaths(folder_abs, file_name);
   auto fs_file = PathFromUtf8(file_abs);
 
@@ -1069,9 +1062,9 @@ VxCoreError RawFolderManager::DeleteFile(const std::string &file_path) {
   VXCORE_LOG_INFO("DeleteFile: file_path=%s", clean_path.c_str());
 
   const bool is_root = folder_path.empty() || folder_path == ".";
-  const std::string folder_abs =
-      is_root ? notebook_->GetRootFolder()
-              : ConcatenatePaths(notebook_->GetRootFolder(), folder_path);
+  const std::string folder_abs = is_root
+                                     ? notebook_->GetRootFolder()
+                                     : ConcatenatePaths(notebook_->GetRootFolder(), folder_path);
   const std::string file_abs = ConcatenatePaths(folder_abs, file_name);
   auto fs_file = PathFromUtf8(file_abs);
 
@@ -1182,8 +1175,7 @@ VxCoreError RawFolderManager::TagFile(const std::string &file_path, const std::s
   return VXCORE_ERR_UNSUPPORTED;
 }
 
-VxCoreError RawFolderManager::UntagFile(const std::string &file_path,
-                                        const std::string &tag_name) {
+VxCoreError RawFolderManager::UntagFile(const std::string &file_path, const std::string &tag_name) {
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
@@ -1304,9 +1296,9 @@ VxCoreError RawFolderManager::RenameFile(const std::string &file_path,
   VXCORE_LOG_INFO("Renaming file");
 
   const bool is_root = folder_path.empty() || folder_path == ".";
-  const std::string folder_abs =
-      is_root ? notebook_->GetRootFolder()
-              : ConcatenatePaths(notebook_->GetRootFolder(), folder_path);
+  const std::string folder_abs = is_root
+                                     ? notebook_->GetRootFolder()
+                                     : ConcatenatePaths(notebook_->GetRootFolder(), folder_path);
   const std::string old_abs = ConcatenatePaths(folder_abs, old_name);
   const std::string new_abs = ConcatenatePaths(folder_abs, new_name);
   auto fs_old = PathFromUtf8(old_abs);
@@ -1364,9 +1356,9 @@ VxCoreError RawFolderManager::MoveFile(const std::string &file_path,
   VXCORE_LOG_INFO("MoveFile: src=%s, dest=%s", clean_src.c_str(), clean_dest.c_str());
 
   const bool src_is_root = src_folder.empty() || src_folder == ".";
-  const std::string src_folder_abs =
-      src_is_root ? notebook_->GetRootFolder()
-                  : ConcatenatePaths(notebook_->GetRootFolder(), src_folder);
+  const std::string src_folder_abs = src_is_root
+                                         ? notebook_->GetRootFolder()
+                                         : ConcatenatePaths(notebook_->GetRootFolder(), src_folder);
   const std::string src_abs = ConcatenatePaths(src_folder_abs, file_name);
 
   const bool dest_is_root = clean_dest.empty() || clean_dest == ".";
@@ -1412,9 +1404,10 @@ VxCoreError RawFolderManager::MoveFile(const std::string &file_path,
       // Log loudly instead so an orphaned assets dir is diagnosable.
       VxCoreError assets_err = MoveAssetsDirectory(old_assets_abs, new_assets_abs);
       if (assets_err != VXCORE_OK) {
-        VXCORE_LOG_ERROR("MoveFile: failed to move assets dir for %s (error=%d); the note was "
-                         "moved but its assets remain at %s",
-                         clean_src.c_str(), assets_err, old_assets_abs.c_str());
+        VXCORE_LOG_ERROR(
+            "MoveFile: failed to move assets dir for %s (error=%d); the note was "
+            "moved but its assets remain at %s",
+            clean_src.c_str(), assets_err, old_assets_abs.c_str());
       }
     }
   }
@@ -1433,8 +1426,8 @@ VxCoreError RawFolderManager::MoveFile(const std::string &file_path,
       std::string content;
       VxCoreError read_err = ReadFile(fs_dest, content);
       if (read_err == VXCORE_OK) {
-        auto relative_paths = handler->DiscoverRelativeLinks(
-            content, notebook_->GetConfig().assets_folder);
+        auto relative_paths =
+            handler->DiscoverRelativeLinks(content, notebook_->GetConfig().assets_folder);
         if (!relative_paths.empty()) {
           MoveRelativeLinkedFiles(relative_paths, src_folder_abs, dest_folder_abs,
                                   notebook_->GetRootFolder(), dest_abs);
@@ -1484,9 +1477,9 @@ VxCoreError RawFolderManager::CopyFile(const std::string &file_path,
                   target_name.c_str());
 
   const bool src_is_root = src_folder.empty() || src_folder == ".";
-  const std::string src_folder_abs =
-      src_is_root ? notebook_->GetRootFolder()
-                  : ConcatenatePaths(notebook_->GetRootFolder(), src_folder);
+  const std::string src_folder_abs = src_is_root
+                                         ? notebook_->GetRootFolder()
+                                         : ConcatenatePaths(notebook_->GetRootFolder(), src_folder);
   const std::string src_abs = ConcatenatePaths(src_folder_abs, file_name);
 
   const bool dest_is_root = clean_dest.empty() || clean_dest == ".";
@@ -1533,9 +1526,10 @@ VxCoreError RawFolderManager::CopyFile(const std::string &file_path,
       // links would dangle. Log so a broken copy is diagnosable.
       VxCoreError assets_err = CopyAssetsDirectory(src_assets_abs, dest_assets_abs);
       if (assets_err != VXCORE_OK) {
-        VXCORE_LOG_ERROR("CopyFile: failed to copy assets dir for %s (error=%d); the copied "
-                         "note's asset links will be broken",
-                         clean_src.c_str(), assets_err);
+        VXCORE_LOG_ERROR(
+            "CopyFile: failed to copy assets dir for %s (error=%d); the copied "
+            "note's asset links will be broken",
+            clean_src.c_str(), assets_err);
       }
     }
   }
@@ -1576,8 +1570,8 @@ VxCoreError RawFolderManager::CopyFile(const std::string &file_path,
         std::string updated_content;
         VxCoreError re_read_err = ReadFile(fs_dest, updated_content);
         if (re_read_err == VXCORE_OK) {
-          auto relative_paths = handler->DiscoverRelativeLinks(
-              updated_content, notebook_->GetConfig().assets_folder);
+          auto relative_paths =
+              handler->DiscoverRelativeLinks(updated_content, notebook_->GetConfig().assets_folder);
           if (!relative_paths.empty()) {
             CopyRelativeLinkedFiles(relative_paths, src_folder_abs, dest_folder_abs,
                                     notebook_->GetRootFolder(), src_abs);
@@ -1710,20 +1704,17 @@ VxCoreError RawFolderManager::ImportFolder(const std::string &dest_folder_path,
     return VXCORE_ERR_READ_ONLY;
   }
   VXCORE_LOG_INFO("ImportFolder: dest=%s, external=%s, suffix_allowlist=%s",
-                  dest_folder_path.c_str(), external_folder_path.c_str(),
-                  suffix_allowlist.c_str());
+                  dest_folder_path.c_str(), external_folder_path.c_str(), suffix_allowlist.c_str());
 
   fs::path external_path = PathFromUtf8(external_folder_path);
 
   // Validate external folder exists and is a directory
   if (!fs::exists(external_path)) {
-    VXCORE_LOG_ERROR("ImportFolder: External folder not found: %s",
-                     external_folder_path.c_str());
+    VXCORE_LOG_ERROR("ImportFolder: External folder not found: %s", external_folder_path.c_str());
     return VXCORE_ERR_NOT_FOUND;
   }
   if (!fs::is_directory(external_path)) {
-    VXCORE_LOG_ERROR("ImportFolder: Path is not a directory: %s",
-                     external_folder_path.c_str());
+    VXCORE_LOG_ERROR("ImportFolder: Path is not a directory: %s", external_folder_path.c_str());
     return VXCORE_ERR_INVALID_PARAM;
   }
 
@@ -1732,9 +1723,10 @@ VxCoreError RawFolderManager::ImportFolder(const std::string &dest_folder_path,
   // proceeding without a guard. See the same guard in
   // BundledFolderManager::ImportFolder.
   if (IsPathWithin(notebook_->GetRootFolder(), external_folder_path, /*on_error=*/true)) {
-    VXCORE_LOG_ERROR("ImportFolder: Cannot import folder from within notebook root "
-                     "(or containment could not be verified): %s",
-                     external_folder_path.c_str());
+    VXCORE_LOG_ERROR(
+        "ImportFolder: Cannot import folder from within notebook root "
+        "(or containment could not be verified): %s",
+        external_folder_path.c_str());
     return VXCORE_ERR_INVALID_PARAM;
   }
 
@@ -1772,9 +1764,9 @@ VxCoreError RawFolderManager::ImportFolder(const std::string &dest_folder_path,
 
   const auto clean_dest = GetCleanRelativePath(dest_folder_path);
   const bool dest_is_root = clean_dest.empty() || clean_dest == ".";
-  const std::string dest_abs =
-      dest_is_root ? notebook_->GetRootFolder()
-                   : ConcatenatePaths(notebook_->GetRootFolder(), clean_dest);
+  const std::string dest_abs = dest_is_root
+                                   ? notebook_->GetRootFolder()
+                                   : ConcatenatePaths(notebook_->GetRootFolder(), clean_dest);
 
   // Determine unique target name
   std::string original_name = PathToUtf8(external_path.filename());
@@ -1807,54 +1799,54 @@ VxCoreError RawFolderManager::ImportFolder(const std::string &dest_folder_path,
   // which is not attempted here.
   std::function<bool(const fs::path &, const fs::path &)> copy_filtered =
       [&](const fs::path &src, const fs::path &dest) -> bool {
-        fs::create_directories(dest);
-        for (const auto &entry : fs::directory_iterator(src)) {
-          const std::string entry_name = PathToUtf8(entry.path().filename());
-          // Skip hidden files/folders
-          if (entry_name.empty() || entry_name[0] == '.') {
+    fs::create_directories(dest);
+    for (const auto &entry : fs::directory_iterator(src)) {
+      const std::string entry_name = PathToUtf8(entry.path().filename());
+      // Skip hidden files/folders
+      if (entry_name.empty() || entry_name[0] == '.') {
+        continue;
+      }
+      const std::string entry_utf8 = PathToUtf8(entry.path());
+      // Primary defense: never follow symlinks/junctions/other reparse
+      // points, for files as well as directories.
+      const ReparseState reparse_state = CheckReparsePoint(entry_utf8);
+      if (reparse_state == ReparseState::kError) {
+        VXCORE_LOG_ERROR("ImportFolder: Failed to stat entry: %s", entry_utf8.c_str());
+        return false;
+      }
+      if (reparse_state == ReparseState::kYes) {
+        VXCORE_LOG_WARN("ImportFolder: Skipping symlink/junction/reparse point: %s",
+                        entry_utf8.c_str());
+        continue;
+      }
+      if (entry.is_directory()) {
+        // Defense in depth: cannot verify containment -> outside -> skip.
+        if (!IsPathWithinCanonical(canonical_source_root, entry_utf8, /*on_error=*/false)) {
+          VXCORE_LOG_WARN("ImportFolder: Skipping subdirectory outside source root: %s",
+                          entry_utf8.c_str());
+          continue;
+        }
+        if (!copy_filtered(entry.path(), dest / PathFromUtf8(entry_name))) {
+          return false;
+        }
+      } else if (entry.is_regular_file()) {
+        if (!allowed_suffixes.empty()) {
+          std::string ext = PathToUtf8(entry.path().extension());
+          if (!ext.empty() && ext[0] == '.') {
+            ext = ext.substr(1);
+          }
+          std::transform(ext.begin(), ext.end(), ext.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          if (allowed_suffixes.find(ext) == allowed_suffixes.end()) {
             continue;
-          }
-          const std::string entry_utf8 = PathToUtf8(entry.path());
-          // Primary defense: never follow symlinks/junctions/other reparse
-          // points, for files as well as directories.
-          const ReparseState reparse_state = CheckReparsePoint(entry_utf8);
-          if (reparse_state == ReparseState::kError) {
-            VXCORE_LOG_ERROR("ImportFolder: Failed to stat entry: %s", entry_utf8.c_str());
-            return false;
-          }
-          if (reparse_state == ReparseState::kYes) {
-            VXCORE_LOG_WARN("ImportFolder: Skipping symlink/junction/reparse point: %s",
-                            entry_utf8.c_str());
-            continue;
-          }
-          if (entry.is_directory()) {
-            // Defense in depth: cannot verify containment -> outside -> skip.
-            if (!IsPathWithinCanonical(canonical_source_root, entry_utf8, /*on_error=*/false)) {
-              VXCORE_LOG_WARN("ImportFolder: Skipping subdirectory outside source root: %s",
-                              entry_utf8.c_str());
-              continue;
-            }
-            if (!copy_filtered(entry.path(), dest / PathFromUtf8(entry_name))) {
-              return false;
-            }
-          } else if (entry.is_regular_file()) {
-            if (!allowed_suffixes.empty()) {
-              std::string ext = PathToUtf8(entry.path().extension());
-              if (!ext.empty() && ext[0] == '.') {
-                ext = ext.substr(1);
-              }
-              std::transform(ext.begin(), ext.end(), ext.begin(),
-                             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-              if (allowed_suffixes.find(ext) == allowed_suffixes.end()) {
-                continue;
-              }
-            }
-            fs::copy_file(entry.path(), dest / PathFromUtf8(entry_name),
-                          fs::copy_options::overwrite_existing);
           }
         }
-        return true;
-      };
+        fs::copy_file(entry.path(), dest / PathFromUtf8(entry_name),
+                      fs::copy_options::overwrite_existing);
+      }
+    }
+    return true;
+  };
 
   try {
     if (!copy_filtered(external_path, target_path)) {
@@ -1981,8 +1973,7 @@ VxCoreError RawFolderManager::ImportFolder(const std::string &dest_folder_path,
             file_record.modified_utc = ts;
             file_record.metadata = "{}";
             if (!store->CreateFile(file_record)) {
-              VXCORE_LOG_ERROR("ImportFolder: Failed to create file in DB: %s",
-                               entry_name.c_str());
+              VXCORE_LOG_ERROR("ImportFolder: Failed to create file in DB: %s", entry_name.c_str());
               return false;
             }
           }
@@ -2090,7 +2081,8 @@ VxCoreError RawFolderManager::ListFolderContents(const std::string &folder_path,
 
   auto db_folders = store->ListFolders(folder_db_id);
 
-  // Filter to only folders that exist on filesystem (SyncFolderFromFilesystem already cleaned stale)
+  // Filter to only folders that exist on filesystem (SyncFolderFromFilesystem already cleaned
+  // stale)
   for (const auto &sf : db_folders) {
     if (!include_folders_info) {
       // Name-only placeholder (critical for SearchManager traversal)
@@ -2111,6 +2103,149 @@ VxCoreError RawFolderManager::ListFolderContents(const std::string &folder_path,
   }
 
   return VXCORE_OK;
+}
+
+VxCoreError RawFolderManager::ListFolderContentsForSearch(
+    const std::string &folder_path, bool include_folders_info, bool populate_timestamps,
+    FolderContents &out_contents, const std::function<bool()> &is_cancelled) {
+  out_contents.files.clear();
+  out_contents.folders.clear();
+
+  if (is_cancelled && is_cancelled()) {
+    return VXCORE_ERR_CANCELLED;
+  }
+
+  const auto clean_path = GetCleanRelativePath(folder_path);
+  const bool is_root = clean_path.empty() || clean_path == ".";
+  const std::string abs_path_str = is_root
+                                       ? notebook_->GetRootFolder()
+                                       : ConcatenatePaths(notebook_->GetRootFolder(), clean_path);
+  const auto abs_fs_path = PathFromUtf8(abs_path_str);
+
+  std::error_code ec;
+  if (!fs::is_directory(abs_fs_path, ec) || ec) {
+    return VXCORE_ERR_NOT_FOUND;
+  }
+
+  std::vector<std::string> fs_files;
+  std::vector<std::string> fs_folders;
+  fs::directory_iterator it(abs_fs_path, fs::directory_options::skip_permission_denied, ec);
+  if (ec) {
+    VXCORE_LOG_WARN("ListFolderContentsForSearch: Failed to open directory: %s",
+                    ec.message().c_str());
+    return VXCORE_ERR_IO;
+  }
+
+  const fs::directory_iterator end;
+  size_t entry_count = 0;
+  for (; it != end; it.increment(ec)) {
+    if (is_cancelled && (++entry_count & 63U) == 0 && is_cancelled()) {
+      return VXCORE_ERR_CANCELLED;
+    }
+    if (ec) {
+      ec.clear();
+      continue;
+    }
+
+    std::string entry_name = PathToUtf8(it->path().filename());
+    if (entry_name.empty() || entry_name[0] == '.') {
+      continue;
+    }
+
+    std::error_code status_ec;
+    const auto st = it->symlink_status(status_ec);
+    if (status_ec || fs::is_symlink(st)) {
+      continue;
+    }
+
+    if (st.type() == fs::file_type::directory) {
+      if (IsReparsePoint(ConcatenatePaths(abs_path_str, entry_name), true)) {
+        continue;
+      }
+      fs_folders.push_back(std::move(entry_name));
+    } else if (st.type() == fs::file_type::regular) {
+      fs_files.push_back(std::move(entry_name));
+    }
+  }
+
+  if (is_cancelled && is_cancelled()) {
+    return VXCORE_ERR_CANCELLED;
+  }
+
+  std::sort(fs_files.begin(), fs_files.end());
+  std::sort(fs_folders.begin(), fs_folders.end());
+
+  out_contents.files.reserve(fs_files.size());
+  for (auto &file_name : fs_files) {
+    if (is_cancelled && is_cancelled()) {
+      return VXCORE_ERR_CANCELLED;
+    }
+    FileRecord fr;
+    fr.name = std::move(file_name);
+    fr.metadata = nlohmann::json::object();
+    if (populate_timestamps) {
+      GetFilesystemTimes(ConcatenatePaths(abs_path_str, fr.name), &fr.created_utc,
+                         &fr.modified_utc);
+    }
+    out_contents.files.push_back(std::move(fr));
+  }
+
+  out_contents.folders.reserve(fs_folders.size());
+  for (auto &folder_name : fs_folders) {
+    if (is_cancelled && is_cancelled()) {
+      return VXCORE_ERR_CANCELLED;
+    }
+    if (!include_folders_info || !populate_timestamps) {
+      out_contents.folders.emplace_back(std::move(folder_name));
+    } else {
+      int64_t created_ms = 0;
+      int64_t modified_ms = 0;
+      GetFilesystemTimes(ConcatenatePaths(abs_path_str, folder_name), &created_ms, &modified_ms);
+      out_contents.folders.emplace_back(std::string(), std::move(folder_name), created_ms,
+                                        modified_ms, nlohmann::json::object());
+    }
+  }
+
+  return VXCORE_OK;
+}
+
+void RawFolderManager::EnrichSearchMatch(const std::string &relative_path, bool is_folder,
+                                         std::string &io_id, int64_t &io_created_utc,
+                                         int64_t &io_modified_utc) {
+  const auto clean_path = GetCleanRelativePath(relative_path);
+  if (io_created_utc == 0 && io_modified_utc == 0) {
+    const std::string abs_path = (clean_path.empty() || clean_path == ".")
+                                     ? notebook_->GetRootFolder()
+                                     : ConcatenatePaths(notebook_->GetRootFolder(), clean_path);
+    GetFilesystemTimes(abs_path, &io_created_utc, &io_modified_utc);
+  }
+
+  if (!io_id.empty()) {
+    return;
+  }
+
+  auto *store = notebook_->GetMetadataStore();
+  if (!store || !store->IsOpen()) {
+    return;
+  }
+
+  if (!is_folder) {
+    if (auto record = store->GetFileByPath(clean_path)) {
+      io_id = std::move(record->id);
+    }
+    return;
+  }
+
+  std::string root_id;
+  for (const auto &f : store->ListFolders("")) {
+    if (f.name == ".") {
+      root_id = f.id;
+      break;
+    }
+  }
+  if (!root_id.empty()) {
+    io_id = FindFolderIdByPath(store, root_id, clean_path);
+  }
 }
 
 VxCoreError RawFolderManager::ListExternalNodes(const std::string &folder_path,

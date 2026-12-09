@@ -150,9 +150,9 @@ typedef struct {
   size_t destination_start, destination_end;  // SIZE_MAX if no editable destination span.
   int32_t line_number;                        // 0 if not line-based.
   uint8_t is_image, is_reference;
-  const char *node_id;                        // NULL/0 if not node-based.
+  const char *node_id;  // NULL/0 if not node-based.
   size_t node_id_size;
-  const char *context;                        // NULL/0 if derived from text lines.
+  const char *context;  // NULL/0 if derived from text lines.
   size_t context_size;
 } VxCoreNoteLinkExtractedSpan;
 
@@ -248,7 +248,7 @@ VXCORE_API VxCoreError vxcore_note_links_bind_snapshot(VxCoreContextHandle conte
                                                        const char *expected_source_id,
                                                        const char *utf8, size_t size,
                                                        const char *known_bindings_json,
-                                                      VxCoreNoteLinkBindings **out_result);
+                                                       VxCoreNoteLinkBindings **out_result);
 // Synchronize a single ordinary Markdown note's metadata.links in its parent vx.json
 // and SQLite cache using targeted DB-first + single-folder lookups (never walks
 // unrelated folders). When draft_is_complete != 0, omitted URLs are treated as removed
@@ -320,6 +320,16 @@ VXCORE_API VxCoreError vxcore_search_files_typed(VxCoreContextHandle context,
                                                  const char *notebook_id, const char *query_json,
                                                  const char *input_files_json,
                                                  VxCoreFileSearchResult **out_result);
+// Return non-zero when an operation should stop cooperatively.
+// Invoked on the thread running the operation; must not throw or reenter vxcore.
+typedef int (*VxCoreCancelCallback)(void *userdata);
+
+VXCORE_API VxCoreError vxcore_search_files_ex_typed(VxCoreContextHandle context,
+                                                    const char *notebook_id, const char *query_json,
+                                                    const char *input_files_json,
+                                                    VxCoreCancelCallback cancel_cb,
+                                                    void *cancel_userdata,
+                                                    VxCoreFileSearchResult **out_result);
 VXCORE_API VxCoreError vxcore_search_by_tags_typed(VxCoreContextHandle context,
                                                    const char *notebook_id, const char *query_json,
                                                    const char *input_files_json,
