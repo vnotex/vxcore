@@ -95,8 +95,9 @@ enum class SyncHttpFailure {
 
 // Synchronous, operation-owned, non-concurrent session. Credentials/cancellation are snapshots;
 // there are no provider callbacks, scheduler, retry policy or logging. Certificate and hostname
-// verification are mandatory. A copied immutable TLS policy may replace certificate-chain trust
-// only on a supported OpenSSL build; caller pins its userdata through session destruction.
+// verification are mandatory unless the caller explicitly sets SyncTlsPolicy::ignore_errors
+// (WebDAV-only, insecure opt-in). A copied immutable TLS policy may replace certificate-chain
+// trust only on a supported OpenSSL build; caller pins its userdata through session destruction.
 // Without a policy, desktop trust and the test-mode-only custom CA seam are unchanged.
 class SyncHttpClient final {
  public:

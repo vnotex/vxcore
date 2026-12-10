@@ -347,7 +347,9 @@ int VerifyTlsPeer(X509_STORE_CTX *context, const char *host, const SyncTlsPolicy
 struct SyncHttpClient::Impl {
   explicit Impl(std::string url, const SyncCredentials &credentials, SyncCancellationPtr token,
                 SyncTlsPolicy policy)
-      : configured_url(std::move(url)), cancellation(std::move(token)), tls_policy(policy) {
+      : configured_url(std::move(url)), cancellation(std::move(token)),
+        tls_policy(policy.ignore_errors ? SyncTlsPolicy{} : policy),
+        ignore_tls_errors(policy.ignore_errors) {
     if (!credentials.extra.is_null() && !credentials.extra.is_object()) credentials_valid = false;
     if (credentials.extra.is_object()) {
       for (const auto *key : {kJsonKeyUsername, kJsonKeyPassword}) {
@@ -375,6 +377,7 @@ struct SyncHttpClient::Impl {
   sync_http::Url root;
   SyncCancellationPtr cancellation;
   const SyncTlsPolicy tls_policy;
+  const bool ignore_tls_errors;
   std::string tls_host;
   bool tls_verified = false;
   std::function<void(uint64_t, uint64_t)> progress;
@@ -711,8 +714,13 @@ struct SyncHttpClient::Impl {
       // easy_reset leaves .netrc disabled; setting even IGNORED is unsupported
       // when the production curl build compiles .netrc support out entirely.
       HTTP_SET(CURLOPT_UNRESTRICTED_AUTH, 0L);
-      HTTP_SET(CURLOPT_SSL_VERIFYPEER, 1L);
-      HTTP_SET(CURLOPT_SSL_VERIFYHOST, 2L);
+      HTTP_SET(CURLOPT_SSL_VERIFYPEER, ignore_tls_errors ? 0L : 1L);
+      HTTP_SET(CURLOPT_SSL_VERIFYHOST, ignore_tls_errors ? 0L : 2L);
+      if (ignore_tls_errors) {
+        // Schannel performs OCSP/CRL revocation checks even when peer
+        // verification is relaxed; NO_REVOKE is ignored by other SSL backends.
+        HTTP_SET(CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NO_REVOKE));
+      }
       if (tls_policy.verifier) {
 #ifdef VXCORE_SYNC_TLS_OPENSSL
         HTTP_SET(CURLOPT_SSL_CTX_FUNCTION, &Impl::ConfigureTls);

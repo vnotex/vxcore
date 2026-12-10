@@ -27,6 +27,11 @@ SyncConfig SyncConfig::FromJson(const nlohmann::json &json) {
     config.backend_options = json[kJsonKeyBackendOptions];
   if (json.contains(kJsonKeyAutoCommitMerges) && json[kJsonKeyAutoCommitMerges].is_boolean())
     config.auto_commit_merges = json[kJsonKeyAutoCommitMerges].get<bool>();
+  if (json.contains(kJsonKeyTakeoverRemoteContent) &&
+      json[kJsonKeyTakeoverRemoteContent].is_boolean())
+    config.takeover_remote_content = json[kJsonKeyTakeoverRemoteContent].get<bool>();
+  if (json.contains(kJsonKeyIgnoreTlsErrors) && json[kJsonKeyIgnoreTlsErrors].is_boolean())
+    config.tls_policy.ignore_errors = json[kJsonKeyIgnoreTlsErrors].get<bool>();
   return config;
 }
 
@@ -39,6 +44,7 @@ nlohmann::json SyncConfig::ToJson() const {
   j[kJsonKeyAutoCommitMerges] = auto_commit_merges;
   if (!backend_options.is_null() && !backend_options.empty())
     j[kJsonKeyBackendOptions] = backend_options;
+  if (tls_policy.ignore_errors) j[kJsonKeyIgnoreTlsErrors] = true;
   return j;
 }
 

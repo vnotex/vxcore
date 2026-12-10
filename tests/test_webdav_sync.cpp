@@ -3089,6 +3089,62 @@ int TestFailedProbeCleanupIsRecoverable() {
   return 0;
 }
 
+int TestTakeOverNonEmptyUnmanagedCollection() {
+  // Without opt-in, a non-empty collection without an identity is refused with
+  // an actionable message and its content is preserved.
+  Control({{"action", "reset"}});
+  PutRemote("existing.md", "already here");
+  Client refused;
+  ASSERT_EQ(refused.Attach(), VXCORE_ERR_INVALID_STATE);
+  ASSERT_TRUE(refused.backend->GetLastError().find("not managed by VNote") != std::string::npos);
+  ASSERT_EQ(*RemoteBytes("existing.md"), "already here");
+
+  // Opt-in imports the remote files into the fresh local root, publishes the
+  // notebook identity and records a baseline so the next sync is a no-op.
+  Control({{"action", "reset"}});
+  PutRemote("existing.md", "already here");
+  PutRemote("notes/second.md", "nested");
+  Client client;
+  client.config.takeover_remote_content = true;
+  ASSERT_EQ(client.Attach(), VXCORE_OK);
+  ASSERT_EQ(client.Sync(), VXCORE_OK);
+  ASSERT_EQ(client.Read("existing.md"), "already here");
+  ASSERT_EQ(client.Read("notes/second.md"), "nested");
+  ASSERT_TRUE(Inspect(kConfigPath).value("exists", false));
+  ASSERT_TRUE(CommonFile(client, "existing.md"));
+  ASSERT_TRUE(CommonFile(client, "notes/second.md"));
+  ASSERT_EQ(client.Sync(), VXCORE_OK);
+  ASSERT_EQ(client.Read("existing.md"), "already here");
+  ASSERT_EQ(*RemoteBytes("existing.md"), "already here");
+
+  // Partial VNote metadata is never adopted, even with opt-in.
+  Control({{"action", "reset"}});
+  PutRemote("vx_notebook/contents/vx.json", "{}");
+  Client partial;
+  partial.config.takeover_remote_content = true;
+  ASSERT_EQ(partial.Attach(), VXCORE_ERR_INVALID_STATE);
+  ASSERT_TRUE(partial.backend->GetLastError().find("VNote metadata") != std::string::npos);
+
+  // Leftover scratch files are rejected.
+  Control({{"action", "reset"}});
+  PutRemote(".vnote-webdav-tmp-leftover", "junk");
+  Client scratch;
+  scratch.config.takeover_remote_content = true;
+  ASSERT_EQ(scratch.Attach(), VXCORE_ERR_INVALID_STATE);
+  ASSERT_TRUE(scratch.backend->GetLastError().find("scratch") != std::string::npos);
+
+  // A local payload makes the download direction ambiguous, so refuse.
+  Control({{"action", "reset"}});
+  PutRemote("existing.md", "already here");
+  Client local;
+  local.Write("local-only.md", "local");
+  local.config.takeover_remote_content = true;
+  ASSERT_EQ(local.Attach(), VXCORE_ERR_INVALID_STATE);
+  ASSERT_TRUE(local.backend->GetLastError().find("empty local notebook root") !=
+              std::string::npos);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -3156,6 +3212,7 @@ int main(int argc, char **argv) {
         {"truncated-body", TestUnstableRemoteDownloadNeverPublishesPartialBytes},
         {"invalid-metadata", TestMetadataValidationPrecedesPublication},
         {"stale-deletion", TestIncomingDeletionChecksLocalFingerprint},
+        {"takeover", TestTakeOverNonEmptyUnmanagedCollection},
     };
     bool found = false;
     for (const auto &test : cases) {

@@ -98,6 +98,48 @@ int test_deserialize_defaults_when_gate_absent() {
   return 0;
 }
 
+int test_takeover_flag_is_runtime_only() {
+  std::cout << "  Running test_takeover_flag_is_runtime_only..." << std::endl;
+
+  vxcore::SyncConfig defaults;
+  ASSERT_FALSE(defaults.takeover_remote_content);
+
+  const nlohmann::json input = nlohmann::json::parse(
+      "{\"backend\":\"webdav\",\"remoteUrl\":\"https://example.invalid/dav/\","
+      "\"takeoverRemoteContent\":true}");
+  vxcore::SyncConfig cfg = vxcore::SyncConfig::FromJson(input);
+  ASSERT_TRUE(cfg.takeover_remote_content);
+
+  // The opt-in is a one-shot runtime admission and must never leak into the
+  // persisted notebook configuration.
+  ASSERT_FALSE(cfg.ToJson().contains("takeoverRemoteContent"));
+
+  std::cout << "  PASSED test_takeover_flag_is_runtime_only" << std::endl;
+  return 0;
+}
+
+int test_ignore_tls_errors_roundtrip() {
+  std::cout << "  Running test_ignore_tls_errors_roundtrip..." << std::endl;
+
+  vxcore::SyncConfig defaults;
+  ASSERT_FALSE(defaults.tls_policy.ignore_errors);
+
+  const nlohmann::json input = nlohmann::json::parse(
+      "{\"backend\":\"webdav\",\"remoteUrl\":\"https://example.invalid/dav/\","
+      "\"ignoreTlsErrors\":true}");
+  vxcore::SyncConfig cfg = vxcore::SyncConfig::FromJson(input);
+  ASSERT_TRUE(cfg.tls_policy.ignore_errors);
+  ASSERT_TRUE(cfg.ToJson().at("ignoreTlsErrors").get<bool>());
+
+  const nlohmann::json absent = nlohmann::json::parse("{\"backend\":\"webdav\"}");
+  vxcore::SyncConfig strict = vxcore::SyncConfig::FromJson(absent);
+  ASSERT_FALSE(strict.tls_policy.ignore_errors);
+  ASSERT_FALSE(strict.ToJson().contains("ignoreTlsErrors"));
+
+  std::cout << "  PASSED test_ignore_tls_errors_roundtrip" << std::endl;
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -106,6 +148,8 @@ int main() {
   int failed = 0;
   RUN_TEST(test_serialize_emits_bool_gate);
   RUN_TEST(test_deserialize_defaults_when_gate_absent);
+  RUN_TEST(test_takeover_flag_is_runtime_only);
+  RUN_TEST(test_ignore_tls_errors_roundtrip);
 
   if (failed > 0) {
     std::cerr << failed << " test(s) failed" << std::endl;

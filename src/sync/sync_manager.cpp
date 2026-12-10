@@ -301,10 +301,15 @@ VxCoreError SyncManager::EnableSyncImpl(const std::string &notebook_id, const Sy
     if (RegistrationBlockedLocked(notebook_id)) return VXCORE_ERR_SYNC_IN_PROGRESS;
     registrations_.emplace(notebook_id);
     registration.active = true;
+    const bool ignore_tls_errors = config.tls_policy.ignore_errors;
     config.tls_policy = tls_policy_;
+    // The notebook-scoped opt-in survives the process-wide trust policy.
+    config.tls_policy.ignore_errors = ignore_tls_errors;
     tls_policy_locked_ = true;
   }
-  if (config.tls_policy.verifier && config.backend != "webdav") return VXCORE_ERR_UNSUPPORTED;
+  if ((config.tls_policy.verifier || config.tls_policy.ignore_errors) &&
+      config.backend != "webdav")
+    return VXCORE_ERR_UNSUPPORTED;
   VxCoreError err = ValidateNotebook(notebook_id);
   if (err != VXCORE_OK) {
     return err;
@@ -517,10 +522,15 @@ VxCoreError SyncManager::CloneNotebook(const std::string &target_dir, const Sync
     if (RegistrationBlockedLocked(lease_key)) return VXCORE_ERR_SYNC_IN_PROGRESS;
     registrations_.emplace(lease_key);
     registration.active = true;
+    const bool ignore_tls_errors = config.tls_policy.ignore_errors;
     config.tls_policy = tls_policy_;
+    // The notebook-scoped opt-in survives the process-wide trust policy.
+    config.tls_policy.ignore_errors = ignore_tls_errors;
     tls_policy_locked_ = true;
   }
-  if (config.tls_policy.verifier && config.backend != "webdav") return VXCORE_ERR_UNSUPPORTED;
+  if ((config.tls_policy.verifier || config.tls_policy.ignore_errors) &&
+      config.backend != "webdav")
+    return VXCORE_ERR_UNSUPPORTED;
   VXCORE_LOG_INFO("SyncManager::CloneNotebook: target_dir=%s backend=%s cancellable=%d",
                   target_dir.c_str(), config.backend.c_str(), cancellation ? 1 : 0);
   out_notebook_id.clear();

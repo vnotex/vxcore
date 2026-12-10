@@ -20,6 +20,8 @@ namespace vxcore {
 inline constexpr const char *kJsonKeySyncEnabled = "syncEnabled";
 inline constexpr const char *kJsonKeySyncBackend = "syncBackend";
 inline constexpr const char *kJsonKeySyncRemoteUrl = "syncRemoteUrl";
+// Flat notebook-config key for the WebDAV-only TLS bypass opt-in.
+inline constexpr const char *kJsonKeySyncIgnoreTlsErrors = "syncIgnoreTlsErrors";
 
 // Boolean auto-sync gate shared by BOTH the persisted NotebookConfig and the
 // C-API SyncConfig blob. true (default) = auto-sync on dirty allowed;
@@ -33,6 +35,11 @@ inline constexpr const char *kJsonKeyRemoteUrl = "remoteUrl";
 inline constexpr const char *kJsonKeyBackendOptions = "backendOptions";
 inline constexpr const char *kJsonKeyExcludePaths = "excludePaths";
 inline constexpr const char *kJsonKeyAutoCommitMerges = "autoCommitMerges";
+// WebDAV-only, persisted opt-in to skip TLS peer/hostname and revocation checks.
+inline constexpr const char *kJsonKeyIgnoreTlsErrors = "ignoreTlsErrors";
+// Runtime-only, one-shot opt-in for WebDAV takeover of a non-empty collection
+// that has no VNote identity. Never persisted by SyncConfig::ToJson().
+inline constexpr const char *kJsonKeyTakeoverRemoteContent = "takeoverRemoteContent";
 
 // SyncCredentials JSON keys (sent as credentials_json argument
 // to vxcore_sync_enable / vxcore_sync_set_credentials).
