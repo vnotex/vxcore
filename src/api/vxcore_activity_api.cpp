@@ -71,6 +71,37 @@ VXCORE_API VxCoreError vxcore_activity_record_edit(VxCoreContextHandle context,
   }
 }
 
+VXCORE_API VxCoreError vxcore_activity_set_view_states(VxCoreContextHandle context,
+                                                       const char *notebook_id, const char *path,
+                                                       const char *states_json) {
+  if (!context || !notebook_id || !path || !states_json) return VXCORE_ERR_NULL_POINTER;
+  auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
+  try {
+    if (!ctx->activity_manager) return VXCORE_ERR_NOT_INITIALIZED;
+    return ctx->activity_manager->SetViewStates(notebook_id, path, states_json);
+  } catch (...) {
+    ctx->last_error = "Unknown error recording editor view states";
+    return VXCORE_ERR_UNKNOWN;
+  }
+}
+
+VXCORE_API VxCoreError vxcore_activity_get_view_states(VxCoreContextHandle context,
+                                                       const char *notebook_id, const char *path,
+                                                       char **out_json) {
+  if (out_json) *out_json = nullptr;
+  if (!context || !notebook_id || !path || !out_json) return VXCORE_ERR_NULL_POINTER;
+  auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
+  try {
+    if (!ctx->activity_manager) return VXCORE_ERR_NOT_INITIALIZED;
+    std::string result;
+    auto error = ctx->activity_manager->GetViewStates(notebook_id, path, result);
+    return error == VXCORE_OK ? EmitJson(result, out_json) : error;
+  } catch (...) {
+    ctx->last_error = "Unknown error querying editor view states";
+    return VXCORE_ERR_UNKNOWN;
+  }
+}
+
 VXCORE_API VxCoreError vxcore_activity_flush(VxCoreContextHandle context) {
   if (!context) {
     return VXCORE_ERR_NULL_POINTER;

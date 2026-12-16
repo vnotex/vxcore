@@ -8,6 +8,7 @@
 
 #include <ctime>
 #include <string>
+#include <thread>
 
 #include "test_utils.h"
 #include "vxcore/vxcore.h"
@@ -201,6 +202,130 @@ int test_moved_updates_file_path() {
   return 0;
 }
 
+int test_view_state_identity_and_restart() {
+  const auto root = get_test_path("activity_views");
+  cleanup_test_dir(root);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  char *nb = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Views"})",
+                                   VXCORE_NOTEBOOK_BUNDLED, &nb), VXCORE_OK);
+  char *file = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, nb, "", "first.md", &file), VXCORE_OK);
+  vxcore_string_free(file);
+  const char *edit = R"({"markdown.edit":{"version":1,"state":{"cursorLine":12}}})";
+  const char *read = R"({"markdown.read":{"version":1,"state":{"topLine":24}}})";
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, nb, "./first.md", edit), VXCORE_OK);
+  // Rename before *any* read or flush, then reuse the old name for another UUID.
+  ASSERT_EQ(vxcore_node_rename(ctx, nb, "first.md", "second.md"), VXCORE_OK);
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, nb, "first.md", read), VXCORE_ERR_NOT_FOUND);
+  ASSERT_EQ(vxcore_file_create(ctx, nb, "", "first.md", &file), VXCORE_OK);
+  vxcore_string_free(file);
+  char *json = nullptr;
+  ASSERT_EQ(vxcore_activity_get_view_states(ctx, nb, "first.md", &json), VXCORE_OK);
+  ASSERT_EQ(std::string(json), std::string("{}"));
+  vxcore_string_free(json);
+  ASSERT_EQ(vxcore_activity_get_view_states(ctx, nb, "second.md", &json), VXCORE_OK);
+  ASSERT_EQ(nlohmann::json::parse(json), nlohmann::json::parse(edit));
+  vxcore_string_free(json);
+  ASSERT_EQ(vxcore_activity_flush(ctx), VXCORE_OK);
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, nb, "second.md", read), VXCORE_OK);
+  ASSERT_EQ(vxcore_activity_get_view_states(ctx, nb, "second.md", &json), VXCORE_OK);
+  auto expected = nlohmann::json::parse(edit);
+  expected.update(nlohmann::json::parse(read));
+  ASSERT_EQ(nlohmann::json::parse(json), expected);
+  vxcore_string_free(json);
+
+  // Last capture of just one surface wins; a malformed sibling rejects the
+  // entire update. No explicit flush here: teardown must persist the batch.
+  const char *latest = R"({"markdown.read":{"version":1,"state":{"topLine":42}}})";
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, nb, "second.md", latest), VXCORE_OK);
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, nb, "second.md",
+             R"({"markdown.read":{"version":1,"state":{}},"text":{"version":0,"state":{}}})"),
+            VXCORE_ERR_INVALID_PARAM);
+  vxcore_string_free(nb);
+  vxcore_context_destroy(ctx);
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  ASSERT_EQ(vxcore_notebook_open(ctx, root.c_str(), &nb), VXCORE_OK);
+  ASSERT_EQ(vxcore_activity_get_view_states(ctx, nb, "second.md", &json), VXCORE_OK);
+  expected.update(nlohmann::json::parse(latest));
+  ASSERT_EQ(nlohmann::json::parse(json), expected);
+  vxcore_string_free(json);
+  ASSERT_EQ(vxcore_activity_get_view_states(ctx, nb, "first.md", &json), VXCORE_OK);
+  ASSERT_EQ(std::string(json), std::string("{}"));
+  vxcore_string_free(json);
+  vxcore_string_free(nb);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
+  return 0;
+}
+
+int test_view_state_path_scopes_and_guards() {
+  const auto root = get_test_path("activity_view_paths");
+  cleanup_test_dir(root);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  char *nb = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Paths"})",
+                                   VXCORE_NOTEBOOK_BUNDLED, &nb), VXCORE_OK);
+  const auto absolute = root + "/outside-index.txt";
+  write_file(absolute, "hello");
+  const char *standalone = R"({"text":{"version":1,"state":{"cursorLine":2}}})";
+  const char *unindexed = R"({"text":{"version":1,"state":{"cursorLine":5}}})";
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, "", absolute.c_str(), standalone), VXCORE_OK);
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, nb, "outside-index.txt", unindexed), VXCORE_OK);
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, nb, absolute.c_str(), standalone),
+            VXCORE_ERR_INVALID_PARAM);
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, "", "outside-index.txt", standalone),
+            VXCORE_ERR_INVALID_PARAM);
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, nb, "../escape.txt", standalone),
+            VXCORE_ERR_INVALID_PARAM);
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, "missing", "outside-index.txt", standalone),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, "", absolute.c_str(), "{"), VXCORE_ERR_JSON_PARSE);
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, "", absolute.c_str(),
+                                            R"({"text":{"version":1,"state":[]}})"),
+            VXCORE_ERR_INVALID_PARAM);
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, "", absolute.c_str(), nullptr),
+            VXCORE_ERR_NULL_POINTER);
+  write_file(root + "/blocked.VnE", "body");
+  write_file(root + "/disguised.txt", std::string("VNOTEE1\0", 8));
+  ASSERT_EQ(vxcore_activity_set_view_states(ctx, nb, "blocked.VnE", standalone),
+            VXCORE_ERR_UNSUPPORTED);
+  char *json = nullptr;
+  ASSERT_EQ(vxcore_activity_get_view_states(ctx, nb, "disguised.txt", &json), VXCORE_ERR_UNSUPPORTED);
+  ASSERT_NULL(json);
+
+  VxCoreError get_error = VXCORE_OK, set_error = VXCORE_OK, flush_error = VXCORE_OK;
+  std::thread worker([&] {
+    get_error = vxcore_activity_get_view_states(ctx, "", absolute.c_str(), &json);
+    set_error = vxcore_activity_set_view_states(ctx, "", absolute.c_str(), unindexed);
+    flush_error = vxcore_activity_flush(ctx);
+  });
+  worker.join();
+  ASSERT_EQ(get_error, VXCORE_ERR_INVALID_STATE);
+  ASSERT_EQ(set_error, VXCORE_ERR_INVALID_STATE);
+  ASSERT_EQ(flush_error, VXCORE_ERR_INVALID_STATE);
+  ASSERT_NULL(json);
+  ASSERT_EQ(vxcore_activity_flush(ctx), VXCORE_OK);
+  const auto alias = normalize_path(root) + "/unused/../"
+#ifdef _WIN32
+      "OUTSIDE-INDEX.TXT";
+#else
+      "outside-index.txt";
+#endif
+  ASSERT_EQ(vxcore_activity_get_view_states(ctx, "", alias.c_str(), &json), VXCORE_OK);
+  ASSERT_EQ(nlohmann::json::parse(json), nlohmann::json::parse(standalone));
+  vxcore_string_free(json);
+  ASSERT_EQ(vxcore_activity_get_view_states(ctx, nb, "./outside-index.txt", &json), VXCORE_OK);
+  ASSERT_EQ(nlohmann::json::parse(json), nlohmann::json::parse(unindexed));
+  vxcore_string_free(json);
+  vxcore_string_free(nb);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -208,6 +333,8 @@ int main() {
   RUN_TEST(test_focus_and_record_queries);
   RUN_TEST(test_created_and_saved_events_counted);
   RUN_TEST(test_moved_updates_file_path);
+  RUN_TEST(test_view_state_identity_and_restart);
+  RUN_TEST(test_view_state_path_scopes_and_guards);
   std::cout << "All test_activity tests passed" << std::endl;
   return 0;
 }

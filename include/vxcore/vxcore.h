@@ -2145,11 +2145,28 @@ VXCORE_API VxCoreError vxcore_activity_record_read(VxCoreContextHandle context,
 VXCORE_API VxCoreError vxcore_activity_record_edit(VxCoreContextHandle context,
                                                    const char *notebook_id, const char *rel_path);
 
-// Persist all pending in-memory activity deltas to activity.db in a single
-// batched transaction. Recording (focus/read/edit/events) is accumulated in
-// memory and only written to disk by this call, so consumers should invoke it
-// periodically (e.g. every ~60s) and on shutdown. Query functions flush
-// implicitly, so an explicit flush before querying is not required.
+// Owner-thread only. For an open notebook pass its ID and a notebook-relative
+// path. For a standalone file pass "" and its absolute filesystem path. Only
+// existing ordinary, unprotected files are eligible. Indexed files are keyed by
+// UUID immediately, so a subsequent rename cannot misdirect a pending write.
+// states_json: {"markdown.edit":{"version":1,"state":{"cursorLine":12}}}.
+// Each supplied type replaces only that type. Versions are positive integers,
+// states are opaque objects, and type names use ASCII letters, digits, '.', '_'
+// or '-' (1-64 bytes). Input is limited to 64 KiB and 64 types per call.
+VXCORE_API VxCoreError vxcore_activity_set_view_states(VxCoreContextHandle context,
+                                                       const char *notebook_id, const char *path,
+                                                       const char *states_json);
+
+// Same identity and thread requirements. Includes pending updates without
+// flushing. Returns the same JSON shape ({} if no state); free the result with
+// vxcore_string_free. On failure a supplied output pointer is set to NULL.
+VXCORE_API VxCoreError vxcore_activity_get_view_states(VxCoreContextHandle context,
+                                                       const char *notebook_id, const char *path,
+                                                       char **out_json);
+
+// Owner-thread only. Persist pending statistics and editor views in one batched
+// transaction. Invoke periodically (e.g. every ~60s) and on shutdown. Statistics
+// queries flush implicitly. On failure the batch is retained for the next flush.
 VXCORE_API VxCoreError vxcore_activity_flush(VxCoreContextHandle context);
 
 // Summed totals plus a per-day series over [from_date, to_date].

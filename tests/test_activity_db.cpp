@@ -4,6 +4,8 @@
 // sqlite3 + nlohmann_json. Exercises schema init/migration, UPSERT increments,
 // range aggregation, hot-file ranking, retain-on-delete, and migration no-op.
 
+#include <sqlite3.h>
+
 #include <nlohmann/json.hpp>
 
 #include <string>
@@ -173,6 +175,105 @@ int test_file_history_and_retain_on_delete() {
   return 0;
 }
 
+int test_view_state_v1_migration_and_malformed_rows() {
+  FreshDir();
+  DbManager db;
+  ASSERT_TRUE(db.Open(DbPath()));
+  ActivityDb adb(db.GetHandle());
+  ASSERT_TRUE(adb.InitializeSchema());
+  ASSERT_TRUE(adb.AddFocusTime("2026-07-11", 42));
+  ASSERT_TRUE(adb.UpsertFileActivity("2026-07-11", "nb", "id", "file.md", 3, 4));
+  // Reproduce a v1 database with both kinds of real accumulated activity.
+  ASSERT_EQ(sqlite3_exec(db.GetHandle(),
+                         "DROP TABLE file_view_states; UPDATE schema_version SET version=1;",
+                         nullptr, nullptr, nullptr), SQLITE_OK);
+  ASSERT_TRUE(adb.InitializeSchema());
+  ASSERT_EQ(adb.GetSchemaVersion(), 2);
+  ASSERT_TRUE(adb.UpsertViewState("nb", "id", "markdown.edit", 1, R"({"cursorLine":5})", 20));
+  ASSERT_TRUE(adb.UpsertViewState("nb", "id", "markdown.read", 1, R"({"topLine":7})", 21));
+  ASSERT_TRUE(adb.UpsertViewState("nb", "id", "markdown.edit", 2, R"({"cursorLine":9})", 22));
+  ASSERT_TRUE(adb.InitializeSchema());
+  const auto daily = nlohmann::json::parse(adb.GetRange("2026-07-11", "2026-07-11"));
+  ASSERT_EQ(daily["activeMs"].get<int>(), 42);
+  const auto history = nlohmann::json::parse(adb.GetFileHistory("nb", "id"));
+  ASSERT_EQ(history["totalReads"].get<int>(), 3);
+  ASSERT_EQ(history["totalEdits"].get<int>(), 4);
+
+  ASSERT_EQ(sqlite3_exec(db.GetHandle(), R"(
+    INSERT INTO file_view_states VALUES ('nb','id','broken',1,'{',23),
+                                        ('nb','id','invalid',1,'[]',23),
+                                        ('nb','id','bad-version',-1,'{}',23);
+  )", nullptr, nullptr, nullptr), SQLITE_OK);
+  nlohmann::json states;
+  ASSERT_TRUE(adb.GetViewStates("nb", "id", states));
+  ASSERT_EQ(states.size(), 2u);
+  ASSERT_EQ(states["markdown.edit"]["version"].get<int>(), 2);
+  ASSERT_EQ(states["markdown.edit"]["state"]["cursorLine"].get<int>(), 9);
+  ASSERT_EQ(states["markdown.read"]["state"]["topLine"].get<int>(), 7);
+  ASSERT_TRUE(adb.GetViewStates("other", "id", states));
+  ASSERT_TRUE(states.empty());
+  return 0;
+}
+
+int test_view_state_retention_groups_by_document() {
+  FreshDir();
+  DbManager db;
+  ASSERT_TRUE(db.Open(DbPath()));
+  ActivityDb adb(db.GetHandle());
+  ASSERT_TRUE(adb.InitializeSchema());
+  // 9,999 ordinary files and two documents with the same UUID in different
+  // notebooks. The newest document has an even older sibling surface.
+  ASSERT_EQ(sqlite3_exec(db.GetHandle(), R"(
+    WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<9999)
+    INSERT INTO file_view_states SELECT 'nb', n, 'text', 1, '{}', n+10 FROM ids;
+  )", nullptr, nullptr, nullptr), SQLITE_OK);
+  ASSERT_TRUE(adb.UpsertViewState("old", "id", "markdown.read", 1, "{}", 2));
+  ASSERT_TRUE(adb.UpsertViewState("old", "id", "markdown.edit", 1, "{}", 3));
+  ASSERT_TRUE(adb.UpsertViewState("new", "id", "markdown.read", 1, "{}", 1));
+  ASSERT_TRUE(adb.UpsertViewState("new", "id", "markdown.edit", 1, "{}", 10010));
+  ASSERT_TRUE(adb.PruneViewStates());
+  nlohmann::json states;
+  ASSERT_TRUE(adb.GetViewStates("old", "id", states));
+  ASSERT_TRUE(states.empty());
+  ASSERT_TRUE(adb.GetViewStates("new", "id", states));
+  ASSERT_EQ(states.size(), 2u);
+  ASSERT_TRUE(adb.GetViewStates("nb", "1", states));
+  ASSERT_EQ(states.size(), 1u);
+  return 0;
+}
+
+int test_view_state_batch_rollback_and_retry() {
+  FreshDir();
+  DbManager db;
+  ASSERT_TRUE(db.Open(DbPath()));
+  ActivityDb adb(db.GetHandle());
+  ASSERT_TRUE(adb.InitializeSchema());
+  ASSERT_EQ(sqlite3_exec(db.GetHandle(), R"(
+    CREATE TRIGGER reject_view BEFORE INSERT ON file_view_states
+    BEGIN SELECT RAISE(ABORT, 'write failed'); END;
+  )", nullptr, nullptr, nullptr), SQLITE_OK);
+  const auto flush = [&] {
+    ActivityDb::Batch batch(db);
+    return batch.IsActive() && adb.AddFocusTime("2026-07-11", 42) &&
+           adb.UpsertFileActivity("2026-07-11", "nb", "id", "file.md", 1, 0) &&
+           adb.UpsertViewState("nb", "id", "text", 1, R"({"cursorLine":3})", 42) &&
+           batch.Commit();
+  };
+  ASSERT_FALSE(flush());
+  ASSERT_TRUE(sqlite3_get_autocommit(db.GetHandle()));
+  ASSERT_EQ(sqlite3_exec(db.GetHandle(), "DROP TRIGGER reject_view;", nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_TRUE(flush());
+  const auto daily = nlohmann::json::parse(adb.GetRange("2026-07-11", "2026-07-11"));
+  ASSERT_EQ(daily["activeMs"].get<int>(), 42);
+  const auto history = nlohmann::json::parse(adb.GetFileHistory("nb", "id"));
+  ASSERT_EQ(history["totalReads"].get<int>(), 1);
+  nlohmann::json states;
+  ASSERT_TRUE(adb.GetViewStates("nb", "id", states));
+  ASSERT_EQ(states["text"]["state"]["cursorLine"].get<int>(), 3);
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -182,6 +283,9 @@ int main() {
   RUN_TEST(test_range_aggregation);
   RUN_TEST(test_hot_files_ranking);
   RUN_TEST(test_file_history_and_retain_on_delete);
+  RUN_TEST(test_view_state_v1_migration_and_malformed_rows);
+  RUN_TEST(test_view_state_retention_groups_by_document);
+  RUN_TEST(test_view_state_batch_rollback_and_retry);
   std::cout << "All test_activity_db tests passed" << std::endl;
   return 0;
 }

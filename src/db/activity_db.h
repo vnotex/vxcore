@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <string>
 
-// Forward declare sqlite3 to avoid exposing SQLite types in header
-struct sqlite3;
+#include <nlohmann/json.hpp>
+
+#include "db_manager.h"
+
 
 namespace vxcore {
 namespace db {
@@ -20,11 +22,34 @@ namespace db {
 // Storage model: global per-day buckets (`activity_daily`) plus per-file
 // per-day counts (`file_activity_daily`). Week/month/year totals are computed
 // on read by summing over a date range. All dates are local calendar dates
-// formatted 'YYYY-MM-DD'.
+// formatted 'YYYY-MM-DD'. Independent, per-device editor view states use
+// one row per document and surface, with UTC timestamps in milliseconds.
 //
 // NOT thread-safe: caller must ensure single-threaded access.
 class ActivityDb {
  public:
+  // All writes in a flush share one transaction. A failure at any point,
+  // including COMMIT, rolls back before the caller retries the same deltas.
+  class Batch {
+   public:
+    explicit Batch(DbManager& db) : db_(db), active_(db_.BeginTransaction()) {}
+    ~Batch() {
+      if (active_) db_.RollbackTransaction();
+    }
+    Batch(const Batch&) = delete;
+    Batch& operator=(const Batch&) = delete;
+    bool IsActive() const { return active_; }
+    bool Commit() {
+      if (!active_ || !db_.CommitTransaction()) return false;
+      active_ = false;
+      return true;
+    }
+
+   private:
+    DbManager& db_;
+    bool active_;
+  };
+
   explicit ActivityDb(sqlite3* db);
   ~ActivityDb() = default;
 
@@ -33,7 +58,7 @@ class ActivityDb {
   ActivityDb& operator=(const ActivityDb&) = delete;
 
   // The schema version this build expects. Bump when adding migration steps.
-  static constexpr int kActivitySchemaVersion = 1;
+  static constexpr int kActivitySchemaVersion = 2;
 
   // Creates tables if missing and runs the ordered migration path from the
   // on-disk schema_version up to kActivitySchemaVersion. Idempotent.
@@ -62,6 +87,16 @@ class ActivityDb {
   // Updates only the last-known path for all rows of a file (e.g. on rename).
   bool UpdateFilePath(const std::string& notebook_id, const std::string& file_id,
                       const std::string& path);
+
+  static constexpr size_t kMaxViewStateBytes = 64 * 1024;
+  static bool IsValidViewType(const std::string& type);
+  bool UpsertViewState(const std::string& notebook_id, const std::string& file_id,
+                       const std::string& type, int version, const std::string& state,
+                       int64_t updated_utc);
+  bool GetViewStates(const std::string& notebook_id, const std::string& file_id,
+                     nlohmann::json& out_states);
+  // Run once per view-state batch. Keep all surfaces of the 10,000 newest files.
+  bool PruneViewStates();
 
   // --- Queries (return JSON strings) ---
 

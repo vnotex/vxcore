@@ -168,6 +168,9 @@ inline constexpr const char *kJsonKeyResourceBasePath = "resourceBasePath";
 inline constexpr const char *kJsonKeyCanSave = "canSave";
 inline constexpr const char *kJsonKeyCanReload = "canReload";
 
+// ---------- Per-device editor view state (alongside kJsonKeyVersion) ---------
+inline constexpr const char *kJsonKeyState = "state";
+
 }  // namespace vxcore
 
 #endif  // VXCORE_NOTEBOOK_JSON_KEYS_H

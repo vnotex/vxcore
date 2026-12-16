@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -37,7 +38,8 @@ class ActivityDb;
 // (~60s) and on shutdown. This keeps per-event cost off the UI/worker hot paths
 // (no fsync per save/open) and defers path->file_id resolution to Flush(), which
 // runs on the owner thread where NotebookManager/MetadataStore are safe to use.
-// A crash loses at most one flush interval of activity.
+// View states instead resolve identity immediately on the owner thread, so a
+// rename between capture and Flush() cannot redirect a position to another file.
 //
 // Thread-safety: recording may be called from any thread (e.g. VNote's
 // BufferSaveQueue worker emits file.saved). All state is guarded by mutex_.
@@ -70,6 +72,12 @@ class ActivityManager {
   // Records an edit for today: +1 global notes_edited and a per-file edit.
   VxCoreError RecordEdit(const std::string& notebook_id, const std::string& rel_path);
 
+  // Owner-thread only. A read overlays the pending batch on the persisted map.
+  VxCoreError SetViewStates(const std::string& notebook_id, const std::string& path,
+                            std::string_view states_json);
+  VxCoreError GetViewStates(const std::string& notebook_id, const std::string& path,
+                            std::string& out_json);
+
   // Persists all pending in-memory deltas to activity.db in one transaction,
   // resolving per-file paths to stable file ids. Owner-thread only. No-op when
   // nothing is pending.
@@ -96,12 +104,18 @@ class ActivityManager {
   std::string ResolveFileId(const std::string& notebook_id, const std::string& rel_path,
                             std::string* out_clean = nullptr);
 
+  // Unlike the statistics resolver, reject missing files and protected bodies.
+  // An empty notebook ID identifies a standalone absolute path, never a fallback
+  // for a missing notebook or an unavailable metadata store.
+  VxCoreError ResolveViewFileId(const std::string& notebook_id, const std::string& path,
+                                std::string& file_id) const;
+
   // Shared handler for created/saved/moved events (accumulates in memory).
   void OnFileEvent(const std::string& event_name, const std::string& notebook_id,
                    const std::string& old_path, const std::string& new_path);
 
   // Persists pending deltas. Caller MUST hold mutex_. Owner-thread only.
-  void FlushLocked();
+  VxCoreError FlushLocked();
 
   // Aggregated per-day global counters.
   struct DailyDelta {
@@ -116,6 +130,12 @@ class ActivityManager {
     int64_t edits = 0;
   };
   using FileKey = std::tuple<std::string, std::string, std::string>;  // date, notebook_id, path
+  using ViewKey = std::tuple<std::string, std::string, std::string>;  // notebook_id, file_id, type
+  struct PendingView {
+    int version;
+    std::string state;
+    int64_t updated_utc;
+  };
 
   ConfigManager* config_manager_ = nullptr;
   NotebookManager* notebook_manager_ = nullptr;
@@ -131,6 +151,7 @@ class ActivityManager {
 
   std::map<std::string, DailyDelta> pending_daily_;
   std::map<FileKey, FileDelta> pending_file_;
+  std::map<ViewKey, PendingView> pending_views_;
   // Pending path renames: (notebook_id, old_path, new_path). Applied at flush.
   std::vector<std::tuple<std::string, std::string, std::string>> pending_renames_;
 

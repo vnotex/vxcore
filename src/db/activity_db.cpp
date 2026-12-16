@@ -2,9 +2,12 @@
 
 #include <sqlite3.h>
 
+#include <limits>
+#include <memory>
 #include <nlohmann/json.hpp>
 
 #include "utils/logger.h"
+#include "vxcore/notebook_json_keys.h"
 
 namespace vxcore {
 namespace db {
@@ -35,6 +38,18 @@ CREATE TABLE IF NOT EXISTS file_activity_daily (
 );
 CREATE INDEX IF NOT EXISTS idx_file_activity_file
   ON file_activity_daily (notebook_id, file_id);
+)";
+
+constexpr const char* kCreateFileViewStatesTable = R"(
+CREATE TABLE IF NOT EXISTS file_view_states (
+  notebook_id   TEXT NOT NULL,
+  file_id       TEXT NOT NULL,
+  view_type     TEXT NOT NULL,
+  state_version INTEGER NOT NULL,
+  state         TEXT NOT NULL,
+  updated_utc   INTEGER NOT NULL,
+  PRIMARY KEY (notebook_id, file_id, view_type)
+);
 )";
 
 constexpr const char* kCreateSchemaVersionTable = R"(
@@ -107,6 +122,15 @@ bool ActivityDb::InitializeSchema() {
       return false;
     }
     current = 1;
+  }
+
+  // Step 2 is additive; a retry after interruption leaves existing rows intact.
+  if (current < 2) {
+    if (sqlite3_exec(db_, kCreateFileViewStatesTable, nullptr, nullptr, nullptr) != SQLITE_OK) {
+      VXCORE_LOG_ERROR("activity: failed to create file_view_states: %s", GetLastError().c_str());
+      return false;
+    }
+    current = 2;
   }
 
   // current now == kActivitySchemaVersion (add future upgrade blocks above).
@@ -232,6 +256,82 @@ bool ActivityDb::UpdateFilePath(const std::string& notebook_id, const std::strin
   int rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
   return rc == SQLITE_DONE;
+}
+
+bool ActivityDb::IsValidViewType(const std::string& type) {
+  return !type.empty() && type.size() <= 64 &&
+         type.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") ==
+             std::string::npos;
+}
+
+bool ActivityDb::UpsertViewState(const std::string& notebook_id, const std::string& file_id,
+                                 const std::string& type, int version, const std::string& state,
+                                 int64_t updated_utc) {
+  if (!db_ || file_id.empty() || !IsValidViewType(type) || version <= 0 ||
+      state.size() > kMaxViewStateBytes) return false;
+  constexpr const char* sql = R"(
+    INSERT INTO file_view_states(notebook_id, file_id, view_type, state_version, state, updated_utc)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(notebook_id, file_id, view_type) DO UPDATE SET
+      state_version = excluded.state_version, state = excluded.state, updated_utc = excluded.updated_utc;
+  )";
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+  const bool ok = sqlite3_bind_text(stmt, 1, notebook_id.c_str(), -1, SQLITE_STATIC) == SQLITE_OK &&
+                  sqlite3_bind_text(stmt, 2, file_id.c_str(), -1, SQLITE_STATIC) == SQLITE_OK &&
+                  sqlite3_bind_text(stmt, 3, type.c_str(), -1, SQLITE_STATIC) == SQLITE_OK &&
+                  sqlite3_bind_int(stmt, 4, version) == SQLITE_OK &&
+                  sqlite3_bind_text(stmt, 5, state.c_str(), -1, SQLITE_STATIC) == SQLITE_OK &&
+                  sqlite3_bind_int64(stmt, 6, updated_utc) == SQLITE_OK &&
+                  sqlite3_step(stmt) == SQLITE_DONE;
+  sqlite3_finalize(stmt);
+  return ok;
+}
+
+bool ActivityDb::GetViewStates(const std::string& notebook_id, const std::string& file_id,
+                               nlohmann::json& out_states) {
+  out_states = nlohmann::json::object();
+  if (!db_ || file_id.empty()) return false;
+  constexpr const char* sql = "SELECT view_type, state_version, state FROM file_view_states "
+                              "WHERE notebook_id = ? AND file_id = ?;";
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+  std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> guard(stmt, sqlite3_finalize);
+  if (sqlite3_bind_text(stmt, 1, notebook_id.c_str(), -1, SQLITE_STATIC) != SQLITE_OK ||
+      sqlite3_bind_text(stmt, 2, file_id.c_str(), -1, SQLITE_STATIC) != SQLITE_OK) return false;
+
+  int rc;
+  while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    // A corrupt or obsolete surface must not suppress healthy siblings.
+    if (sqlite3_column_type(stmt, 0) != SQLITE_TEXT ||
+        sqlite3_column_type(stmt, 1) != SQLITE_INTEGER ||
+        sqlite3_column_type(stmt, 2) != SQLITE_TEXT || sqlite3_column_bytes(stmt, 0) > 64 ||
+        sqlite3_column_bytes(stmt, 2) > static_cast<int>(kMaxViewStateBytes)) continue;
+    const auto version = sqlite3_column_int64(stmt, 1);
+    if (version <= 0 || version > std::numeric_limits<int>::max()) continue;
+    const auto* type_text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+    const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 2));
+    if (!type_text || !text) return false;
+    std::string type(type_text, sqlite3_column_bytes(stmt, 0));
+    if (!IsValidViewType(type)) continue;
+    auto state = nlohmann::json::parse(text, text + sqlite3_column_bytes(stmt, 2), nullptr, false);
+    if (!state.is_object()) continue;
+    auto& entry = out_states[type];
+    entry[kJsonKeyVersion] = version;
+    entry[kJsonKeyState] = std::move(state);
+  }
+  return rc == SQLITE_DONE;
+}
+
+bool ActivityDb::PruneViewStates() {
+  constexpr const char* sql = R"(
+    DELETE FROM file_view_states WHERE (notebook_id, file_id) IN (
+      SELECT notebook_id, file_id FROM file_view_states
+      GROUP BY notebook_id, file_id
+      ORDER BY MAX(updated_utc) DESC, notebook_id, file_id LIMIT -1 OFFSET 10000
+    );
+  )";
+  return db_ && sqlite3_exec(db_, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
 }
 
 std::string ActivityDb::GetRange(const std::string& from_date, const std::string& to_date) {
