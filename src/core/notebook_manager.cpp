@@ -1645,6 +1645,17 @@ NoteLinkLocation NotebookManager::ResolveNoteLinkFast(const std::string &node_id
       return result;
     }
     if (pending.is_object() && !pending.empty()) {
+      // Only the recorded source and destination may share a pending identity. A third
+      // notebook can contain an uncached clone, so SQLite alone cannot rule it out.
+      std::vector<NoteLinkNode> inventory;
+      if (CollectNodeInventory(inventory) != VXCORE_OK) {
+        result.status = NoteLinkStatus::RecoveryError;
+        return result;
+      }
+      if (PendingMoveConflicts(pending, inventory).count(node_id)) {
+        result.status = NoteLinkStatus::Ambiguous;
+        return result;
+      }
       result.status = NoteLinkStatus::PendingMove;
       result.notebook_id = pending.value("destinationNotebookId", notebook->GetId());
       result.pending_transfer_id = pending.value("destinationTransferId", std::string());

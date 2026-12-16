@@ -137,6 +137,7 @@ struct PreparedNodeTransferImpl : PreparedNodeTransfer {
   std::string staging_dir;
   std::string source_recovery_id;
   std::string source_fingerprint;
+  std::set<std::string> skipped_content_links;
   std::vector<IndexedFile> files;
   std::vector<IndexedFolder> folders;
   std::vector<std::string> tag_paths;
@@ -515,6 +516,27 @@ VxCoreError ValidateContainedPath(Notebook *notebook, const fs::path &path) {
   return VXCORE_OK;
 }
 
+// Local folder copies omit nested links from both the content and the copied index.
+// Freeze that set once: a new link encountered during hashing or staging must still fail.
+VxCoreError CollectSkippedContentLinks(Notebook *source, const std::string &path,
+                                       std::set<std::string> &skipped) {
+  const auto root = PathFromUtf8(source->GetAbsolutePath(path));
+  if (ValidateContainedPath(source, root) != VXCORE_OK ||
+      CheckReparsePoint(PathToUtf8(root)) != ReparseState::kNo) {
+    return VXCORE_ERR_INVALID_PARAM;
+  }
+  std::error_code ec;
+  for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+    const auto state = CheckReparsePoint(PathToUtf8(it->path()));
+    if (state == ReparseState::kError) return VXCORE_ERR_IO;
+    if (state == ReparseState::kYes) {
+      it.disable_recursion_pending();
+      skipped.insert(CleanFsPath(it->path()));
+    }
+  }
+  return ec ? VXCORE_ERR_IO : VXCORE_OK;
+}
+
 VxCoreError RevalidateProtectedSources(const PreparedNodeTransferImpl &transfer) {
   Notebook *source = transfer.source_override ? transfer.source_override
       : transfer.notebook_manager->GetNotebook(transfer.source_notebook_id);
@@ -662,7 +684,8 @@ VxCoreError HashSource(const PreparedNodeTransferImpl &transfer, std::string &ou
   if (error != VXCORE_OK) {
     return error;
   }
-  error = HashPath(content, "content", hash);
+  const auto &skipped = transfer.skipped_content_links;
+  error = HashPath(content, "content", hash, skipped.empty() ? nullptr : &skipped);
   if (error != VXCORE_OK) {
     return error;
   }
@@ -895,7 +918,7 @@ std::string TransferName(const std::string &name, int suffix, bool is_folder) {
 }
 
 VxCoreError SelectDestinationName(BundledFolderManager *manager, const std::string &parent_path,
-                                  const std::string &desired, bool is_folder,
+                                  const std::string &desired, bool is_folder, bool allow_rename,
                                   std::string &out_name) {
   out_name.clear();
   FolderConfig *parent = nullptr;
@@ -952,6 +975,7 @@ VxCoreError SelectDestinationName(BundledFolderManager *manager, const std::stri
       out_name = candidate;
       return VXCORE_OK;
     }
+    if (!allow_rename) break;
   }
   return VXCORE_ERR_ALREADY_EXISTS;
 }
@@ -991,12 +1015,25 @@ VxCoreError CollectFolder(BundledFolderManager *manager, Notebook *source,
   folder.relative_path = inside_relative_path;
   folder.source_config = *config;
   folder.destination_config = *config;
+  if (!transfer.skipped_content_links.empty()) {
+    const auto parent = PathFromUtf8(source->GetAbsolutePath(absolute_relative_path));
+    const auto skipped = [&](const std::string &name) {
+      return IsSafeRelativePath(name, false) &&
+             IsExcluded(parent / PathFromUtf8(name), transfer.skipped_content_links);
+    };
+    auto &folders = folder.destination_config.folders;
+    folders.erase(std::remove_if(folders.begin(), folders.end(), skipped), folders.end());
+    auto &files = folder.destination_config.files;
+    files.erase(std::remove_if(files.begin(), files.end(),
+                               [&](const FileRecord &file) { return skipped(file.name); }),
+                files.end());
+  }
   if (!ids.emplace(config->id, transfer.preserve_identity ? config->id : GenerateUUID()).second ||
       config->id.empty())
     return VXCORE_ERR_INVALID_STATE;
   transfer.folders.push_back(folder);
 
-  for (const auto &file_record : config->files) {
+  for (const auto &file_record : folder.destination_config.files) {
     const std::string source_file_path =
         ManifestMemberPath(absolute_relative_path, file_record.name);
     if (!IsRegularFile(source->GetAbsolutePath(source_file_path))) {
@@ -1020,7 +1057,7 @@ VxCoreError CollectFolder(BundledFolderManager *manager, Notebook *source,
       return VXCORE_ERR_INVALID_STATE;
     transfer.files.push_back(std::move(file));
   }
-  for (const auto &child : config->folders) {
+  for (const auto &child : folder.destination_config.folders) {
     if (!IsSafeRelativePath(child, false) ||
         !IsDirectory(source->GetAbsolutePath(ManifestMemberPath(absolute_relative_path, child)))) {
       return VXCORE_ERR_NODE_NOT_EXISTS;
@@ -2494,6 +2531,10 @@ VxCoreError NodeTransfer::Prepare(
       return VXCORE_ERR_INVALID_PARAM;
     }
     transfer->is_folder = true;
+    if (source == destination) {
+      error = CollectSkippedContentLinks(source, clean_source, transfer->skipped_content_links);
+      if (error != VXCORE_OK) return error;
+    }
     error = CollectFolder(source_manager, source, *transfer, clean_source, ".", ids);
     if (error != VXCORE_OK) {
       return error;
@@ -2573,7 +2614,7 @@ VxCoreError NodeTransfer::Prepare(
 
   const fs::path staging = PathFromUtf8(transfer->staging_dir);
   const fs::path staged_content = staging / kContentName;
-  std::set<std::string> excluded;
+  auto excluded = transfer->skipped_content_links;
   std::set<std::string> protected_paths;
   for (const auto &file : transfer->files) {
     excluded.insert(CleanPath(file.source_assets_root));
@@ -2582,11 +2623,14 @@ VxCoreError NodeTransfer::Prepare(
       protected_paths.insert(CleanPath(PathToUtf8(file.protection->path) + ".vswp"));
     }
   }
-  uint64_t total = CountBytes(PathFromUtf8(source->GetAbsolutePath(clean_source)));
-  for (const auto &file : transfer->files) {
-    const std::string assets = ConcatenatePaths(file.source_assets_root, file.source_record.id);
-    if (PathExists(assets)) {
-      total += CountBytes(PathFromUtf8(assets));
+  uint64_t total = 0;
+  if (progress) {
+    total = CountBytes(PathFromUtf8(source->GetAbsolutePath(clean_source)));
+    for (const auto &file : transfer->files) {
+      const std::string assets = ConcatenatePaths(file.source_assets_root, file.source_record.id);
+      if (PathExists(assets)) {
+        total += CountBytes(PathFromUtf8(assets));
+      }
     }
   }
   uint64_t completed = 0;
@@ -2773,8 +2817,9 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
   }
   const FolderConfig original_parent = *parent;
   std::string name;
+  // Only cross-notebook transfers may choose a suffixed name. Local copies require an exact name.
   error = SelectDestinationName(manager, transfer->destination_folder_path, transfer->source_name,
-                                transfer->is_folder, name);
+                                transfer->is_folder, source != destination, name);
   if (error != VXCORE_OK) {
     Discard(std::move(prepared));
     return error;
@@ -3531,28 +3576,27 @@ VxCoreError NodeTransfer::Recover(Notebook *notebook, int *out_recovered_count) 
     }
     if (PreservesIdentity(journal)) {
       if (kind == kKindDestination) {
-        if (phase == kPhaseMovePending || (phase == kPhaseDb && destination_committed[i])) {
-          const auto error = ValidateDestinationProof(notebook, journal, true);
+        const bool finalized = phase == kPhaseMoveFinalized || phase == kPhaseMoveCleanupReady;
+        if (finalized || phase == kPhaseMovePending ||
+            (phase == kPhaseDb && destination_committed[i])) {
+          auto error = ValidateDestinationProof(notebook, journal, !finalized);
+          if (error != VXCORE_OK) return error;
+          // Explicit close removes SQLite. Load the published subtree (or a file's parent)
+          // before retiring the receipt so DB-only link lookups can find the moved IDs.
+          const auto *key =
+              journal.at("isFolder").get<bool>() ? "destinationPath" : "destinationParentPath";
+          FolderConfig *config = nullptr;
+          error = manager->TransferGetFolderConfig(journal.at(key).get_ref<const std::string &>(),
+                                                   &config);
           if (error != VXCORE_OK) return error;
           if (phase == kPhaseDb) {
             journal["phase"] = kPhaseMovePending;
             if (!ReplaceDurable(entry / kJournalName, journal.dump(2))) return VXCORE_ERR_IO;
+          } else if (phase == kPhaseMoveCleanupReady && !CleanupJournalDir(entry)) {
+            return VXCORE_ERR_IO;
           }
           ++recovered;
-          continue;  // Published twins remain pending, even on destination-only open.
-        }
-        if (phase == kPhaseMoveFinalized) {
-          const auto error = ValidateDestinationProof(notebook, journal, false);
-          if (error != VXCORE_OK) return error;
-          ++recovered;
-          continue;  // Keep destination-local proof until explicit peer acknowledgment.
-        }
-        if (phase == kPhaseMoveCleanupReady) {
-          const auto error = ValidateDestinationProof(notebook, journal, false);
-          if (error != VXCORE_OK) return error;
-          if (!CleanupJournalDir(entry)) return VXCORE_ERR_IO;
-          ++recovered;
-          continue;  // Terminal local cleanup never follows peer paths.
+          continue;  // Pending and finalized receipts still require peer acknowledgment.
         }
       } else if (kind == kKindSourceRemoval) {
         bool committed = phase == kPhaseSourceAwaitingAck || phase == kPhaseSourceAcknowledged;
