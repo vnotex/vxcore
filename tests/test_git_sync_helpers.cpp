@@ -233,8 +233,8 @@ void commit_file(const std::string &bare_repo_path, const std::string &rel_file,
     } else {
       // No HEAD yet — initial commit.
       git_error_clear();
-      rc = git_commit_create_v(&commit_oid, repo, "HEAD", sig, sig, nullptr,
-                               commit_msg.c_str(), tree, 0);
+      rc = git_commit_create(&commit_oid, repo, "HEAD", sig, sig, nullptr,
+                             commit_msg.c_str(), tree, 0, nullptr);
     }
     if (rc != 0) {
       cleanup();

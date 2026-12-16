@@ -456,7 +456,7 @@ VxCoreError GitSyncPipeline::CommitIndex(const std::string &message, bool *out_d
   }
 
   // Look up parent commit + its tree (if HEAD resolves) so we can suppress
-  // empty commits and supply a parent to git_commit_create_v.
+  // empty commits and supply a parent to git_commit_create.
   git_commitPtr parent_commit;
   bool have_parent = false;
   {
@@ -507,16 +507,12 @@ VxCoreError GitSyncPipeline::CommitIndex(const std::string &message, bool *out_d
     return log.Finish(TranslateGitError(rc));
   }
 
+  // Use the array form: MSVC ARM64 miscompiles git_commit_create_v's va_start.
   git_oid commit_oid;
-  if (have_parent) {
-    rc = git_commit_create_v(&commit_oid, repo_, "HEAD", sig.get(), sig.get(),
-                             /*message_encoding=*/nullptr, message.c_str(), tree.get(),
-                             /*parent_count=*/1, parent_commit.get());
-  } else {
-    rc = git_commit_create_v(&commit_oid, repo_, "HEAD", sig.get(), sig.get(),
-                             /*message_encoding=*/nullptr, message.c_str(), tree.get(),
-                             /*parent_count=*/0);
-  }
+  const git_commit *parents[] = {parent_commit.get()};
+  rc = git_commit_create(&commit_oid, repo_, "HEAD", sig.get(), sig.get(),
+                         /*message_encoding=*/nullptr, message.c_str(), tree.get(),
+                         have_parent ? 1 : 0, parents);
 
   if (rc != 0) {
     return log.Finish(TranslateGitError(rc));

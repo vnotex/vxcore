@@ -444,6 +444,10 @@ Defaults to `"VNote Sync" <sync@vnote.local>`. Callers may override per-sync via
 `SyncCredentials::author_name` and `SyncCredentials::author_email`. The commit
 author is NOT persisted in `NotebookConfig` (kept session-local).
 
+Create commits with the array form `git_commit_create`, never the variadic
+`git_commit_create_v`: MSVC ARM64 (14.44 and 14.52) miscompiles its `va_start`, so the
+parent pointer is read from garbage and the call fails or crashes.
+
 ### Pull Auto-Commit Semantics (B5)
 
 The `Pull()` method stages all local changes and optionally auto-commits them

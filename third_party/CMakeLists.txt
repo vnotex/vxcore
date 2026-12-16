@@ -70,6 +70,10 @@ else()
   string(APPEND CMAKE_CXX_FLAGS " -w")
 endif()
 add_subdirectory(libgit2 EXCLUDE_FROM_ALL)
+# libgit2 1.7 forces /MACHINE:x64 on 64-bit MSVC static builds (LNK1112 on ARM64).
+if(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
+  set_target_properties(libgit2package PROPERTIES STATIC_LIBRARY_FLAGS "")
+endif()
 if(ANDROID)
   # NDK network headers require C99 inline; libgit2 1.7 defaults to C90.
   set_target_properties(libgit2 util PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)

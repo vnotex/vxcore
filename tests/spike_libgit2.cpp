@@ -178,14 +178,14 @@ int main() {
   }
 
   git_oid commit_oid;
-  if (git_commit_create_v(&commit_oid, repo, "HEAD", sig, sig, nullptr,
-                          "spike commit", tree, 0) < 0) {
+  if (git_commit_create(&commit_oid, repo, "HEAD", sig, sig, nullptr,
+                        "spike commit", tree, 0, nullptr) < 0) {
     git_tree_free(tree);
     git_signature_free(sig);
     git_index_free(idx);
     git_repository_free(repo);
     git_libgit2_shutdown();
-    return FailHere("git_commit_create_v");
+    return FailHere("git_commit_create");
   }
 
   git_tree_free(tree);
