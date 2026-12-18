@@ -1,3 +1,6 @@
+#include <git2.h>
+#include <sodium.h>
+
 #include <array>
 #include <chrono>
 #include <condition_variable>
@@ -8,15 +11,12 @@
 #include <iterator>
 #include <map>
 #include <mutex>
-#include <set>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
-
-#include <git2.h>
-#include <sodium.h>
 
 #include "core/context.h"
 #include "core/encryptednote.h"
@@ -25,8 +25,9 @@
 #ifdef _WIN32
 #include <winioctl.h>
 #else
-#include <csignal>
 #include <sys/resource.h>
+
+#include <csignal>
 #endif
 #include "test_reparse_utils.h"
 #include "vxcore/vxcore.h"
@@ -130,8 +131,7 @@ class BufferTestTempDirectory {
     static const auto parent = std::filesystem::temp_directory_path();
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     for (unsigned attempt = 0; attempt < 100; ++attempt) {
-      path_ = parent / ("vxcore_buffer_" + std::to_string(stamp) + "_" +
-                        std::to_string(attempt));
+      path_ = parent / ("vxcore_buffer_" + std::to_string(stamp) + "_" + std::to_string(attempt));
       std::error_code ec;
       if (std::filesystem::create_directory(path_, ec)) {
         owns_path_ = true;
@@ -174,8 +174,10 @@ class BufferTestTempDirectory {
 #else
       const char *names[] = {"TMP", "TEMP", "TMPDIR"};
       for (size_t i = 0; i < 3; ++i) {
-        if (present_[i]) setenv(names[i], saved_[i].c_str(), 1);
-        else unsetenv(names[i]);
+        if (present_[i])
+          setenv(names[i], saved_[i].c_str(), 1);
+        else
+          unsetenv(names[i]);
       }
 #endif
     }
@@ -280,8 +282,11 @@ nlohmann::json encryption_status(VxCoreContextHandle context, const char *notebo
 
 nlohmann::json expected_encryption_status(bool initialized, bool unlocked,
                                           const std::string &vault_id = "") {
-  return {{"initialized", initialized}, {"encryptionInitialized", false},
-          {"unlocked", unlocked}, {"encrypted", false}, {"vaultId", vault_id}};
+  return {{"initialized", initialized},
+          {"encryptionInitialized", false},
+          {"unlocked", unlocked},
+          {"encrypted", false},
+          {"vaultId", vault_id}};
 }
 
 VxCoreError initialize_test_encryption(VxCoreContextHandle context, const char *notebook_id,
@@ -315,18 +320,21 @@ int assert_key_envelope(const std::string &bytes, const char *notebook_id) {
   ASSERT_EQ(bytes.size(), static_cast<size_t>(12) + json_size);
   bool duplicate = false;
   std::set<std::string> keys;
-  auto json = nlohmann::json::parse(bytes.substr(12),
+  auto json = nlohmann::json::parse(
+      bytes.substr(12),
       [&](int, nlohmann::json::parse_event_t event, nlohmann::json &value) {
         if (event == nlohmann::json::parse_event_t::key) {
           if (keys.insert(value.get<std::string>()).second == false) duplicate = true;
         }
         return true;
-      }, false);
+      },
+      false);
   ASSERT_FALSE(json.is_discarded());
   ASSERT_FALSE(duplicate);
   const std::set<std::string> expected = {
-      "version", "vaultId", "notebookId", "notebookKeyId", "kdf", "opslimit", "memlimit",
-      "salt", "masterNonce", "wrappedMasterKey", "notebookNonce", "wrappedNotebookKey"};
+      "version",     "vaultId",          "notebookId",    "notebookKeyId",
+      "kdf",         "opslimit",         "memlimit",      "salt",
+      "masterNonce", "wrappedMasterKey", "notebookNonce", "wrappedNotebookKey"};
   ASSERT(keys == expected);
   ASSERT_EQ(json["version"], 1);
   ASSERT_EQ(json["kdf"], "argon2id13");
@@ -337,13 +345,17 @@ int assert_key_envelope(const std::string &bytes, const char *notebook_id) {
     const auto uuid = json.at(key).get<std::string>();
     ASSERT_EQ(uuid.size(), static_cast<size_t>(36));
     for (size_t i = 0; i < uuid.size(); ++i) {
-      if (i == 8 || i == 13 || i == 18 || i == 23) ASSERT_EQ(uuid[i], '-');
-      else ASSERT((uuid[i] >= '0' && uuid[i] <= '9') || (uuid[i] >= 'a' && uuid[i] <= 'f'));
+      if (i == 8 || i == 13 || i == 18 || i == 23)
+        ASSERT_EQ(uuid[i], '-');
+      else
+        ASSERT((uuid[i] >= '0' && uuid[i] <= '9') || (uuid[i] >= 'a' && uuid[i] <= 'f'));
     }
   }
-  const std::pair<const char *, size_t> binary_fields[] = {
-      {"salt", 16}, {"masterNonce", 24}, {"wrappedMasterKey", 48},
-      {"notebookNonce", 24}, {"wrappedNotebookKey", 48}};
+  const std::pair<const char *, size_t> binary_fields[] = {{"salt", 16},
+                                                           {"masterNonce", 24},
+                                                           {"wrappedMasterKey", 48},
+                                                           {"notebookNonce", 24},
+                                                           {"wrappedNotebookKey", 48}};
   for (const auto &field : binary_fields) {
     const auto encoded = json.at(field.first).get<std::string>();
     const auto decoded = test_base64_decode(encoded);
@@ -351,8 +363,9 @@ int assert_key_envelope(const std::string &bytes, const char *notebook_id) {
     ASSERT_EQ(test_base64_encode(decoded.data(), decoded.size()), encoded);
   }
   ASSERT_EQ(bytes.find("PRIVATE_PASSWORD_SENTINEL_7e9d"), std::string::npos);
-  ASSERT_EQ(bytes.find(test_base64_encode(
-      reinterpret_cast<const uint8_t *>(kEncryptionPassword.data()), kEncryptionPassword.size())),
+  ASSERT_EQ(
+      bytes.find(test_base64_encode(reinterpret_cast<const uint8_t *>(kEncryptionPassword.data()),
+                                    kEncryptionPassword.size())),
       std::string::npos);
   return 0;
 }
@@ -378,7 +391,6 @@ struct EncryptionSnapshotFixture {
     for (unsigned i = 0; i < count; ++i) bytes.push_back(static_cast<char>(value >> (i * 8)));
   }
 
-
   static std::string identity() {
     std::array<unsigned char, 16> bytes{};
     randombytes_buf(bytes.data(), bytes.size());
@@ -387,21 +399,22 @@ struct EncryptionSnapshotFixture {
     char hex[33];
     sodium_bin2hex(hex, sizeof(hex), bytes.data(), bytes.size());
     const std::string text(hex);
-    return text.substr(0, 8) + "-" + text.substr(8, 4) + "-" + text.substr(12, 4) +
-           "-" + text.substr(16, 4) + "-" + text.substr(20);
+    return text.substr(0, 8) + "-" + text.substr(8, 4) + "-" + text.substr(12, 4) + "-" +
+           text.substr(16, 4) + "-" + text.substr(20);
   }
 
-  int wrap(size_t parent, size_t child, nlohmann::json &target,
-           const char *nonce_field, const char *key_field, const nlohmann::json &aad_json) {
+  int wrap(size_t parent, size_t child, nlohmann::json &target, const char *nonce_field,
+           const char *key_field, const nlohmann::json &aad_json) {
     std::array<unsigned char, 24> nonce{};
     std::array<unsigned char, 48> ciphertext{};
     randombytes_buf(nonce.data(), nonce.size());
     const auto aad = aad_json.dump();
     unsigned long long size = 0;
-    ASSERT_EQ(crypto_aead_xchacha20poly1305_ietf_encrypt(ciphertext.data(), &size,
-        keys[child].data(), keys[child].size(),
-        reinterpret_cast<const unsigned char *>(aad.data()), aad.size(), nullptr,
-        nonce.data(), keys[parent].data()), 0);
+    ASSERT_EQ(crypto_aead_xchacha20poly1305_ietf_encrypt(
+                  ciphertext.data(), &size, keys[child].data(), keys[child].size(),
+                  reinterpret_cast<const unsigned char *>(aad.data()), aad.size(), nullptr,
+                  nonce.data(), keys[parent].data()),
+              0);
     ASSERT_EQ(size, static_cast<unsigned long long>(ciphertext.size()));
     target[nonce_field] = test_base64_encode(nonce.data(), nonce.size());
     target[key_field] = test_base64_encode(ciphertext.data(), ciphertext.size());
@@ -414,40 +427,53 @@ struct EncryptionSnapshotFixture {
     randombytes_buf(salt.data(), salt.size());
     for (size_t i = 1; i < keys.size(); ++i) randombytes_buf(keys[i].data(), keys[i].size());
     ASSERT_EQ(crypto_pwhash(keys[0].data(), keys[0].size(), kEncryptionPassword.data(),
-        kEncryptionPassword.size(), salt.data(), 3, 67108864, crypto_pwhash_ALG_ARGON2ID13), 0);
-    envelope = {{"version", 1}, {"vaultId", identity()}, {"notebookId", notebook_id},
-        {"notebookKeyId", identity()}, {"kdf", "argon2id13"}, {"opslimit", 3},
-        {"memlimit", 67108864}, {"salt", test_base64_encode(salt.data(), salt.size())}};
+                            kEncryptionPassword.size(), salt.data(), 3, 67108864,
+                            crypto_pwhash_ALG_ARGON2ID13),
+              0);
+    envelope = {{"version", 1},
+                {"vaultId", identity()},
+                {"notebookId", notebook_id},
+                {"notebookKeyId", identity()},
+                {"kdf", "argon2id13"},
+                {"opslimit", 3},
+                {"memlimit", 67108864},
+                {"salt", test_base64_encode(salt.data(), salt.size())}};
     ASSERT_EQ(wrap(0, 1, envelope, "masterNonce", "wrappedMasterKey",
-        nlohmann::json::array({"vnote-master", 1, envelope["vaultId"], "argon2id13",
-                              3, 67108864, envelope["salt"]})), 0);
+                   nlohmann::json::array({"vnote-master", 1, envelope["vaultId"], "argon2id13", 3,
+                                          67108864, envelope["salt"]})),
+              0);
     ASSERT_EQ(wrap(1, 2, envelope, "notebookNonce", "wrappedNotebookKey",
-        nlohmann::json::array({"vnote-notebook", 1, envelope["vaultId"],
-                              envelope["notebookId"], envelope["notebookKeyId"]})), 0);
+                   nlohmann::json::array({"vnote-notebook", 1, envelope["vaultId"],
+                                          envelope["notebookId"], envelope["notebookKeyId"]})),
+              0);
     return 0;
   }
 
   int make_legacy_header() {
-    for (const auto *field : {"vaultId", "notebookId", "kdf", "opslimit", "memlimit",
-                              "salt", "masterNonce", "wrappedMasterKey", "notebookNonce",
-                              "wrappedNotebookKey"}) header.erase(field);
+    for (const auto *field :
+         {"vaultId", "notebookId", "kdf", "opslimit", "memlimit", "salt", "masterNonce",
+          "wrappedMasterKey", "notebookNonce", "wrappedNotebookKey"})
+      header.erase(field);
     header["version"] = 1;
-    return wrap(2, 3, header, "keyNonce", "wrappedNoteKey",
-        nlohmann::json::array({"vnote-note-key", 1, envelope["notebookId"],
-                              header["notebookKeyId"], header["documentId"],
-                              header["kind"], header["objectId"]}));
+    return wrap(
+        2, 3, header, "keyNonce", "wrappedNoteKey",
+        nlohmann::json::array({"vnote-note-key", 1, envelope["notebookId"], header["notebookKeyId"],
+                               header["documentId"], header["kind"], header["objectId"]}));
   }
 
   int load(const EncryptionFixture &fixture, const std::string &object, std::string &payload) {
     ASSERT_EQ(object.substr(0, 8), std::string("VNOTEE1\0", 8));
     const auto header_size = little32(object, 8);
     header = nlohmann::json::parse(object.substr(12, header_size));
-    envelope = header.at("version") == 2 ? header :
-        nlohmann::json::parse(read_file_content(fixture.key_path()).substr(12));
+    envelope = header.at("version") == 2
+                   ? header
+                   : nlohmann::json::parse(read_file_content(fixture.key_path()).substr(12));
     const auto salt = test_base64_decode(envelope.at("salt"));
     ASSERT_EQ(salt.size(), size_t(crypto_pwhash_SALTBYTES));
     ASSERT_EQ(crypto_pwhash(keys[0].data(), keys[0].size(), kEncryptionPassword.data(),
-        kEncryptionPassword.size(), salt.data(), 3, 67108864, crypto_pwhash_ALG_ARGON2ID13), 0);
+                            kEncryptionPassword.size(), salt.data(), 3, 67108864,
+                            crypto_pwhash_ALG_ARGON2ID13),
+              0);
     auto unwrap = [&](size_t wrapping, size_t output, const nlohmann::json &json,
                       const char *nonce_field, const char *key_field,
                       const nlohmann::json &aad_json) -> int {
@@ -455,47 +481,52 @@ struct EncryptionSnapshotFixture {
       const auto ciphertext = test_base64_decode(json.at(key_field));
       const auto aad = aad_json.dump();
       ASSERT_EQ(nonce.size(), size_t(crypto_aead_xchacha20poly1305_ietf_NPUBBYTES));
-      ASSERT_EQ(ciphertext.size(),
-                keys[output].size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
+      ASSERT_EQ(ciphertext.size(), keys[output].size() + crypto_aead_xchacha20poly1305_ietf_ABYTES);
       unsigned long long size = 0;
       ASSERT_EQ(crypto_aead_xchacha20poly1305_ietf_decrypt(
-          keys[output].data(), &size, nullptr, ciphertext.data(), ciphertext.size(),
-          reinterpret_cast<const unsigned char *>(aad.data()), aad.size(), nonce.data(),
-          keys[wrapping].data()), 0);
+                    keys[output].data(), &size, nullptr, ciphertext.data(), ciphertext.size(),
+                    reinterpret_cast<const unsigned char *>(aad.data()), aad.size(), nonce.data(),
+                    keys[wrapping].data()),
+                0);
       ASSERT_EQ(size, static_cast<unsigned long long>(keys[output].size()));
       return 0;
     };
     ASSERT_EQ(unwrap(0, 1, envelope, "masterNonce", "wrappedMasterKey",
-        nlohmann::json::array({"vnote-master", 1, envelope["vaultId"], "argon2id13",
-                              3, 67108864, envelope["salt"]})), 0);
+                     nlohmann::json::array({"vnote-master", 1, envelope["vaultId"], "argon2id13", 3,
+                                            67108864, envelope["salt"]})),
+              0);
     ASSERT_EQ(unwrap(1, 2, envelope, "notebookNonce", "wrappedNotebookKey",
-        nlohmann::json::array({"vnote-notebook", 1, envelope["vaultId"],
-                              envelope["notebookId"], envelope["notebookKeyId"]})), 0);
-    auto note_aad = nlohmann::json::array({"vnote-note-key", header["version"],
-        envelope["notebookId"], header["notebookKeyId"], header["documentId"],
-        header["kind"], header["objectId"]});
+                     nlohmann::json::array({"vnote-notebook", 1, envelope["vaultId"],
+                                            envelope["notebookId"], envelope["notebookKeyId"]})),
+              0);
+    auto note_aad = nlohmann::json::array(
+        {"vnote-note-key", header["version"], envelope["notebookId"], header["notebookKeyId"],
+         header["documentId"], header["kind"], header["objectId"]});
     if (header.at("version") == 2) {
-      for (const auto *field : {"vaultId", "kdf", "opslimit", "memlimit", "salt",
-                                "masterNonce", "wrappedMasterKey", "notebookNonce",
-                                "wrappedNotebookKey"}) note_aad.push_back(envelope.at(field));
+      for (const auto *field : {"vaultId", "kdf", "opslimit", "memlimit", "salt", "masterNonce",
+                                "wrappedMasterKey", "notebookNonce", "wrappedNotebookKey"})
+        note_aad.push_back(envelope.at(field));
     }
     ASSERT_EQ(unwrap(2, 3, header, "keyNonce", "wrappedNoteKey", note_aad), 0);
     size_t offset = 12 + header_size;
     ASSERT(object.size() >= offset + crypto_secretstream_xchacha20poly1305_HEADERBYTES + 4);
     crypto_secretstream_xchacha20poly1305_state stream;
-    ASSERT_EQ(crypto_secretstream_xchacha20poly1305_init_pull(&stream,
-        reinterpret_cast<const unsigned char *>(object.data() + offset), keys[3].data()), 0);
+    ASSERT_EQ(crypto_secretstream_xchacha20poly1305_init_pull(
+                  &stream, reinterpret_cast<const unsigned char *>(object.data() + offset),
+                  keys[3].data()),
+              0);
     offset += crypto_secretstream_xchacha20poly1305_HEADERBYTES;
     const auto record_size = little32(object, offset);
     offset += 4;
     ASSERT_EQ(offset + record_size, object.size());
-    const auto aad = nlohmann::json::array({"vnote-object", 1, header["kind"],
-        header["documentId"], header["objectId"]}).dump();
+    const auto aad = nlohmann::json::array({"vnote-object", 1, header["kind"], header["documentId"],
+                                            header["objectId"]})
+                         .dump();
     payload.resize(record_size);
     unsigned long long size = 0;
     unsigned char tag = 0;
-    const auto error = crypto_secretstream_xchacha20poly1305_pull(&stream,
-        reinterpret_cast<unsigned char *>(payload.data()), &size, &tag,
+    const auto error = crypto_secretstream_xchacha20poly1305_pull(
+        &stream, reinterpret_cast<unsigned char *>(payload.data()), &size, &tag,
         reinterpret_cast<const unsigned char *>(object.data() + offset), record_size,
         reinterpret_cast<const unsigned char *>(aad.data()), aad.size());
     sodium_memzero(&stream, sizeof(stream));
@@ -525,14 +556,16 @@ struct EncryptionSnapshotFixture {
     crypto_secretstream_xchacha20poly1305_state stream;
     std::array<unsigned char, crypto_secretstream_xchacha20poly1305_HEADERBYTES> stream_header{};
     ASSERT_EQ(crypto_secretstream_xchacha20poly1305_init_push(&stream, stream_header.data(),
-        keys[3].data()), 0);
+                                                              keys[3].data()),
+              0);
     object.append(reinterpret_cast<const char *>(stream_header.data()), stream_header.size());
-    const auto aad = nlohmann::json::array({"vnote-object", 1, header["kind"],
-        header["documentId"], header["objectId"]}).dump();
+    const auto aad = nlohmann::json::array({"vnote-object", 1, header["kind"], header["documentId"],
+                                            header["objectId"]})
+                         .dump();
     std::string ciphertext(payload.size() + crypto_secretstream_xchacha20poly1305_ABYTES, '\0');
     unsigned long long size = 0;
-    const auto error = crypto_secretstream_xchacha20poly1305_push(&stream,
-        reinterpret_cast<unsigned char *>(ciphertext.data()), &size,
+    const auto error = crypto_secretstream_xchacha20poly1305_push(
+        &stream, reinterpret_cast<unsigned char *>(ciphertext.data()), &size,
         reinterpret_cast<const unsigned char *>(payload.data()), payload.size(),
         reinterpret_cast<const unsigned char *>(aad.data()), aad.size(),
         crypto_secretstream_xchacha20poly1305_TAG_FINAL);
@@ -546,14 +579,16 @@ struct EncryptionSnapshotFixture {
   }
 };
 
-
 int initialize_legacy_encryption(EncryptionFixture &fixture) {
   EncryptionSnapshotFixture codec;
   ASSERT_EQ(codec.initialize_legacy(fixture.notebook_id.value), 0);
   write_file(fixture.key_path(), encryption_key_file(codec.envelope.dump()));
-  ASSERT_EQ(assert_key_envelope(read_file_content(fixture.key_path()), fixture.notebook_id.value), 0);
-  ASSERT_EQ(vxcore_encryption_unlock_notebook(fixture.context.value, fixture.notebook_id.value,
-      kEncryptionPassword.data(), kEncryptionPassword.size()), VXCORE_OK);
+  ASSERT_EQ(assert_key_envelope(read_file_content(fixture.key_path()), fixture.notebook_id.value),
+            0);
+  ASSERT_EQ(
+      vxcore_encryption_unlock_notebook(fixture.context.value, fixture.notebook_id.value,
+                                        kEncryptionPassword.data(), kEncryptionPassword.size()),
+      VXCORE_OK);
   return 0;
 }
 
@@ -1445,8 +1480,9 @@ int test_buffer_backup_path_non_ascii() {
   std::string base = get_test_path("test_buffer_backup_non_ascii");
   cleanup_test_dir(base);
   // "3个月临时（自动清空）" as UTF-8.
-  std::string notebook_path =
-      base + "/3\xe4\xb8\xaa\xe6\x9c\x88\xe4\xb8\xb4\xe6\x97\xb6\xef\xbc\x88\xe8\x87\xaa\xe5\x8a\xa8\xe6\xb8\x85\xe7\xa9\xba\xef\xbc\x89";
+  std::string notebook_path = base +
+                              "/3\xe4\xb8\xaa\xe6\x9c\x88\xe4\xb8\xb4\xe6\x97\xb6\xef\xbc\x88\xe8"
+                              "\x87\xaa\xe5\x8a\xa8\xe6\xb8\x85\xe7\xa9\xba\xef\xbc\x89";
 
   VxCoreContextHandle ctx = nullptr;
   VxCoreError err = vxcore_context_create(nullptr, &ctx);
@@ -2075,8 +2111,9 @@ int test_buffer_asset_surface_raw_notebook() {
   ASSERT_EQ(err, VXCORE_OK);
 
   char *notebook_id = nullptr;
-  err = vxcore_notebook_create(ctx, get_test_path("test_buf_asset_surface_rawnb").c_str(),
-                               "{\"name\":\"Raw Asset Surface\"}", VXCORE_NOTEBOOK_RAW, &notebook_id);
+  err =
+      vxcore_notebook_create(ctx, get_test_path("test_buf_asset_surface_rawnb").c_str(),
+                             "{\"name\":\"Raw Asset Surface\"}", VXCORE_NOTEBOOK_RAW, &notebook_id);
   ASSERT_EQ(err, VXCORE_OK);
 
   char *file_id = nullptr;
@@ -2165,7 +2202,8 @@ int test_buffer_insert_asset() {
   const std::string second_bytes("different\0\xff\r\n", 13);
   create_test_file(source_path, second_bytes);
   char *second_path = nullptr;
-  ASSERT_EQ(vxcore_buffer_insert_asset(ctx, buffer_id, source_path.c_str(), &second_path), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_insert_asset(ctx, buffer_id, source_path.c_str(), &second_path),
+            VXCORE_OK);
   ASSERT_NOT_NULL(second_path);
   ASSERT_TRUE(std::string(second_path).find("source_image_1.png") != std::string::npos);
   ASSERT_EQ(read_file_content(notebook_root + "/" + second_path), second_bytes);
@@ -2177,9 +2215,11 @@ int test_buffer_insert_asset() {
   const auto invalid_source = notebook_root + "/directory-source";
   create_directory(invalid_source);
   char *rejected_path = nullptr;
-  ASSERT_EQ(vxcore_buffer_insert_asset(ctx, buffer_id, invalid_source.c_str(), &rejected_path), VXCORE_ERR_IO);
+  ASSERT_EQ(vxcore_buffer_insert_asset(ctx, buffer_id, invalid_source.c_str(), &rejected_path),
+            VXCORE_ERR_IO);
   ASSERT_NULL(rejected_path);
-  for (const auto &entry : std::filesystem::directory_iterator(utf8_to_fs_path(asset_abs_path).parent_path())) {
+  for (const auto &entry :
+       std::filesystem::directory_iterator(utf8_to_fs_path(asset_abs_path).parent_path())) {
     ASSERT_TRUE(fs_path_to_utf8(entry.path().filename()).find(".tmp-") == std::string::npos);
     ASSERT_NE(fs_path_to_utf8(entry.path().filename()), "directory-source");
   }
@@ -2435,7 +2475,6 @@ int test_buffer_delete_attachment() {
   ASSERT_EQ(json.size(), 0u);
   vxcore_string_free(attachments_json);
 
-
   vxcore_string_free(filename);
   vxcore_string_free(file_id);
   vxcore_string_free(buffer_id);
@@ -2516,9 +2555,13 @@ int test_buffer_rename_attachment() {
   const std::string occupied_bytes("occupied\0\xff\r\n", 12);
   create_test_file(occupied_source, occupied_bytes);
   char *occupied_name = nullptr;
-  ASSERT_EQ(vxcore_buffer_insert_attachment(ctx, buffer_id, occupied_source.c_str(), &occupied_name), VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_buffer_insert_attachment(ctx, buffer_id, occupied_source.c_str(), &occupied_name),
+      VXCORE_OK);
   char *suffixed_name = nullptr;
-  ASSERT_EQ(vxcore_buffer_rename_attachment(ctx, buffer_id, new_filename, occupied_name, &suffixed_name), VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_buffer_rename_attachment(ctx, buffer_id, new_filename, occupied_name, &suffixed_name),
+      VXCORE_OK);
   ASSERT_EQ(std::string(suffixed_name), "occupied_1.pdf");
   ASSERT_EQ(read_file_content(assets_path + "/occupied.pdf"), occupied_bytes);
   ASSERT_EQ(read_file_content(assets_path + "/occupied_1.pdf"), "PDF content");
@@ -2526,7 +2569,8 @@ int test_buffer_rename_attachment() {
   ASSERT_FALSE(path_exists(assets_path + "/new_name.pdf"));
   attachments_json = nullptr;
   ASSERT_EQ(vxcore_buffer_list_attachments(ctx, buffer_id, &attachments_json), VXCORE_OK);
-  ASSERT_EQ(nlohmann::json::parse(attachments_json), nlohmann::json::array({"occupied_1.pdf", "occupied.pdf"}));
+  ASSERT_EQ(nlohmann::json::parse(attachments_json),
+            nlohmann::json::array({"occupied_1.pdf", "occupied.pdf"}));
   vxcore_string_free(attachments_json);
   vxcore_string_free(occupied_name);
   vxcore_string_free(suffixed_name);
@@ -3168,9 +3212,11 @@ int test_buffer_asset_unique_name() {
 
   err = vxcore_buffer_insert_asset_raw(ctx, buffer_id, "image.png", data, sizeof(data), &path1);
   ASSERT_EQ(err, VXCORE_OK);
-  err = vxcore_buffer_insert_asset_raw(ctx, buffer_id, "image.png", second_data, sizeof(second_data), &path2);
+  err = vxcore_buffer_insert_asset_raw(ctx, buffer_id, "image.png", second_data,
+                                       sizeof(second_data), &path2);
   ASSERT_EQ(err, VXCORE_OK);
-  err = vxcore_buffer_insert_asset_raw(ctx, buffer_id, "image.png", third_data, sizeof(third_data), &path3);
+  err = vxcore_buffer_insert_asset_raw(ctx, buffer_id, "image.png", third_data, sizeof(third_data),
+                                       &path3);
   ASSERT_EQ(err, VXCORE_OK);
 
   // All paths should be different
@@ -3183,9 +3229,12 @@ int test_buffer_asset_unique_name() {
   ASSERT_TRUE(std::string(path2).find("image_1.png") != std::string::npos);
   ASSERT_TRUE(std::string(path3).find("image_2.png") != std::string::npos);
   const auto root = get_test_path("test_buffer_asset_unique");
-  ASSERT_EQ(read_file_content(root + "/" + path1), std::string(reinterpret_cast<const char *>(data), sizeof(data)));
-  ASSERT_EQ(read_file_content(root + "/" + path2), std::string(reinterpret_cast<const char *>(second_data), sizeof(second_data)));
-  ASSERT_EQ(read_file_content(root + "/" + path3), std::string(reinterpret_cast<const char *>(third_data), sizeof(third_data)));
+  ASSERT_EQ(read_file_content(root + "/" + path1),
+            std::string(reinterpret_cast<const char *>(data), sizeof(data)));
+  ASSERT_EQ(read_file_content(root + "/" + path2),
+            std::string(reinterpret_cast<const char *>(second_data), sizeof(second_data)));
+  ASSERT_EQ(read_file_content(root + "/" + path3),
+            std::string(reinterpret_cast<const char *>(third_data), sizeof(third_data)));
   ASSERT_EQ(vxcore_buffer_close(ctx, buffer_id), VXCORE_OK);
   ASSERT_EQ(vxcore_notebook_close(ctx, notebook_id), VXCORE_OK);
   ASSERT_EQ(vxcore_prepare_shutdown(ctx), VXCORE_OK);
@@ -4304,13 +4353,15 @@ int test_buffer_open_auto_resolve_unindexed_file() {
 
   // Body persistence must not depend on a cached metadata/attachment provider.
   const std::string changed("updated\0unindexed", 17);
-  ASSERT_EQ(vxcore_buffer_set_content_raw(ctx, buffer_id, changed.data(), changed.size()), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_set_content_raw(ctx, buffer_id, changed.data(), changed.size()),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_save(ctx, buffer_id), VXCORE_OK);
   ASSERT_EQ(read_file_content(abs_path), changed);
   write_file(abs_path, "reloaded unindexed");
   ASSERT_EQ(vxcore_buffer_reload(ctx, buffer_id), VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_get_content_raw(ctx, buffer_id, &content_ptr, &content_size), VXCORE_OK);
-  ASSERT_EQ(std::string(static_cast<const char *>(content_ptr), content_size), "reloaded unindexed");
+  ASSERT_EQ(std::string(static_cast<const char *>(content_ptr), content_size),
+            "reloaded unindexed");
   EncryptionTestString asset;
   ASSERT_EQ(vxcore_buffer_get_assets_folder(ctx, buffer_id, &asset.value), VXCORE_ERR_UNSUPPORTED);
   ASSERT_NULL(asset.value);
@@ -4966,8 +5017,6 @@ int test_buffer_external_change_content_aware() {
   return 0;
 }
 
-
-
 int test_encryption_rejects_invalid_initialization_marker() {
   EncryptionFixture fixture;
   ASSERT_EQ(fixture.error, VXCORE_OK);
@@ -4975,8 +5024,8 @@ int test_encryption_rejects_invalid_initialization_marker() {
   const auto notebook = fixture.notebook_id.value;
   auto config = nlohmann::json::parse(read_file_content(fixture.config_path()));
   const auto valid = config;
-  const std::vector<nlohmann::json> invalid = {
-      nullptr, "false", 0, nlohmann::json::array(), nlohmann::json::object()};
+  const std::vector<nlohmann::json> invalid = {nullptr, "false", 0, nlohmann::json::array(),
+                                               nlohmann::json::object()};
   for (const auto &marker : invalid) {
     config["encryptionInitialized"] = marker;
     const auto bytes = config.dump();
@@ -4989,10 +5038,13 @@ int test_encryption_rejects_invalid_initialization_marker() {
     ASSERT_EQ(vxcore_encryption_reconcile_notebook(context, notebook, true),
               VXCORE_ERR_ENCRYPTION_FORMAT);
     VxCoreEncryptionSetupHandle setup = nullptr;
-    ASSERT_EQ(vxcore_encryption_prepare_notebook(context, notebook, nullptr,
-        kEncryptionPassword.data(), kEncryptionPassword.size(), &setup), VXCORE_ERR_ENCRYPTION_FORMAT);
+    ASSERT_EQ(
+        vxcore_encryption_prepare_notebook(context, notebook, nullptr, kEncryptionPassword.data(),
+                                           kEncryptionPassword.size(), &setup),
+        VXCORE_ERR_ENCRYPTION_FORMAT);
     ASSERT_NULL(setup);
-    ASSERT_EQ(vxcore_notebook_update_config(context, notebook, bytes.c_str()), VXCORE_ERR_JSON_PARSE);
+    ASSERT_EQ(vxcore_notebook_update_config(context, notebook, bytes.c_str()),
+              VXCORE_ERR_JSON_PARSE);
     // Omitting the bad field in an ordinary edit cannot erase on-disk corruption.
     ASSERT_EQ(vxcore_notebook_update_config(context, notebook, valid.dump().c_str()),
               VXCORE_ERR_JSON_PARSE);
@@ -5000,13 +5052,13 @@ int test_encryption_rejects_invalid_initialization_marker() {
   }
   ASSERT_EQ(vxcore_notebook_close(context, notebook), VXCORE_OK);
   EncryptionTestString rejected;
-  ASSERT_EQ(vxcore_notebook_open(context, fixture.path.c_str(), &rejected.value), VXCORE_ERR_JSON_PARSE);
+  ASSERT_EQ(vxcore_notebook_open(context, fixture.path.c_str(), &rejected.value),
+            VXCORE_ERR_JSON_PARSE);
   ASSERT_NULL(rejected.value);
   write_file(fixture.config_path(), valid.dump());
   ASSERT_EQ(vxcore_notebook_open(context, fixture.path.c_str(), &rejected.value), VXCORE_OK);
   return 0;
 }
-
 
 int test_encryption_existing_key_reconciliation_is_explicit() {
   EncryptionFixture fixture;
@@ -5027,8 +5079,9 @@ int test_encryption_existing_key_reconciliation_is_explicit() {
   ASSERT(status.at("initialized") == true);
   ASSERT(status.at("encryptionInitialized").is_null());
   ASSERT(status.at("unlocked") == false);
-  ASSERT_EQ(vxcore_encryption_unlock_notebook(context, notebook,
-      kEncryptionPassword.data(), kEncryptionPassword.size()), VXCORE_OK);
+  ASSERT_EQ(vxcore_encryption_unlock_notebook(context, notebook, kEncryptionPassword.data(),
+                                              kEncryptionPassword.size()),
+            VXCORE_OK);
   status = encryption_status(context, notebook);
   ASSERT(status.at("unlocked") == true);
   ASSERT(status.at("encryptionInitialized").is_null());
@@ -5037,14 +5090,15 @@ int test_encryption_existing_key_reconciliation_is_explicit() {
   ASSERT(encryption_file_tree(fixture.path) == before);
   ASSERT_EQ(vxcore_notebook_set_read_only(context, notebook, false), VXCORE_OK);
   // Writable unlock is read-only too. Only the explicit reconcile call migrates.
-  ASSERT_EQ(vxcore_encryption_unlock_notebook(context, notebook,
-      kEncryptionPassword.data(), kEncryptionPassword.size()), VXCORE_OK);
+  ASSERT_EQ(vxcore_encryption_unlock_notebook(context, notebook, kEncryptionPassword.data(),
+                                              kEncryptionPassword.size()),
+            VXCORE_OK);
   ASSERT(encryption_file_tree(fixture.path) == before);
   int changes = 0;
-  const auto count_changes = +[](const char *, const char *, void *userdata) {
-    ++*static_cast<int *>(userdata);
-  };
-  ASSERT_EQ(vxcore_on_event(context, "notebook.config_changed", count_changes, &changes), VXCORE_OK);
+  const auto count_changes =
+      +[](const char *, const char *, void *userdata) { ++*static_cast<int *>(userdata); };
+  ASSERT_EQ(vxcore_on_event(context, "notebook.config_changed", count_changes, &changes),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_reconcile_notebook(context, notebook, false), VXCORE_OK);
   ASSERT_EQ(changes, 1);
   config["encryptionInitialized"] = true;
@@ -5074,12 +5128,14 @@ int test_encryption_cached_unlock_keeps_legacy_marker_unknown() {
   EncryptionTestString sibling;
   const auto sibling_path = get_test_path("legacy_cached_sibling");
   ASSERT_EQ(vxcore_notebook_create(context, sibling_path.c_str(), "{\"name\":\"Sibling\"}",
-                                  VXCORE_NOTEBOOK_BUNDLED, &sibling.value), VXCORE_OK);
+                                   VXCORE_NOTEBOOK_BUNDLED, &sibling.value),
+            VXCORE_OK);
   ASSERT_EQ(initialize_test_encryption(context, sibling.value, notebook), VXCORE_OK);
   const std::string body = "cached unlock body";
   EncryptionTestString note;
   ASSERT_EQ(vxcore_encryption_create_note(context, sibling.value, "", "cached.txt", "text",
-                                          body.data(), body.size(), &note.value), VXCORE_OK);
+                                          body.data(), body.size(), &note.value),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_notebook_close(context, sibling.value), VXCORE_OK);
   const auto config_path = sibling_path + "/vx_notebook/config.json";
   auto config = nlohmann::json::parse(read_file_content(config_path));
@@ -5087,10 +5143,12 @@ int test_encryption_cached_unlock_keeps_legacy_marker_unknown() {
   write_file(config_path, config.dump());
   EncryptionTestString reopened;
   ASSERT_EQ(vxcore_notebook_open_ex(context, sibling_path.c_str(), "{\"readOnly\":true}",
-                                   &reopened.value), VXCORE_OK);
+                                    &reopened.value),
+            VXCORE_OK);
   const auto before = encryption_file_tree(sibling_path);
   EncryptionTestString buffer;
-  ASSERT_EQ(vxcore_buffer_open(context, reopened.value, "cached.txt.vne", &buffer.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_open(context, reopened.value, "cached.txt.vne", &buffer.value),
+            VXCORE_OK);
   const void *data = nullptr;
   size_t size = 0;
   ASSERT_EQ(vxcore_buffer_get_content_raw(context, buffer.value, &data, &size), VXCORE_OK);
@@ -5104,7 +5162,6 @@ int test_encryption_cached_unlock_keeps_legacy_marker_unknown() {
   return 0;
 }
 
-
 int test_encryption_prepare_abandon() {
   EncryptionFixture fixture;
   ASSERT_EQ(fixture.error, VXCORE_OK);
@@ -5117,8 +5174,10 @@ int test_encryption_prepare_abandon() {
   ASSERT_EQ(vxcore_encryption_prepare_notebook(context, notebook_id, nullptr, "", 0, &setup),
             VXCORE_ERR_INVALID_PARAM);
   ASSERT_NULL(setup);
-  ASSERT_EQ(vxcore_encryption_prepare_notebook(context, notebook_id, nullptr,
-      kEncryptionPassword.data(), kEncryptionPassword.size(), &setup), VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_encryption_prepare_notebook(context, notebook_id, nullptr, kEncryptionPassword.data(),
+                                         kEncryptionPassword.size(), &setup),
+      VXCORE_OK);
   ASSERT_NOT_NULL(setup);
   ASSERT(encryption_file_tree(fixture.path) == before);
   ASSERT_EQ(vxcore_encryption_lock_all(context), VXCORE_ERR_INVALID_STATE);
@@ -5148,10 +5207,14 @@ int test_encryption_commit_and_existing_key() {
   const auto before = encryption_file_tree(fixture.path);
   VxCoreEncryptionSetupHandle first = nullptr;
   VxCoreEncryptionSetupHandle competing = nullptr;
-  ASSERT_EQ(vxcore_encryption_prepare_notebook(context, notebook_id, nullptr,
-      kEncryptionPassword.data(), kEncryptionPassword.size(), &first), VXCORE_OK);
-  ASSERT_EQ(vxcore_encryption_prepare_notebook(context, notebook_id, nullptr,
-      kEncryptionPassword.data(), kEncryptionPassword.size(), &competing), VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_encryption_prepare_notebook(context, notebook_id, nullptr, kEncryptionPassword.data(),
+                                         kEncryptionPassword.size(), &first),
+      VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_encryption_prepare_notebook(context, notebook_id, nullptr, kEncryptionPassword.data(),
+                                         kEncryptionPassword.size(), &competing),
+      VXCORE_OK);
   ASSERT(encryption_file_tree(fixture.path) == before);
   ASSERT_EQ(vxcore_encryption_commit_notebook(context, first), VXCORE_OK);
   ASSERT_FALSE(path_exists(fixture.key_path()));
@@ -5184,8 +5247,10 @@ int test_encryption_setup_context_ownership() {
   EncryptionTestContext other;
   ASSERT_EQ(vxcore_context_create(nullptr, &other.value), VXCORE_OK);
   VxCoreEncryptionSetupHandle setup = nullptr;
-  ASSERT_EQ(vxcore_encryption_prepare_notebook(context, notebook_id, nullptr,
-      kEncryptionPassword.data(), kEncryptionPassword.size(), &setup), VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_encryption_prepare_notebook(context, notebook_id, nullptr, kEncryptionPassword.data(),
+                                         kEncryptionPassword.size(), &setup),
+      VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_commit_notebook(other.value, setup), VXCORE_ERR_INVALID_PARAM);
   vxcore_encryption_free_setup(other.value, setup);
   ASSERT_EQ(vxcore_encryption_lock_all(other.value), VXCORE_OK);
@@ -5197,18 +5262,23 @@ int test_encryption_setup_context_ownership() {
   EncryptionTestString abandoned_id;
   const auto abandoned_path = get_test_path("abandoned");
   ASSERT_EQ(vxcore_notebook_create(other.value, abandoned_path.c_str(), "{\"name\":\"Abandoned\"}",
-      VXCORE_NOTEBOOK_BUNDLED, &abandoned_id.value), VXCORE_OK);
+                                   VXCORE_NOTEBOOK_BUNDLED, &abandoned_id.value),
+            VXCORE_OK);
   const auto abandoned_before = encryption_file_tree(abandoned_path);
   ASSERT_EQ(vxcore_encryption_prepare_notebook(other.value, abandoned_id.value, nullptr,
-      kEncryptionPassword.data(), kEncryptionPassword.size(), &setup), VXCORE_OK);
+                                               kEncryptionPassword.data(),
+                                               kEncryptionPassword.size(), &setup),
+            VXCORE_OK);
   vxcore_context_destroy(other.value);
   other.value = nullptr;
   ASSERT(encryption_file_tree(abandoned_path) == abandoned_before);
   ASSERT_EQ(vxcore_context_create(nullptr, &other.value), VXCORE_OK);
   EncryptionTestString reopened_id;
-  ASSERT_EQ(vxcore_notebook_open(other.value, abandoned_path.c_str(), &reopened_id.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_notebook_open(other.value, abandoned_path.c_str(), &reopened_id.value),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_lock_all(other.value), VXCORE_OK);
-  ASSERT(encryption_status(other.value, reopened_id.value) == expected_encryption_status(false, false));
+  ASSERT(encryption_status(other.value, reopened_id.value) ==
+         expected_encryption_status(false, false));
   return 0;
 }
 
@@ -5220,14 +5290,18 @@ int test_encryption_read_only_transitions() {
   const auto before = encryption_file_tree(fixture.path);
   ASSERT_EQ(vxcore_notebook_set_read_only(context, notebook_id, true), VXCORE_OK);
   VxCoreEncryptionSetupHandle setup = nullptr;
-  ASSERT_EQ(vxcore_encryption_prepare_notebook(context, notebook_id, nullptr,
-      kEncryptionPassword.data(), kEncryptionPassword.size(), &setup), VXCORE_ERR_READ_ONLY);
+  ASSERT_EQ(
+      vxcore_encryption_prepare_notebook(context, notebook_id, nullptr, kEncryptionPassword.data(),
+                                         kEncryptionPassword.size(), &setup),
+      VXCORE_ERR_READ_ONLY);
   ASSERT_NULL(setup);
   ASSERT(encryption_file_tree(fixture.path) == before);
 
   ASSERT_EQ(vxcore_notebook_set_read_only(context, notebook_id, false), VXCORE_OK);
-  ASSERT_EQ(vxcore_encryption_prepare_notebook(context, notebook_id, nullptr,
-      kEncryptionPassword.data(), kEncryptionPassword.size(), &setup), VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_encryption_prepare_notebook(context, notebook_id, nullptr, kEncryptionPassword.data(),
+                                         kEncryptionPassword.size(), &setup),
+      VXCORE_OK);
   ASSERT_EQ(vxcore_notebook_set_read_only(context, notebook_id, true), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_commit_notebook(context, setup), VXCORE_ERR_READ_ONLY);
   ASSERT_EQ(vxcore_encryption_commit_notebook(context, setup), VXCORE_ERR_INVALID_PARAM);
@@ -5237,14 +5311,16 @@ int test_encryption_read_only_transitions() {
   ASSERT_EQ(vxcore_notebook_set_read_only(context, notebook_id, false), VXCORE_OK);
   ASSERT_EQ(initialize_test_encryption(context, notebook_id), VXCORE_OK);
   EncryptionTestString note;
-  ASSERT_EQ(vxcore_encryption_create_note(context, notebook_id, "", "readonly.txt", "text",
-      "body", 4, &note.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_encryption_create_note(context, notebook_id, "", "readonly.txt", "text", "body",
+                                          4, &note.value),
+            VXCORE_OK);
   const auto unlocked = encryption_status(context, notebook_id);
   ASSERT_EQ(vxcore_notebook_set_read_only(context, notebook_id, true), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_lock_all(context), VXCORE_OK);
   const auto read_only_files = encryption_file_tree(fixture.path);
   ASSERT_EQ(vxcore_encryption_unlock_note(context, notebook_id, "readonly.txt.vne",
-      kEncryptionPassword.data(), kEncryptionPassword.size()), VXCORE_OK);
+                                          kEncryptionPassword.data(), kEncryptionPassword.size()),
+            VXCORE_OK);
   ASSERT(encryption_status(context, notebook_id) == unlocked);
   ASSERT(encryption_file_tree(fixture.path) == read_only_files);
   return 0;
@@ -5257,11 +5333,13 @@ int test_encryption_failed_unlock_preserves_state() {
   const auto notebook = fixture.notebook_id.value;
   ASSERT_EQ(initialize_test_encryption(context, notebook), VXCORE_OK);
   EncryptionTestString first, second;
-  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "first.txt", "text",
-      "first body", 10, &first.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "first.txt", "text", "first body",
+                                          10, &first.value),
+            VXCORE_OK);
   ASSERT_EQ(initialize_test_encryption(context, notebook), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "second.txt", "text",
-      "second body", 11, &second.value), VXCORE_OK);
+                                          "second body", 11, &second.value),
+            VXCORE_OK);
   const auto path = fixture.path + "/first.txt.vne";
   const auto original = read_file_content(path);
   ASSERT(encrypted_header(original).at("notebookKeyId") !=
@@ -5269,16 +5347,19 @@ int test_encryption_failed_unlock_preserves_state() {
   ASSERT_EQ(vxcore_encryption_lock_all(context), VXCORE_OK);
   const auto before = encryption_file_tree(fixture.path);
   const std::string wrong = "incorrect password";
-  ASSERT_EQ(vxcore_encryption_unlock_note(context, notebook, "first.txt.vne", wrong.data(),
-      wrong.size()), VXCORE_ERR_ENCRYPTION_AUTH_FAILED);
+  ASSERT_EQ(
+      vxcore_encryption_unlock_note(context, notebook, "first.txt.vne", wrong.data(), wrong.size()),
+      VXCORE_ERR_ENCRYPTION_AUTH_FAILED);
   ASSERT(encryption_status(context, notebook, "first.txt.vne").at("unlocked") == false);
   ASSERT(encryption_file_tree(fixture.path) == before);
   for (const auto *name : {"first.txt.vne", "second.txt.vne"}) {
     ASSERT_EQ(vxcore_encryption_unlock_note(context, notebook, name, kEncryptionPassword.data(),
-        kEncryptionPassword.size()), VXCORE_OK);
+                                            kEncryptionPassword.size()),
+              VXCORE_OK);
   }
-  ASSERT_EQ(vxcore_encryption_unlock_note(context, notebook, "first.txt.vne", wrong.data(),
-      wrong.size()), VXCORE_ERR_ENCRYPTION_AUTH_FAILED);
+  ASSERT_EQ(
+      vxcore_encryption_unlock_note(context, notebook, "first.txt.vne", wrong.data(), wrong.size()),
+      VXCORE_ERR_ENCRYPTION_AUTH_FAILED);
   for (const auto *name : {"first.txt.vne", "second.txt.vne"}) {
     ASSERT(encryption_status(context, notebook, name).at("unlocked") == true);
   }
@@ -5324,7 +5405,8 @@ int test_encryption_failed_unlock_preserves_state() {
                          VXCORE_ERR_ENCRYPTION_FORMAT);
   auto duplicate = header.dump();
   duplicate.insert(duplicate.size() - 1, ",\"version\":2");
-  malformed.emplace_back(replace_encrypted_header(original, duplicate), VXCORE_ERR_ENCRYPTION_FORMAT);
+  malformed.emplace_back(replace_encrypted_header(original, duplicate),
+                         VXCORE_ERR_ENCRYPTION_FORMAT);
   auto expensive = header;
   expensive["memlimit"] = 1073741824;
   malformed.emplace_back(replace_encrypted_header(original, expensive.dump()),
@@ -5333,7 +5415,8 @@ int test_encryption_failed_unlock_preserves_state() {
     write_file(path, entry.first);
     const auto damaged_tree = encryption_file_tree(fixture.path);
     ASSERT_EQ(vxcore_encryption_unlock_note(context, notebook, "first.txt.vne",
-        kEncryptionPassword.data(), kEncryptionPassword.size()), entry.second);
+                                            kEncryptionPassword.data(), kEncryptionPassword.size()),
+              entry.second);
     ASSERT_EQ(vxcore_encryption_migrate_note(context, notebook, "first.txt.vne"),
               entry.second == VXCORE_ERR_ENCRYPTION_AUTH_FAILED ? VXCORE_OK : entry.second);
     ASSERT(encryption_file_tree(fixture.path) == damaged_tree);
@@ -5369,10 +5452,12 @@ int test_encryption_rejects_malformed_key_files() {
   malformed.push_back(original.substr(0, original.size() - 1));
   for (const auto &bytes : malformed) {
     write_file(fixture.key_path(), bytes);
-    ASSERT_EQ(vxcore_encryption_unlock_notebook(context, notebook_id,
-        kEncryptionPassword.data(), kEncryptionPassword.size()), VXCORE_ERR_ENCRYPTION_FORMAT);
+    ASSERT_EQ(vxcore_encryption_unlock_notebook(context, notebook_id, kEncryptionPassword.data(),
+                                                kEncryptionPassword.size()),
+              VXCORE_ERR_ENCRYPTION_FORMAT);
     EncryptionTestString status;
-    ASSERT_EQ(vxcore_encryption_get_status(context, notebook_id, nullptr, &status.value), VXCORE_OK);
+    ASSERT_EQ(vxcore_encryption_get_status(context, notebook_id, nullptr, &status.value),
+              VXCORE_OK);
     ASSERT(nlohmann::json::parse(status.value).at("initialized") == false);
     ASSERT_EQ(vxcore_encryption_reconcile_notebook(context, notebook_id, true),
               VXCORE_ERR_ENCRYPTION_FORMAT);
@@ -5380,8 +5465,9 @@ int test_encryption_rejects_malformed_key_files() {
     write_file(fixture.key_path(), original);
     ASSERT(encryption_status(context, notebook_id) == locked);
   }
-  ASSERT_EQ(vxcore_encryption_unlock_notebook(context, notebook_id,
-      kEncryptionPassword.data(), kEncryptionPassword.size()), VXCORE_OK);
+  ASSERT_EQ(vxcore_encryption_unlock_notebook(context, notebook_id, kEncryptionPassword.data(),
+                                              kEncryptionPassword.size()),
+            VXCORE_OK);
   return 0;
 }
 
@@ -5395,19 +5481,23 @@ int test_encryption_notebook_copy_portability() {
     ASSERT_EQ(initialize_test_encryption(context, device_a.notebook_id.value), VXCORE_OK);
     EncryptionTestString first, second_id, second;
     ASSERT_EQ(vxcore_encryption_create_note(context, device_a.notebook_id.value, "", "first.txt",
-        "text", "first", 5, &first.value), VXCORE_OK);
+                                            "text", "first", 5, &first.value),
+              VXCORE_OK);
     const auto second_path = get_test_path("second_notebook");
     ASSERT_EQ(vxcore_notebook_create(context, second_path.c_str(), "{\"name\":\"Second\"}",
-        VXCORE_NOTEBOOK_BUNDLED, &second_id.value), VXCORE_OK);
+                                     VXCORE_NOTEBOOK_BUNDLED, &second_id.value),
+              VXCORE_OK);
     ASSERT_EQ(initialize_test_encryption(context, second_id.value, device_a.notebook_id.value),
               VXCORE_OK);
     ASSERT_EQ(vxcore_encryption_create_note(context, second_id.value, "", "portable.txt", "text",
-        "portable body", 13, &second.value), VXCORE_OK);
+                                            "portable body", 13, &second.value),
+              VXCORE_OK);
     const auto first_key = encrypted_header(read_file_content(device_a.path + "/first.txt.vne"));
     copied_note = read_file_content(second_path + "/portable.txt.vne");
     const auto second_key = encrypted_header(copied_note);
-    for (const auto *field : {"vaultId", "kdf", "opslimit", "memlimit", "salt", "masterNonce",
-                              "wrappedMasterKey"}) ASSERT(first_key.at(field) == second_key.at(field));
+    for (const auto *field :
+         {"vaultId", "kdf", "opslimit", "memlimit", "salt", "masterNonce", "wrappedMasterKey"})
+      ASSERT(first_key.at(field) == second_key.at(field));
     ASSERT(first_key.at("notebookKeyId") != second_key.at("notebookKeyId"));
     ASSERT(first_key.at("wrappedNotebookKey") != second_key.at("wrappedNotebookKey"));
     ASSERT_FALSE(path_exists(second_path + "/vx_notebook/encryption.vne"));
@@ -5421,16 +5511,20 @@ int test_encryption_notebook_copy_portability() {
   for (const bool corrupt_vault : {false, true}) {
     BufferTestTempDirectory device_b_directory;
     ASSERT_TRUE(device_b_directory.valid());
-    if (corrupt_vault) write_file(copied_path + "/vx_notebook/encryption.vne", "unrelated corrupt vault");
+    if (corrupt_vault)
+      write_file(copied_path + "/vx_notebook/encryption.vne", "unrelated corrupt vault");
     const auto config_path = copied_path + "/vx_notebook/config.json";
     auto config = nlohmann::json::parse(read_file_content(config_path));
-    if (corrupt_vault) config["encryptionInitialized"] = true;
-    else config.erase("encryptionInitialized");
+    if (corrupt_vault)
+      config["encryptionInitialized"] = true;
+    else
+      config.erase("encryptionInitialized");
     write_file(config_path, config.dump());
     EncryptionTestContext device_b;
     ASSERT_EQ(vxcore_context_create(nullptr, &device_b.value), VXCORE_OK);
     EncryptionTestString notebook_id;
-    ASSERT_EQ(vxcore_notebook_open(device_b.value, copied_path.c_str(), &notebook_id.value), VXCORE_OK);
+    ASSERT_EQ(vxcore_notebook_open(device_b.value, copied_path.c_str(), &notebook_id.value),
+              VXCORE_OK);
     ASSERT_EQ(std::string(notebook_id.value), expected_id);
     ASSERT(encryption_status(device_b.value, notebook_id.value).at("initialized") == false);
     const auto status = encryption_status(device_b.value, notebook_id.value, "portable.txt.vne");
@@ -5440,18 +5534,22 @@ int test_encryption_notebook_copy_portability() {
     const auto before = encryption_file_tree(copied_path);
     const std::string truncated(kEncryptionPassword.c_str());
     ASSERT_EQ(vxcore_encryption_unlock_note(device_b.value, notebook_id.value, "portable.txt.vne",
-        truncated.data(), truncated.size()), VXCORE_ERR_ENCRYPTION_AUTH_FAILED);
+                                            truncated.data(), truncated.size()),
+              VXCORE_ERR_ENCRYPTION_AUTH_FAILED);
     const auto trimmed = kEncryptionPassword.substr(2, kEncryptionPassword.size() - 4);
     ASSERT_EQ(vxcore_encryption_unlock_note(device_b.value, notebook_id.value, "portable.txt.vne",
-        trimmed.data(), trimmed.size()), VXCORE_ERR_ENCRYPTION_AUTH_FAILED);
+                                            trimmed.data(), trimmed.size()),
+              VXCORE_ERR_ENCRYPTION_AUTH_FAILED);
     ASSERT_EQ(vxcore_encryption_unlock_note(device_b.value, notebook_id.value, "portable.txt.vne",
-        kEncryptionPassword.data(), kEncryptionPassword.size()), VXCORE_OK);
+                                            kEncryptionPassword.data(), kEncryptionPassword.size()),
+              VXCORE_OK);
     ASSERT_EQ(vxcore_encryption_migrate_note(device_b.value, notebook_id.value, "portable.txt.vne"),
               VXCORE_OK);
     ASSERT(encryption_file_tree(copied_path) == before);
     EncryptionTestString buffer;
-    ASSERT_EQ(vxcore_buffer_open(device_b.value, notebook_id.value, "portable.txt.vne", &buffer.value),
-              VXCORE_OK);
+    ASSERT_EQ(
+        vxcore_buffer_open(device_b.value, notebook_id.value, "portable.txt.vne", &buffer.value),
+        VXCORE_OK);
     const void *data = nullptr;
     size_t size = 0;
     ASSERT_EQ(vxcore_buffer_get_content_raw(device_b.value, buffer.value, &data, &size), VXCORE_OK);
@@ -5469,7 +5567,8 @@ int test_plaintext_buffer_independent_of_key_file() {
   const auto context = fixture.context.value;
   const auto notebook_id = fixture.notebook_id.value;
   EncryptionTestString file_id;
-  ASSERT_EQ(vxcore_file_create(context, notebook_id, ".", "ordinary.md", &file_id.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_file_create(context, notebook_id, ".", "ordinary.md", &file_id.value),
+            VXCORE_OK);
   const auto note_path = fixture.path + "/ordinary.md";
   const std::string original = "Plaintext remains editable\n";
   write_file(note_path, original);
@@ -5490,8 +5589,8 @@ int test_plaintext_buffer_independent_of_key_file() {
     ASSERT_EQ(vxcore_buffer_get_content_raw(context, buffer_id.value, &bytes, &size), VXCORE_OK);
     const auto expected = unreadable ? "Saved despite corrupt key\n" : original;
     ASSERT_EQ(std::string(static_cast<const char *>(bytes), size), expected);
-    const std::string saved = unreadable ? "Saved despite unreadable key\n" :
-                                           "Saved despite corrupt key\n";
+    const std::string saved =
+        unreadable ? "Saved despite unreadable key\n" : "Saved despite corrupt key\n";
     ASSERT_EQ(vxcore_buffer_set_content_raw(context, buffer_id.value, saved.data(), saved.size()),
               VXCORE_OK);
     ASSERT_EQ(vxcore_buffer_save(context, buffer_id.value), VXCORE_OK);
@@ -5501,8 +5600,10 @@ int test_plaintext_buffer_independent_of_key_file() {
     ASSERT_EQ(vxcore_buffer_get_content_raw(context, buffer_id.value, &bytes, &size), VXCORE_OK);
     ASSERT_EQ(std::string(static_cast<const char *>(bytes), size), saved);
     ASSERT_EQ(vxcore_buffer_close(context, buffer_id.value), VXCORE_OK);
-    if (unreadable) ASSERT(std::filesystem::is_directory(utf8_to_fs_path(fixture.key_path())));
-    else ASSERT_EQ(read_file_content(fixture.key_path()), corrupt_key);
+    if (unreadable)
+      ASSERT(std::filesystem::is_directory(utf8_to_fs_path(fixture.key_path())));
+    else
+      ASSERT_EQ(read_file_content(fixture.key_path()), corrupt_key);
   }
   return 0;
 }
@@ -5514,14 +5615,16 @@ int test_encryption_status_rejects_malformed_candidates() {
   const auto notebook_id = fixture.notebook_id.value;
   ASSERT_EQ(initialize_test_encryption(context, notebook_id), VXCORE_OK);
   EncryptionTestString suffix_id;
-  ASSERT_EQ(vxcore_file_create(context, notebook_id, ".", "broken.md.vne", &suffix_id.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_file_create(context, notebook_id, ".", "broken.md.vne", &suffix_id.value),
+            VXCORE_OK);
   write_file(fixture.path + "/broken.md.vne", "not encrypted");
   EncryptionTestString status;
   ASSERT_EQ(vxcore_encryption_get_status(context, notebook_id, "broken.md.vne", &status.value),
             VXCORE_ERR_ENCRYPTION_FORMAT);
   ASSERT_NULL(status.value);
   EncryptionTestString marker_id;
-  ASSERT_EQ(vxcore_file_create(context, notebook_id, ".", "marker.md", &marker_id.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_file_create(context, notebook_id, ".", "marker.md", &marker_id.value),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_node_update_metadata(context, notebook_id, "marker.md", "{\"encrypted\":true}"),
             VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_get_status(context, notebook_id, "marker.md", &status.value),
@@ -5636,7 +5739,8 @@ int assert_encrypted_body_roundtrip(EncryptionFixture &fixture, const char *file
   ASSERT_EQ(vxcore_buffer_close(context, buffer.value), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_lock_all(context), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_unlock_note(context, fixture.notebook_id.value, relative.c_str(),
-      kEncryptionPassword.data(), kEncryptionPassword.size()), VXCORE_OK);
+                                          kEncryptionPassword.data(), kEncryptionPassword.size()),
+            VXCORE_OK);
   EncryptionTestString reopened;
   EncryptionTestString reopened_record;
   ASSERT_EQ(vxcore_node_get_config(context, fixture.notebook_id.value, relative.c_str(),
@@ -5673,7 +5777,8 @@ int test_encryption_setup_ignores_unrelated_folder_corruption() {
   EncryptionTestString protected_path;
   const auto hash = encryption_sha256(body);
   ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, "source.md", body.data(), body.size(),
-                                          hash.c_str(), &protected_path.value), VXCORE_OK);
+                                           hash.c_str(), &protected_path.value),
+            VXCORE_OK);
   ASSERT_EQ(std::string(protected_path.value), "source.md.vne");
   ASSERT_EQ(read_file_content(unrelated), malformed);
   // Global identity lookup must still fail closed when its authoritative
@@ -5681,14 +5786,16 @@ int test_encryption_setup_ignores_unrelated_folder_corruption() {
   EncryptionTestString unresolved;
   ASSERT_NE(vxcore_buffer_open_by_node_id(context, file.value, &unresolved.value), VXCORE_OK);
   ASSERT_NULL(unresolved.value);
-  ASSERT_EQ(assert_encrypted_body_roundtrip(fixture, file.value,
-      fixture.path + "/source.md.vne", body, "saved protected body", "backup protected body"), 0);
+  ASSERT_EQ(assert_encrypted_body_roundtrip(fixture, file.value, fixture.path + "/source.md.vne",
+                                            body, "saved protected body", "backup protected body"),
+            0);
   ASSERT_EQ(read_file_content(unrelated), malformed);
   const auto encrypted_bytes = read_file_content(fixture.path + "/source.md.vne");
   const auto encrypted_hash = encryption_sha256(encrypted_bytes);
   EncryptionTestString plain_path;
   ASSERT_EQ(vxcore_encryption_unprotect_note(context, notebook, "source.md.vne", nullptr, 0,
-      encrypted_hash.c_str(), &plain_path.value), VXCORE_OK);
+                                             encrypted_hash.c_str(), &plain_path.value),
+            VXCORE_OK);
   ASSERT_EQ(std::string(plain_path.value), "source.md");
   ASSERT_EQ(read_file_content(fixture.path + "/source.md"), "backup protected body");
   ASSERT_EQ(read_file_content(unrelated), malformed);
@@ -5705,8 +5812,9 @@ int test_encryption_rejects_local_and_indexed_identity_collisions() {
     EncryptionTestString folder, source, other;
     ASSERT_EQ(vxcore_folder_create(context, notebook, "", "Unrelated", &folder.value), VXCORE_OK);
     ASSERT_EQ(vxcore_file_create(context, notebook, "", "source.md", &source.value), VXCORE_OK);
-    ASSERT_EQ(vxcore_file_create(context, notebook, foreign_folder ? "Unrelated" : "",
-        "other.md", &other.value), VXCORE_OK);
+    ASSERT_EQ(vxcore_file_create(context, notebook, foreign_folder ? "Unrelated" : "", "other.md",
+                                 &other.value),
+              VXCORE_OK);
     const std::string body = "keep source content";
     write_file(fixture.path + "/source.md", body);
     const auto parent_config = fixture.path + "/vx_notebook/contents/vx.json";
@@ -5720,11 +5828,13 @@ int test_encryption_rejects_local_and_indexed_identity_collisions() {
     EncryptionTestString converted;
     const auto hash = encryption_sha256(body);
     ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, "source.md", body.data(),
-        body.size(), hash.c_str(), &converted.value), VXCORE_ERR_INVALID_STATE);
+                                             body.size(), hash.c_str(), &converted.value),
+              VXCORE_ERR_INVALID_STATE);
     ASSERT_NULL(converted.value);
     ASSERT(encryption_file_tree(fixture.path) == before);
     EncryptionTestString other_path;
-    ASSERT_EQ(vxcore_node_get_path_by_id(context, notebook, other.value, &other_path.value), VXCORE_OK);
+    ASSERT_EQ(vxcore_node_get_path_by_id(context, notebook, other.value, &other_path.value),
+              VXCORE_OK);
     ASSERT_EQ(std::string(other_path.value), foreign_folder ? "Unrelated/other.md" : "other.md");
   }
   return 0;
@@ -5737,8 +5847,9 @@ int test_encryption_missing_key_candidate_and_runtime_guards() {
   const auto notebook = fixture.notebook_id.value;
   ASSERT_EQ(initialize_legacy_encryption(fixture), 0);
   EncryptionTestString file;
-  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "orphan.txt", "text",
-      "body", 4, &file.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "orphan.txt", "text", "body", 4,
+                                          &file.value),
+            VXCORE_OK);
   ASSERT_EQ(make_legacy_note(fixture, fixture.path + "/orphan.txt.vne"), 0);
   ASSERT_TRUE(std::filesystem::remove(utf8_to_fs_path(fixture.key_path())));
   ASSERT_EQ(vxcore_encryption_lock_all(context), VXCORE_OK);
@@ -5749,7 +5860,8 @@ int test_encryption_missing_key_candidate_and_runtime_guards() {
             VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED);
   ASSERT_NULL(status.value);
   ASSERT_EQ(vxcore_encryption_unlock_note(context, notebook, "orphan.txt.vne",
-      kEncryptionPassword.data(), kEncryptionPassword.size()), VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED);
+                                          kEncryptionPassword.data(), kEncryptionPassword.size()),
+            VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED);
   ASSERT_NE(vxcore_encryption_migrate_note(context, notebook, "orphan.txt.vne"), VXCORE_OK);
   ASSERT(encryption_file_tree(fixture.path) == before);
   // Explicit creation of another context cannot repair or overwrite a lost legacy key.
@@ -5772,8 +5884,6 @@ void capture_encryption_resource(const void *data, size_t size, void *userdata) 
   capture.bytes = size ? std::string(static_cast<const char *>(data), size) : std::string();
 }
 
-
-
 int test_self_contained_snapshot_schema() {
   EncryptionFixture fixture;
   ASSERT_EQ(fixture.error, VXCORE_OK);
@@ -5781,21 +5891,36 @@ int test_self_contained_snapshot_schema() {
   Codec::KeyEnvelope envelope;
   Codec::Key master, notebook_key, note_key;
   ASSERT_EQ(Codec::PrepareNewKeys(fixture.notebook_id.value, kEncryptionPassword.data(),
-      kEncryptionPassword.size(), envelope, master, notebook_key), VXCORE_OK);
+                                  kEncryptionPassword.size(), envelope, master, notebook_key),
+            VXCORE_OK);
   ASSERT_EQ(Codec::GenerateKey(note_key), VXCORE_OK);
   std::string document;
   ASSERT_EQ(Codec::GenerateIdentity(document), VXCORE_OK);
   const std::vector<uint8_t> body = {'b', 'o', 'd', 'y', 0, 'x'};
   const nlohmann::json manifest = {{"editorType", "text"}};
   const auto path = utf8_to_fs_path(fixture.path) / "snapshot.vne";
-  const std::set<std::string> fields = {"version", "kind", "documentId", "objectId",
-      "notebookKeyId", "keyNonce", "wrappedNoteKey", "vaultId", "notebookId", "kdf",
-      "opslimit", "memlimit", "salt", "masterNonce", "wrappedMasterKey", "notebookNonce",
-      "wrappedNotebookKey"};
+  const std::set<std::string> fields = {"version",
+                                        "kind",
+                                        "documentId",
+                                        "objectId",
+                                        "notebookKeyId",
+                                        "keyNonce",
+                                        "wrappedNoteKey",
+                                        "vaultId",
+                                        "notebookId",
+                                        "kdf",
+                                        "opslimit",
+                                        "memlimit",
+                                        "salt",
+                                        "masterNonce",
+                                        "wrappedMasterKey",
+                                        "notebookNonce",
+                                        "wrappedNotebookKey"};
   for (const int revision : {-1, 37}) {
     Codec::ObjectHeader header;
     ASSERT_EQ(Codec::WriteNoteSnapshot(path, envelope, notebook_key, note_key, document, body,
-        manifest, &header, nullptr, revision), VXCORE_OK);
+                                       manifest, &header, nullptr, revision),
+              VXCORE_OK);
     const auto bytes = read_file_content(fs_path_to_utf8(path));
     const auto json = encrypted_header(bytes);
     std::set<std::string> actual;
@@ -5812,7 +5937,8 @@ int test_self_contained_snapshot_schema() {
     std::string payload;
     ASSERT_EQ(independent.load(fixture, bytes, payload), 0);
     const size_t offset = revision < 0 ? 0 : 4;
-    if (revision >= 0) ASSERT_EQ(EncryptionSnapshotFixture::little32(payload, 0), uint32_t(revision));
+    if (revision >= 0)
+      ASSERT_EQ(EncryptionSnapshotFixture::little32(payload, 0), uint32_t(revision));
     ASSERT_EQ(payload.substr(offset + 8, body.size()), std::string(body.begin(), body.end()));
     ASSERT(nlohmann::json::parse(payload.substr(offset + 12 + body.size())) == manifest);
     ASSERT_FALSE(path_exists(fixture.key_path()));
@@ -5868,8 +5994,10 @@ int test_legacy_note_and_backup_migration() {
     const std::string original_body = "legacy persisted body\r\n";
     const std::string backup_body = "legacy unsaved backup\r\n";
     EncryptionTestString file;
-    ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "legacy.md", "markdown",
-        original_body.data(), original_body.size(), &file.value), VXCORE_OK);
+    ASSERT_EQ(
+        vxcore_encryption_create_note(context, notebook, "", "legacy.md", "markdown",
+                                      original_body.data(), original_body.size(), &file.value),
+        VXCORE_OK);
     const auto path = fixture.path + "/legacy.md.vne";
     ASSERT_EQ(make_legacy_note(fixture, path), 0);
     if (backup_present) {
@@ -5925,7 +6053,8 @@ int test_legacy_note_and_backup_migration() {
     EncryptionTestString reopened;
     ASSERT_EQ(vxcore_notebook_open(context, fixture.path.c_str(), &reopened.value), VXCORE_OK);
     ASSERT_EQ(vxcore_encryption_unlock_note(context, notebook, "legacy.md.vne",
-        kEncryptionPassword.data(), kEncryptionPassword.size()), VXCORE_OK);
+                                            kEncryptionPassword.data(), kEncryptionPassword.size()),
+              VXCORE_OK);
     EncryptionTestString buffer;
     ASSERT_EQ(vxcore_buffer_open_by_node_id(context, file.value, &buffer.value), VXCORE_OK);
     const void *data = nullptr;
@@ -5949,14 +6078,16 @@ int test_legacy_migration_rejects_unsafe_boundaries() {
   const auto notebook = fixture.notebook_id.value;
   ASSERT_EQ(initialize_legacy_encryption(fixture), 0);
   EncryptionTestString file;
-  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "legacy.txt", "text",
-      "persisted", 9, &file.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "legacy.txt", "text", "persisted",
+                                          9, &file.value),
+            VXCORE_OK);
   const auto path = fixture.path + "/legacy.txt.vne";
   ASSERT_EQ(make_legacy_note(fixture, path), 0);
   const auto original = read_file_content(path);
   ASSERT_EQ(vxcore_notebook_set_read_only(context, notebook, true), VXCORE_OK);
   auto before = encryption_file_tree(fixture.path);
-  ASSERT_EQ(vxcore_encryption_migrate_note(context, notebook, "legacy.txt.vne"), VXCORE_ERR_READ_ONLY);
+  ASSERT_EQ(vxcore_encryption_migrate_note(context, notebook, "legacy.txt.vne"),
+            VXCORE_ERR_READ_ONLY);
   ASSERT(encryption_file_tree(fixture.path) == before);
   ASSERT_EQ(vxcore_notebook_set_read_only(context, notebook, false), VXCORE_OK);
   EncryptionSnapshotFixture backup_codec;
@@ -5983,12 +6114,14 @@ int test_legacy_migration_rejects_unsafe_boundaries() {
   size_t size = 0;
   ASSERT_EQ(vxcore_buffer_get_content_raw(context, buffer.value, &data, &size), VXCORE_OK);
   ASSERT_EQ(std::string(static_cast<const char *>(data), size), "persisted");
-  ASSERT_EQ(vxcore_encryption_migrate_note(context, notebook, "legacy.txt.vne"), VXCORE_ERR_INVALID_STATE);
+  ASSERT_EQ(vxcore_encryption_migrate_note(context, notebook, "legacy.txt.vne"),
+            VXCORE_ERR_INVALID_STATE);
   ASSERT_EQ(read_file_content(path), original);
   ASSERT_EQ(vxcore_buffer_close(context, buffer.value), VXCORE_OK);
   std::unique_ptr<vxcore::EncryptionKeySource> source;
-  ASSERT_EQ(vxcore::EncryptionKeySource::Read(utf8_to_fs_path(path),
-      utf8_to_fs_path(fixture.path + "/vx_notebook"), source), VXCORE_OK);
+  ASSERT_EQ(vxcore::EncryptionKeySource::Read(
+                utf8_to_fs_path(path), utf8_to_fs_path(fixture.path + "/vx_notebook"), source),
+            VXCORE_OK);
   auto replacement = encrypted_header(original);
   replacement["objectId"] = EncryptionSnapshotFixture::identity();
   write_file(path, replace_encrypted_header(original, replacement.dump()));
@@ -6002,6 +6135,147 @@ int test_legacy_migration_rejects_unsafe_boundaries() {
   ASSERT_EQ(vxcore_encryption_migrate_note(context, notebook, "legacy.txt.vne"),
             VXCORE_ERR_ENCRYPTION_LOCKED);
   ASSERT(encryption_file_tree(fixture.path) == before);
+  return 0;
+}
+
+int test_protected_move_ignores_unrelated_broken_subfolder() {
+  EncryptionFixture fixture(true);
+  ASSERT_EQ(fixture.error, VXCORE_OK);
+  const auto context = fixture.context.value;
+  const auto notebook = fixture.notebook_id.value;
+  ASSERT_EQ(initialize_test_encryption(context, notebook), VXCORE_OK);
+
+  // Create an unrelated subfolder and delete its vx.json to simulate a broken subfolder entry.
+  EncryptionTestString broken_parent, missing_child, dest_folder, file;
+  ASSERT_EQ(vxcore_folder_create(context, notebook, "", "BrokenParent", &broken_parent.value),
+            VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_folder_create(context, notebook, "BrokenParent", "MissingChild", &missing_child.value),
+      VXCORE_OK);
+  std::error_code ec;
+  std::filesystem::remove(utf8_to_fs_path(fixture.path) / "vx_notebook" / "contents" /
+                              "BrokenParent" / "MissingChild" / "vx.json",
+                          ec);
+  ASSERT_FALSE(ec);
+
+  const std::string body = "# PROTECTED_MOVE_BODY\r\n";
+  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "secret.md", "markdown",
+                                          body.data(), body.size(), &file.value),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_folder_create(context, notebook, "", "Moved", &dest_folder.value), VXCORE_OK);
+
+  // Moving the protected note must succeed and must not trigger recovery-required state.
+  ASSERT_EQ(vxcore_node_move(context, notebook, "secret.md.vne", "Moved"), VXCORE_OK);
+  ASSERT_FALSE(path_exists(fixture.path + "/secret.md.vne"));
+  ASSERT_TRUE(path_exists(fixture.path + "/Moved/secret.md.vne"));
+
+  // Verify the moved note is still readable after unlocking (no recovery-required lockout).
+  ASSERT_EQ(vxcore_encryption_lock_all(context), VXCORE_OK);
+  ASSERT_EQ(vxcore_encryption_unlock_note(context, notebook, "Moved/secret.md.vne",
+                                          kEncryptionPassword.data(), kEncryptionPassword.size()),
+            VXCORE_OK);
+  return 0;
+}
+
+int test_protected_move_rejects_destination_id_collision() {
+  EncryptionFixture fixture(true);
+  ASSERT_EQ(fixture.error, VXCORE_OK);
+  const auto context = fixture.context.value;
+  const auto notebook = fixture.notebook_id.value;
+  ASSERT_EQ(initialize_test_encryption(context, notebook), VXCORE_OK);
+
+  EncryptionTestString file, dest_folder, other_file;
+  const std::string body = "# PROTECTED_COLLISION_BODY\r\n";
+  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "secret.md", "markdown",
+                                          body.data(), body.size(), &file.value),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_folder_create(context, notebook, "", "Moved", &dest_folder.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_file_create(context, notebook, "Moved", "other.md", &other_file.value),
+            VXCORE_OK);
+
+  // Inject a colliding ID on a differently named file in the destination folder's vx.json.
+  const std::string dest_cfg_path = fixture.path + "/vx_notebook/contents/Moved/vx.json";
+  auto dest_json = nlohmann::json::parse(read_file_content(dest_cfg_path));
+  dest_json["files"][0]["id"] = std::string(file.value);
+  const std::string injected = dest_json.dump(2);
+  write_file(dest_cfg_path, injected);
+
+  const std::string before_src = read_file_content(fixture.path + "/secret.md.vne");
+  ASSERT_EQ(vxcore_node_move(context, notebook, "secret.md.vne", "Moved"),
+            VXCORE_ERR_INVALID_STATE);
+  ASSERT_TRUE(path_exists(fixture.path + "/secret.md.vne"));
+  ASSERT_FALSE(path_exists(fixture.path + "/Moved/secret.md.vne"));
+  ASSERT_EQ(read_file_content(fixture.path + "/secret.md.vne"), before_src);
+  ASSERT_EQ(read_file_content(dest_cfg_path), injected);
+  return 0;
+}
+
+int test_protected_move_rejects_unrelated_sibling_id_collision() {
+  EncryptionFixture fixture(true);
+  ASSERT_EQ(fixture.error, VXCORE_OK);
+  const auto context = fixture.context.value;
+  const auto notebook = fixture.notebook_id.value;
+  ASSERT_EQ(initialize_test_encryption(context, notebook), VXCORE_OK);
+
+  EncryptionTestString file, src_sibling, dest_folder, dest_sibling;
+  const std::string body = "# PROTECTED_SIBLING_COLLISION_BODY\r\n";
+  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "secret.md", "markdown",
+                                          body.data(), body.size(), &file.value),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_file_create(context, notebook, "", "src_sib.md", &src_sibling.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_folder_create(context, notebook, "", "Moved", &dest_folder.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_file_create(context, notebook, "Moved", "dst_sib.md", &dest_sibling.value),
+            VXCORE_OK);
+
+  // Two OTHER records (not secret.md.vne) share an ID across source and destination.
+  const std::string dest_cfg_path = fixture.path + "/vx_notebook/contents/Moved/vx.json";
+  auto dest_json = nlohmann::json::parse(read_file_content(dest_cfg_path));
+  dest_json["files"][0]["id"] = std::string(src_sibling.value);
+  const std::string injected = dest_json.dump(2);
+  write_file(dest_cfg_path, injected);
+
+  ASSERT_EQ(vxcore_node_move(context, notebook, "secret.md.vne", "Moved"),
+            VXCORE_ERR_INVALID_STATE);
+  ASSERT_TRUE(path_exists(fixture.path + "/secret.md.vne"));
+  ASSERT_FALSE(path_exists(fixture.path + "/Moved/secret.md.vne"));
+  // Must NOT have entered recovery-required lockout: unlocking the note still works.
+  ASSERT_EQ(vxcore_encryption_lock_all(context), VXCORE_OK);
+  ASSERT_EQ(vxcore_encryption_unlock_note(context, notebook, "secret.md.vne",
+                                          kEncryptionPassword.data(), kEncryptionPassword.size()),
+            VXCORE_OK);
+  return 0;
+}
+
+int test_protected_move_missing_dest_ancestor_fails_cleanly() {
+  EncryptionFixture fixture(true);
+  ASSERT_EQ(fixture.error, VXCORE_OK);
+  const auto context = fixture.context.value;
+  const auto notebook = fixture.notebook_id.value;
+  ASSERT_EQ(initialize_test_encryption(context, notebook), VXCORE_OK);
+
+  EncryptionTestString file, parent_a, child_b, extra_file;
+  const std::string body = "# PROTECTED_MISSING_ANCESTOR_BODY\r\n";
+  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "secret.md", "markdown",
+                                          body.data(), body.size(), &file.value),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_folder_create(context, notebook, "", "AncParent", &parent_a.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_folder_create(context, notebook, "AncParent", "DestChild", &child_b.value),
+            VXCORE_OK);
+
+  // Remove AncParent/vx.json while leaving AncParent/DestChild/vx.json intact.
+  std::error_code ec;
+  std::filesystem::remove(
+      utf8_to_fs_path(fixture.path) / "vx_notebook" / "contents" / "AncParent" / "vx.json", ec);
+  ASSERT_FALSE(ec);
+
+  // Move must fail pre-publication and MUST NOT leave the notebook in recovery-required lockout.
+  ASSERT_EQ(vxcore_node_move(context, notebook, "secret.md.vne", "AncParent/DestChild"),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_TRUE(path_exists(fixture.path + "/secret.md.vne"));
+  ASSERT_FALSE(path_exists(fixture.path + "/AncParent/DestChild/secret.md.vne"));
+  // Notebook remains writable (no recovery lockout).
+  ASSERT_EQ(vxcore_file_create(context, notebook, "", "still_writable.md", &extra_file.value),
+            VXCORE_OK);
   return 0;
 }
 
@@ -6086,8 +6360,8 @@ int test_encryption_note_through_aliased_parent() {
   ASSERT_EQ(vxcore_notebook_open(context, fixture.path.c_str(), &reopened.value), VXCORE_OK);
   ASSERT_FALSE(std::filesystem::exists(residue));
   ASSERT_EQ(read_file_content(protected_absolute), live_ciphertext);
-  ASSERT_EQ(vxcore_encryption_unlock_note(context, reopened.value, "source.md.vne", kEncryptionPassword.data(),
-                                              kEncryptionPassword.size()),
+  ASSERT_EQ(vxcore_encryption_unlock_note(context, reopened.value, "source.md.vne",
+                                          kEncryptionPassword.data(), kEncryptionPassword.size()),
             VXCORE_OK);
   EncryptionTestString after_recovery;
   const std::string recovered_body = "after recovery\r\n";
@@ -6162,7 +6436,8 @@ int test_encryption_rejects_links_within_notebook() {
   ASSERT_EQ(initialize_test_encryption(context, fixture.notebook_id.value), VXCORE_OK);
   EncryptionTestString note;
   ASSERT_EQ(vxcore_encryption_create_note(context, fixture.notebook_id.value, "", "private.txt",
-      "text", "body", 4, &note.value), VXCORE_OK);
+                                          "text", "body", 4, &note.value),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_notebook_close(context, fixture.notebook_id.value), VXCORE_OK);
   const auto link = fs_path_to_utf8(fixture.directory.path() / "root-link");
   ASSERT_TRUE(vxcore_test::create_junction(fixture.path, link));
@@ -6174,7 +6449,8 @@ int test_encryption_rejects_links_within_notebook() {
   const auto open_error = vxcore_notebook_open(context, link.c_str(), &reopened.value);
   if (open_error == VXCORE_OK) {
     ASSERT_EQ(vxcore_encryption_unlock_note(context, reopened.value, "private.txt.vne",
-        kEncryptionPassword.data(), kEncryptionPassword.size()), VXCORE_ERR_INVALID_STATE);
+                                            kEncryptionPassword.data(), kEncryptionPassword.size()),
+              VXCORE_ERR_INVALID_STATE);
   } else {
     // Recovery may reject the unsafe root before any key source is consulted.
     ASSERT_EQ(open_error, VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED);
@@ -6214,29 +6490,34 @@ int test_encryption_create_note_transaction() {
   for (const auto &item : cases) {
     EncryptionTestString file;
     ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", item.name, item.editor,
-        item.body.data(), item.body.size(), &file.value), VXCORE_OK);
+                                            item.body.data(), item.body.size(), &file.value),
+              VXCORE_OK);
     ASSERT_NOT_NULL(file.value);
     ASSERT_FALSE(path_exists(fixture.path + "/" + item.name));
     const auto path = fixture.path + "/" + item.name + ".vne";
     ASSERT_EQ(read_file_content(path).find("PRIVATE_CREATED_BODY_7e9d"), std::string::npos);
     ASSERT(encrypted_header(read_file_content(path)).at("version") == 2);
-    ASSERT_EQ(assert_encrypted_body_roundtrip(fixture, file.value, path, item.body,
-        item.saved, item.backup), 0);
+    ASSERT_EQ(assert_encrypted_body_roundtrip(fixture, file.value, path, item.body, item.saved,
+                                              item.backup),
+              0);
   }
   const auto before = encryption_file_tree(fixture.path);
   EncryptionTestString duplicate;
-  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "created.md", "markdown",
-      "", 0, &duplicate.value), VXCORE_ERR_ALREADY_EXISTS);
+  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "created.md", "markdown", "", 0,
+                                          &duplicate.value),
+            VXCORE_ERR_ALREADY_EXISTS);
   ASSERT_NULL(duplicate.value);
   ASSERT(encryption_file_tree(fixture.path) == before);
   ASSERT_EQ(vxcore_notebook_set_read_only(context, notebook, true), VXCORE_OK);
-  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "readonly.txt", "text",
-      "", 0, &duplicate.value), VXCORE_ERR_READ_ONLY);
+  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "readonly.txt", "text", "", 0,
+                                          &duplicate.value),
+            VXCORE_ERR_READ_ONLY);
   ASSERT_NULL(duplicate.value);
   ASSERT(encryption_file_tree(fixture.path) == before);
   ASSERT_EQ(vxcore_notebook_set_read_only(context, notebook, false), VXCORE_OK);
-  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "empty.txt", "text",
-      "", 0, &duplicate.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "empty.txt", "text", "", 0,
+                                          &duplicate.value),
+            VXCORE_OK);
   EncryptionTestString empty;
   ASSERT_EQ(vxcore_buffer_open_by_node_id(context, duplicate.value, &empty.value), VXCORE_OK);
   const void *data = nullptr;
@@ -6267,13 +6548,15 @@ int test_encryption_with_empty_sync_directory() {
   const auto source = fixture.path + "/source.md";
   write_file(source, body);
   const auto hash = encryption_sha256(body);
-  ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, "source.md", body.data(),
-      body.size(), hash.c_str(), &converted.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, "source.md", body.data(), body.size(),
+                                           hash.c_str(), &converted.value),
+            VXCORE_OK);
   ASSERT_EQ(std::string(converted.value), "source.md.vne");
   ASSERT_FALSE(path_exists(source));
   const auto encrypted_path = fixture.path + "/" + converted.value;
   ASSERT_EQ(assert_encrypted_body_roundtrip(fixture, file.value, encrypted_path, body,
-      body + "saved", body + "recovered"), 0);
+                                            body + "saved", body + "recovered"),
+            0);
   ASSERT_EQ(read_file_content(encrypted_path).find(body), std::string::npos);
   ASSERT_TRUE(std::filesystem::is_empty(git_path));
   return 0;
@@ -6415,7 +6698,8 @@ int test_encryption_sync_state_error_is_distinct() {
             VXCORE_ERR_NOT_FOUND);
   ASSERT_NULL(status.value);
   ASSERT_EQ(vxcore_encryption_unlock_notebook(context, notebook, kEncryptionPassword.data(),
-      kEncryptionPassword.size()), VXCORE_ERR_ENCRYPTION_SYNC_STATE);
+                                              kEncryptionPassword.size()),
+            VXCORE_ERR_ENCRYPTION_SYNC_STATE);
   ASSERT(encryption_status(context, notebook).at("initialized") == false);
   ASSERT(encryption_file_tree(fixture.path) == before);
   return 0;
@@ -6430,7 +6714,8 @@ int test_key_conflict_blocks_cached_protected_body() {
   EncryptionTestString file, buffer, ordinary;
   const std::string body = "protected cached body";
   ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "private.md", "markdown",
-      body.data(), body.size(), &file.value), VXCORE_OK);
+                                          body.data(), body.size(), &file.value),
+            VXCORE_OK);
   ASSERT_EQ(make_legacy_note(fixture, fixture.path + "/private.md.vne"), 0);
   ASSERT_EQ(vxcore_buffer_open_by_node_id(context, file.value, &buffer.value), VXCORE_OK);
   EncryptionTestGitRepository repository;
@@ -6453,10 +6738,12 @@ int test_key_conflict_blocks_cached_protected_body() {
   ASSERT_EQ(git_index_write(index.get()), 0);
   const void *data = reinterpret_cast<const void *>(1);
   size_t size = 1;
-  ASSERT_EQ(vxcore_buffer_get_content_raw(context, buffer.value, &data, &size), VXCORE_ERR_SYNC_CONFLICT);
+  ASSERT_EQ(vxcore_buffer_get_content_raw(context, buffer.value, &data, &size),
+            VXCORE_ERR_SYNC_CONFLICT);
   ASSERT_NULL(data);
   ASSERT_EQ(size, size_t(0));
-  ASSERT_EQ(vxcore_buffer_set_content_raw(context, buffer.value, "rejected", 8), VXCORE_ERR_SYNC_CONFLICT);
+  ASSERT_EQ(vxcore_buffer_set_content_raw(context, buffer.value, "rejected", 8),
+            VXCORE_ERR_SYNC_CONFLICT);
   ASSERT_EQ(vxcore_file_create(context, notebook, "", "ordinary.md", &ordinary.value), VXCORE_OK);
   EncryptionTestString plain;
   ASSERT_EQ(vxcore_buffer_open_by_node_id(context, ordinary.value, &plain.value), VXCORE_OK);
@@ -6477,8 +6764,8 @@ int test_key_conflict_blocks_cached_protected_body() {
             VXCORE_ERR_ENCRYPTION_SYNC_STATE);
   ASSERT_NULL(data);
   ASSERT_EQ(size, size_t(0));
-  ASSERT_TRUE(std::filesystem::remove(
-      utf8_to_fs_path(git_repository_path(repository.value)) / "HEAD"));
+  ASSERT_TRUE(
+      std::filesystem::remove(utf8_to_fs_path(git_repository_path(repository.value)) / "HEAD"));
   EncryptionTestString status;
   ASSERT_EQ(vxcore_encryption_get_status(context, notebook, "private.md.vne", &status.value),
             VXCORE_ERR_ENCRYPTION_SYNC_STATE);
@@ -6510,7 +6797,8 @@ int test_encryption_protect_body_only() {
   write_file(imported_source, attachment);
   EncryptionTestString attachment_name;
   ASSERT_EQ(vxcore_buffer_insert_attachment(context, buffer.value, imported_source.c_str(),
-      &attachment_name.value), VXCORE_OK);
+                                            &attachment_name.value),
+            VXCORE_OK);
   ASSERT_EQ(std::string(attachment_name.value), "salary-private.txt");
   EncryptionTestString assets;
   ASSERT_EQ(vxcore_node_get_attachments_folder(context, notebook, "source.md", &assets.value),
@@ -6524,7 +6812,8 @@ int test_encryption_protect_body_only() {
   write_file(image, image_body);
   write_file(comments, comment_body);
   ASSERT_EQ(vxcore_node_update_metadata(context, notebook, "source.md",
-      "{\"custom\":\"unchanged\",\"commentCount\":1}"), VXCORE_OK);
+                                        "{\"custom\":\"unchanged\",\"commentCount\":1}"),
+            VXCORE_OK);
   EncryptionTestString metadata_before, attachments_before;
   ASSERT_EQ(vxcore_node_get_metadata(context, notebook, "source.md", &metadata_before.value),
             VXCORE_OK);
@@ -6533,7 +6822,8 @@ int test_encryption_protect_body_only() {
   const auto assets_before = encryption_file_tree(assets.value);
   const std::string asset_prefix = "vx_assets/" + std::string(file.value) + "/";
   const std::string dirty = body + "![image](" + asset_prefix + "original%20image.png)\r\n" +
-      "[attachment](" + asset_prefix + "salary-private.txt)\n<!-- comment:kept -->\r\n";
+                            "[attachment](" + asset_prefix +
+                            "salary-private.txt)\n<!-- comment:kept -->\r\n";
   ASSERT_EQ(vxcore_buffer_set_content_raw(context, buffer.value, dirty.data(), dirty.size()),
             VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_write_backup(context, buffer.value), VXCORE_OK);
@@ -6542,40 +6832,47 @@ int test_encryption_protect_body_only() {
   const auto before = encryption_file_tree(fixture.path);
   EncryptionTestString output;
   ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, "source.md", dirty.data(),
-      dirty.size(), nullptr, &output.value), VXCORE_ERR_NULL_POINTER);
+                                           dirty.size(), nullptr, &output.value),
+            VXCORE_ERR_NULL_POINTER);
   ASSERT_NULL(output.value);
   ASSERT(encryption_file_tree(fixture.path) == before);
   ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, "source.md", dirty.data(),
-      dirty.size(), "not-a-sha256", &output.value), VXCORE_ERR_INVALID_PARAM);
+                                           dirty.size(), "not-a-sha256", &output.value),
+            VXCORE_ERR_INVALID_PARAM);
   ASSERT_NULL(output.value);
   ASSERT(encryption_file_tree(fixture.path) == before);
   // Hash the original file bytes, not the dirty body or normalized buffer text.
   ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, "source.md", dirty.data(),
-      dirty.size(), dirty_hash.c_str(), &output.value), VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+                                           dirty.size(), dirty_hash.c_str(), &output.value),
+            VXCORE_ERR_FILE_CHANGED_OUTSIDE);
   ASSERT_NULL(output.value);
   ASSERT(encryption_file_tree(fixture.path) == before);
   write_file(source_path, body + "external writer\r\n");
   const auto externally_changed = encryption_file_tree(fixture.path);
   ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, "source.md", dirty.data(),
-      dirty.size(), source_hash.c_str(), &output.value), VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+                                           dirty.size(), source_hash.c_str(), &output.value),
+            VXCORE_ERR_FILE_CHANGED_OUTSIDE);
   ASSERT_NULL(output.value);
   ASSERT(encryption_file_tree(fixture.path) == externally_changed);
   write_file(source_path, body);
   ASSERT_EQ(vxcore_notebook_set_read_only(context, notebook, true), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, "source.md", dirty.data(),
-      dirty.size(), source_hash.c_str(), &output.value), VXCORE_ERR_READ_ONLY);
+                                           dirty.size(), source_hash.c_str(), &output.value),
+            VXCORE_ERR_READ_ONLY);
   ASSERT_NULL(output.value);
   ASSERT(encryption_file_tree(fixture.path) == before);
   ASSERT_EQ(vxcore_notebook_set_read_only(context, notebook, false), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_lock_all(context), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, "source.md", dirty.data(),
-      dirty.size(), source_hash.c_str(), &output.value), VXCORE_ERR_ENCRYPTION_LOCKED);
+                                           dirty.size(), source_hash.c_str(), &output.value),
+            VXCORE_ERR_ENCRYPTION_LOCKED);
   ASSERT_NULL(output.value);
   ASSERT(encryption_file_tree(fixture.path) == before);
   // No note exists for this ephemeral context yet; explicitly create a fresh one.
   ASSERT_EQ(initialize_test_encryption(context, notebook), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, "source.md", dirty.data(),
-      dirty.size(), source_hash.c_str(), &output.value), VXCORE_OK);
+                                           dirty.size(), source_hash.c_str(), &output.value),
+            VXCORE_OK);
   ASSERT_EQ(std::string(output.value), "source.md.vne");
   ASSERT_FALSE(path_exists(source_path));
   ASSERT_FALSE(path_exists(source_path + ".vswp"));
@@ -6595,12 +6892,14 @@ int test_encryption_protect_body_only() {
             VXCORE_OK);
   ASSERT(nlohmann::json::parse(attachments_after.value) ==
          nlohmann::json::parse(attachments_before.value));
-  ASSERT_EQ(vxcore_node_get_attachments_folder(context, notebook, output.value, &assets_after.value),
-            VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_node_get_attachments_folder(context, notebook, output.value, &assets_after.value),
+      VXCORE_OK);
   ASSERT_EQ(std::string(assets_after.value), std::string(assets.value));
   ASSERT_EQ(vxcore_buffer_close(context, buffer.value), VXCORE_OK);
   ASSERT_EQ(assert_encrypted_body_roundtrip(fixture, file.value, fixture.path + "/" + output.value,
-      dirty, dirty + "Saved\r\n", dirty + "Recovered\r\n"), 0);
+                                            dirty, dirty + "Saved\r\n", dirty + "Recovered\r\n"),
+            0);
   ASSERT(encryption_file_tree(assets.value) == assets_before);
   for (const auto &entry : encryption_file_tree(fixture.path)) {
     ASSERT_EQ(entry.second.find("PRIVATE_CONVERTED_BODY_7e9d"), std::string::npos);
@@ -6632,13 +6931,15 @@ int test_encryption_protect_configured_editors() {
     ASSERT_EQ(vxcore_file_create(context, notebook, "", item.first, &file.value), VXCORE_OK);
     write_file(fixture.path + "/" + item.first, item.second);
     const auto hash = encryption_sha256(item.second);
-    ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, item.first,
-        item.second.data(), item.second.size(), hash.c_str(), &output.value), VXCORE_OK);
+    ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, item.first, item.second.data(),
+                                             item.second.size(), hash.c_str(), &output.value),
+              VXCORE_OK);
     ASSERT_EQ(std::string(output.value), std::string(item.first) + ".vne");
     ASSERT_FALSE(path_exists(fixture.path + "/" + item.first));
-    ASSERT_EQ(assert_encrypted_body_roundtrip(fixture, file.value,
-        fixture.path + "/" + output.value, item.second, item.second + "\r\n",
-        item.second + "\n\n"), 0);
+    ASSERT_EQ(
+        assert_encrypted_body_roundtrip(fixture, file.value, fixture.path + "/" + output.value,
+                                        item.second, item.second + "\r\n", item.second + "\n\n"),
+        0);
   }
   EncryptionTestString unsupported, rejected;
   ASSERT_EQ(vxcore_file_create(context, notebook, "", "configured-pdf.md", &unsupported.value),
@@ -6647,11 +6948,13 @@ int test_encryption_protect_configured_editors() {
   write_file(fixture.path + "/configured-pdf.md", markdown);
   const auto hash = encryption_sha256(markdown);
   const auto before = encryption_file_tree(fixture.path);
-  ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, "configured-pdf.md",
-      markdown.data(), markdown.size(), hash.c_str(), &rejected.value), VXCORE_ERR_UNSUPPORTED);
+  ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, "configured-pdf.md", markdown.data(),
+                                           markdown.size(), hash.c_str(), &rejected.value),
+            VXCORE_ERR_UNSUPPORTED);
   ASSERT_NULL(rejected.value);
   ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "also-pdf.md", "markdown",
-      markdown.data(), markdown.size(), &rejected.value), VXCORE_ERR_UNSUPPORTED);
+                                          markdown.data(), markdown.size(), &rejected.value),
+            VXCORE_ERR_UNSUPPORTED);
   ASSERT_NULL(rejected.value);
   ASSERT(encryption_file_tree(fixture.path) == before);
   ASSERT_EQ(vxcore_filetype_set(context, original_types.dump().c_str()), VXCORE_OK);
@@ -6664,11 +6967,12 @@ int assert_unprotected_note_writable(EncryptionFixture &fixture, const char *fil
   const auto context = fixture.context.value;
   ASSERT_EQ(vxcore_encryption_lock_all(context), VXCORE_OK);
   EncryptionTestString resolved, config, buffer;
-  ASSERT_EQ(vxcore_node_get_path_by_id(context, fixture.notebook_id.value, file_id,
-                                      &resolved.value), VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_node_get_path_by_id(context, fixture.notebook_id.value, file_id, &resolved.value),
+      VXCORE_OK);
   ASSERT_EQ(std::string(resolved.value), path);
-  ASSERT_EQ(vxcore_node_get_config(context, fixture.notebook_id.value, path.c_str(),
-                                  &config.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_node_get_config(context, fixture.notebook_id.value, path.c_str(), &config.value),
+            VXCORE_OK);
   const auto record = nlohmann::json::parse(config.value);
   ASSERT_EQ(record["id"], file_id);
   ASSERT_FALSE(record["metadata"].contains("encrypted"));
@@ -6708,14 +7012,17 @@ int test_encryption_unprotect_body_only() {
   write_file(imported, attachment);
   EncryptionTestString attachment_name, assets;
   ASSERT_EQ(vxcore_buffer_insert_attachment(context, ordinary.value, imported.c_str(),
-                                            &attachment_name.value), VXCORE_OK);
+                                            &attachment_name.value),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_node_get_attachments_folder(context, notebook, "source.md", &assets.value),
             VXCORE_OK);
   write_file(std::string(assets.value) + "/image.png", std::string("\x89PNG\r\n\x1a\n\0image", 14));
   write_file(std::string(assets.value) + "/comments.json",
              "{\"version\":1,\"comments\":[{\"text\":\"keep comment\"}]}\r\n");
-  ASSERT_EQ(vxcore_node_update_metadata(context, notebook, "source.md",
-      "{\"custom\":{\"nested\":[1,true,\"kept\"]},\"commentCount\":1}"), VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_node_update_metadata(context, notebook, "source.md",
+                                  "{\"custom\":{\"nested\":[1,true,\"kept\"]},\"commentCount\":1}"),
+      VXCORE_OK);
   ASSERT_EQ(vxcore_tag_create(context, notebook, "kept"), VXCORE_OK);
   ASSERT_EQ(vxcore_tag_create(context, notebook, "second"), VXCORE_OK);
   ASSERT_EQ(vxcore_file_update_tags(context, notebook, "source.md", "[\"kept\",\"second\"]"),
@@ -6726,7 +7033,9 @@ int test_encryption_unprotect_body_only() {
   EncryptionTestString protected_path;
   const auto original_hash = encryption_sha256(persisted);
   ASSERT_EQ(vxcore_encryption_protect_note(context, notebook, "source.md", persisted.data(),
-      persisted.size(), original_hash.c_str(), &protected_path.value), VXCORE_OK);
+                                           persisted.size(), original_hash.c_str(),
+                                           &protected_path.value),
+            VXCORE_OK);
   ASSERT_EQ(std::string(protected_path.value), "source.md.vne");
   EncryptionTestString protected_buffer;
   ASSERT_EQ(vxcore_buffer_open_by_node_id(context, file.value, &protected_buffer.value), VXCORE_OK);
@@ -6735,23 +7044,28 @@ int test_encryption_unprotect_body_only() {
   ASSERT_EQ(vxcore_buffer_get_content_raw(context, protected_buffer.value, &loaded, &loaded_size),
             VXCORE_OK);
   const auto prefix = "vx_assets/" + std::string(file.value) + "/";
-  const std::string dirty = "\xEF\xBB\xBF# current dirty writer\r\n![separate](" + prefix +
-      "image.png)\r\n[attachment](" + prefix + "attachment.bin)\r\n![embedded][inline]\r\n"
+  const std::string dirty =
+      "\xEF\xBB\xBF# current dirty writer\r\n![separate](" + prefix +
+      "image.png)\r\n[attachment](" + prefix +
+      "attachment.bin)\r\n![embedded][inline]\r\n"
       "[inline]: data:image/png;base64,iVBORw0KGgo=\r\n<!-- comment:kept -->\r\n";
-  ASSERT_EQ(vxcore_buffer_set_content_raw(context, protected_buffer.value, dirty.data(), dirty.size()),
-            VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_buffer_set_content_raw(context, protected_buffer.value, dirty.data(), dirty.size()),
+      VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_write_backup(context, protected_buffer.value), VXCORE_OK);
   ASSERT_EQ(read_file_content(source + ".vne.vswp").substr(0, 8), std::string("VNOTEE1\0", 8));
   const auto assets_before = encryption_file_tree(assets.value);
   const auto config_path = fixture.path + "/vx_notebook/contents/vx.json";
   const auto before = nlohmann::json::parse(read_file_content(config_path));
   EncryptionTestString attachments_before;
-  ASSERT_EQ(vxcore_node_list_attachments(context, notebook, "source.md.vne",
-                                         &attachments_before.value), VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_node_list_attachments(context, notebook, "source.md.vne", &attachments_before.value),
+      VXCORE_OK);
   const auto hash = encryption_sha256(read_file_content(source + ".vne"));
   EncryptionTestString output;
   ASSERT_EQ(vxcore_encryption_unprotect_note(context, notebook, "source.md.vne", dirty.data(),
-      dirty.size(), hash.c_str(), &output.value), VXCORE_OK);
+                                             dirty.size(), hash.c_str(), &output.value),
+            VXCORE_OK);
   ASSERT_EQ(std::string(output.value), "source.md");
   ASSERT_EQ(read_file_content(source), dirty);
   ASSERT_FALSE(path_exists(source + ".vne"));
@@ -6777,8 +7091,9 @@ int test_encryption_unprotect_body_only() {
             VXCORE_OK);
   ASSERT(nlohmann::json::parse(attachments_after.value) ==
          nlohmann::json::parse(attachments_before.value));
-  ASSERT_EQ(vxcore_node_get_attachments_folder(context, notebook, output.value, &assets_after.value),
-            VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_node_get_attachments_folder(context, notebook, output.value, &assets_after.value),
+      VXCORE_OK);
   ASSERT_EQ(std::string(assets_after.value), std::string(assets.value));
   ASSERT_EQ(vxcore_tag_find_files(context, notebook, "[\"kept\",\"second\"]", "AND", &tagged.value),
             VXCORE_OK);
@@ -6803,7 +7118,8 @@ int test_encryption_unprotect_persisted_and_empty_body() {
   const BodyCase cases[] = {
       {"text.txt", "text", "renamed.txt.VnE", std::string("text\0with NUL\r\n", 15), false},
       {"map.emind", "mindmap", nullptr, "{\r\n\"root\":{\"text\":\"persisted map\"}}\r\n", false},
-      {"empty.txt", "text", nullptr, "this must not survive the explicit empty override\r\n", true}};
+      {"empty.txt", "text", nullptr, "this must not survive the explicit empty override\r\n",
+       true}};
   for (const auto &item : cases) {
     EncryptionFixture fixture;
     ASSERT_EQ(fixture.error, VXCORE_OK);
@@ -6812,7 +7128,8 @@ int test_encryption_unprotect_persisted_and_empty_body() {
     ASSERT_EQ(initialize_test_encryption(context, notebook), VXCORE_OK);
     EncryptionTestString file;
     ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", item.name, item.editor,
-        item.body.data(), item.body.size(), &file.value), VXCORE_OK);
+                                            item.body.data(), item.body.size(), &file.value),
+              VXCORE_OK);
     const std::string original = std::string(item.name) + ".vne";
     std::string selected = original;
     if (item.renamed) {
@@ -6824,7 +7141,9 @@ int test_encryption_unprotect_persisted_and_empty_body() {
     EncryptionTestString output;
     const char empty_body = '\0';
     ASSERT_EQ(vxcore_encryption_unprotect_note(context, notebook, selected.c_str(),
-        item.empty_override ? &empty_body : nullptr, 0, hash.c_str(), &output.value), VXCORE_OK);
+                                               item.empty_override ? &empty_body : nullptr, 0,
+                                               hash.c_str(), &output.value),
+              VXCORE_OK);
     ASSERT_EQ(std::string(output.value), target);
     const auto expected = item.empty_override ? std::string() : item.body;
     ASSERT_TRUE(path_exists(fixture.path + "/" + target));
@@ -6842,12 +7161,12 @@ int test_encryption_unprotect_persisted_and_empty_body() {
 }
 
 int assert_unprotect_rejected(EncryptionFixture &fixture, const char *path, const void *body,
-                                size_t size, const char *hash, VxCoreError expected) {
+                              size_t size, const char *hash, VxCoreError expected) {
   const auto before = encryption_file_tree(fixture.path);
   char sentinel = 0;
   char *output = &sentinel;
-  const auto result = vxcore_encryption_unprotect_note(fixture.context.value,
-      fixture.notebook_id.value, path, body, size, hash, &output);
+  const auto result = vxcore_encryption_unprotect_note(
+      fixture.context.value, fixture.notebook_id.value, path, body, size, hash, &output);
   ASSERT_EQ(result, expected);
   ASSERT_NULL(output);
   ASSERT(encryption_file_tree(fixture.path) == before);
@@ -6864,7 +7183,8 @@ int test_encryption_unprotect_rejects_unsafe_conversion() {
   const std::string body = "# authenticated original\r\n";
   const std::string dirty = "caller override must never bypass authentication\r\n";
   ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "unsafe.md", "markdown",
-      body.data(), body.size(), &file.value), VXCORE_OK);
+                                          body.data(), body.size(), &file.value),
+            VXCORE_OK);
   const auto source = fixture.path + "/unsafe.md.vne";
   const auto original = read_file_content(source);
   const auto digest = encryption_sha256(original);
@@ -6882,12 +7202,14 @@ int test_encryption_unprotect_rejects_unsafe_conversion() {
             VXCORE_ERR_ENCRYPTION_AUTH_FAILED);
   ASSERT(encryption_file_tree(fixture.path) == locked_tree);
   ASSERT_EQ(reject("unsafe.md.vne", digest.c_str(), VXCORE_ERR_ENCRYPTION_LOCKED), 0);
-  ASSERT_EQ(vxcore_encryption_unlock_note(context, notebook, "unsafe.md.vne", kEncryptionPassword.data(),
-                                             kEncryptionPassword.size()), VXCORE_OK);
+  ASSERT_EQ(vxcore_encryption_unlock_note(context, notebook, "unsafe.md.vne",
+                                          kEncryptionPassword.data(), kEncryptionPassword.size()),
+            VXCORE_OK);
   ASSERT_EQ(reject(nullptr, digest.c_str(), VXCORE_ERR_NULL_POINTER), 0);
   ASSERT_EQ(reject("unsafe.md.vne", nullptr, VXCORE_ERR_NULL_POINTER), 0);
   ASSERT_EQ(assert_unprotect_rejected(fixture, "unsafe.md.vne", nullptr, 1, digest.c_str(),
-                                       VXCORE_ERR_NULL_POINTER), 0);
+                                      VXCORE_ERR_NULL_POINTER),
+            0);
   ASSERT_EQ(reject("unsafe.md.vne", "not-a-digest", VXCORE_ERR_INVALID_PARAM), 0);
   const auto plaintext_digest = encryption_sha256(body);
   ASSERT_EQ(reject("unsafe.md.vne", plaintext_digest.c_str(), VXCORE_ERR_FILE_CHANGED_OUTSIDE), 0);
@@ -6910,12 +7232,15 @@ int test_encryption_unprotect_rejects_unsafe_conversion() {
   EncryptionSnapshotFixture codec;
   std::string payload;
   ASSERT_EQ(codec.load(fixture, original, payload), 0);
-  const nlohmann::json legacy = {{"editorType", "markdown"}, {"resources",
-      nlohmann::json::array({{{"resourceId", "11111111-1111-4111-8111-111111111111"},
-          {"objectId", "22222222-2222-4222-8222-222222222222"},
-          {"name", "legacy.png"}, {"mediaType", "image/png"}, {"role", "image"}}})}};
+  const nlohmann::json legacy = {
+      {"editorType", "markdown"},
+      {"resources", nlohmann::json::array({{{"resourceId", "11111111-1111-4111-8111-111111111111"},
+                                            {"objectId", "22222222-2222-4222-8222-222222222222"},
+                                            {"name", "legacy.png"},
+                                            {"mediaType", "image/png"},
+                                            {"role", "image"}}})}};
   for (const auto &manifest : {legacy.dump(), std::string("{\"editorType\":\"text\"}"),
-                              std::string("{\"editorType\":\"pdf\"}"), std::string("{}")}) {
+                               std::string("{\"editorType\":\"pdf\"}"), std::string("{}")}) {
     std::string encoded;
     ASSERT_EQ(codec.encode(body, manifest, encoded), 0);
     write_file(source, encoded);
@@ -6939,12 +7264,15 @@ int test_encryption_unprotect_rejects_unsafe_conversion() {
   EncryptionTestString raw_notebook;
   const auto raw_path = fs_path_to_utf8(fixture.directory.path() / "raw-notebook");
   ASSERT_EQ(vxcore_notebook_create(context, raw_path.c_str(), "{\"name\":\"Raw\"}",
-                                   VXCORE_NOTEBOOK_RAW, &raw_notebook.value), VXCORE_OK);
+                                   VXCORE_NOTEBOOK_RAW, &raw_notebook.value),
+            VXCORE_OK);
   write_file(raw_path + "/outside.md.vne", original);
   const auto raw_before = encryption_file_tree(raw_path);
   EncryptionTestString raw_output;
-  ASSERT_EQ(vxcore_encryption_unprotect_note(context, raw_notebook.value, "outside.md.vne",
-      dirty.data(), dirty.size(), digest.c_str(), &raw_output.value), VXCORE_ERR_UNSUPPORTED);
+  ASSERT_EQ(
+      vxcore_encryption_unprotect_note(context, raw_notebook.value, "outside.md.vne", dirty.data(),
+                                       dirty.size(), digest.c_str(), &raw_output.value),
+      VXCORE_ERR_UNSUPPORTED);
   ASSERT_NULL(raw_output.value);
   ASSERT(encryption_file_tree(raw_path) == raw_before);
   EncryptionTestString ordinary, folder, missing;
@@ -6960,8 +7288,9 @@ int test_encryption_unprotect_rejects_unsafe_conversion() {
   ASSERT_EQ(reject("broken.md.vne", digest.c_str(), VXCORE_ERR_ENCRYPTION_FORMAT), 0);
   const auto outside = fs_path_to_utf8(fixture.directory.path() / "outside.md.vne");
   write_file(outside, original);
-  for (const auto &path : {std::string("../unsafe.md.vne"), std::string("vx_notebook/encryption.vne"),
-                           outside, std::string("unsafe.md.vne/child.vne")}) {
+  for (const auto &path :
+       {std::string("../unsafe.md.vne"), std::string("vx_notebook/encryption.vne"), outside,
+        std::string("unsafe.md.vne/child.vne")}) {
     ASSERT_EQ(reject(path.c_str(), digest.c_str(), VXCORE_ERR_INVALID_PARAM), 0);
     ASSERT_EQ(read_file_content(outside), original);
   }
@@ -6970,7 +7299,8 @@ int test_encryption_unprotect_rejects_unsafe_conversion() {
   EncryptionTestString linked_folder, linked_file;
   ASSERT_EQ(vxcore_folder_create(context, notebook, "", "Linked", &linked_folder.value), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "Linked", "private.md", "markdown",
-      body.data(), body.size(), &linked_file.value), VXCORE_OK);
+                                          body.data(), body.size(), &linked_file.value),
+            VXCORE_OK);
   const auto linked = utf8_to_fs_path(fixture.path) / "Linked";
   const auto physical = fixture.directory.path() / "escaped-content";
   std::error_code ec;
@@ -6979,8 +7309,8 @@ int test_encryption_unprotect_rejects_unsafe_conversion() {
   fixture.link.path = fs_path_to_utf8(linked);
   ASSERT_TRUE(vxcore_test::create_junction(fs_path_to_utf8(physical), fixture.link.path));
   const auto physical_before = encryption_file_tree(fs_path_to_utf8(physical));
-  const auto linked_hash = encryption_sha256(read_file_content(
-      fs_path_to_utf8(physical / "private.md.vne")));
+  const auto linked_hash =
+      encryption_sha256(read_file_content(fs_path_to_utf8(physical / "private.md.vne")));
   ASSERT_EQ(reject("Linked/private.md.vne", linked_hash.c_str(), VXCORE_ERR_INVALID_PARAM), 0);
   ASSERT(encryption_file_tree(fs_path_to_utf8(physical)) == physical_before);
   ASSERT_EQ(read_file_content(fixture.key_path()), "unrelated corrupt key envelope");
@@ -6997,14 +7327,15 @@ int test_encryption_unprotect_conflicts_and_backups() {
   const std::string body = "persisted body\r\n";
   const std::string dirty = "authoritative captured body\r\n";
   ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "conflict.md", "markdown",
-      body.data(), body.size(), &file.value), VXCORE_OK);
+                                          body.data(), body.size(), &file.value),
+            VXCORE_OK);
   const auto target = fixture.path + "/conflict.md";
   const auto source = target + ".vne";
   const auto ciphertext = read_file_content(source);
   const auto hash = encryption_sha256(ciphertext);
   auto reject = [&](const void *override_body, size_t size, VxCoreError error) {
-    return assert_unprotect_rejected(fixture, "conflict.md.vne", override_body, size,
-                                      hash.c_str(), error);
+    return assert_unprotect_rejected(fixture, "conflict.md.vne", override_body, size, hash.c_str(),
+                                     error);
   };
   for (const auto &occupied : {std::string("unrelated destination\r\n"), dirty}) {
     write_file(target, occupied);
@@ -7026,7 +7357,8 @@ int test_encryption_unprotect_conflicts_and_backups() {
   const void *data = nullptr;
   size_t size = 0;
   ASSERT_EQ(vxcore_buffer_get_content_raw(context, buffer.value, &data, &size), VXCORE_OK);
-  ASSERT_EQ(vxcore_buffer_set_content_raw(context, buffer.value, dirty.data(), dirty.size()), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_set_content_raw(context, buffer.value, dirty.data(), dirty.size()),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_write_backup(context, buffer.value), VXCORE_OK);
   const auto backup = read_file_content(source + ".vswp");
   ASSERT_EQ(backup.substr(0, 8), std::string("VNOTEE1\0", 8));
@@ -7041,7 +7373,8 @@ int test_encryption_unprotect_conflicts_and_backups() {
   write_file(fixture.path + "/unrelated.md.vswp", "unrelated backup is not transaction-owned");
   EncryptionTestString output;
   ASSERT_EQ(vxcore_encryption_unprotect_note(context, notebook, "conflict.md.vne", dirty.data(),
-      dirty.size(), hash.c_str(), &output.value), VXCORE_OK);
+                                             dirty.size(), hash.c_str(), &output.value),
+            VXCORE_OK);
   ASSERT_EQ(std::string(output.value), "conflict.md");
   ASSERT_EQ(read_file_content(target), dirty);
   ASSERT_FALSE(path_exists(source));
@@ -7079,8 +7412,8 @@ struct UnprotectRecoveryFixture {
   std::string key_bytes;
   std::string assets_path;
   std::map<std::string, std::string> assets_before;
-  const std::string body = std::string("\xEF\xBB\xBF# authorized recovered body\r\n") +
-                           std::string("NUL\0tail\r\n", 10);
+  const std::string body =
+      std::string("\xEF\xBB\xBF# authorized recovered body\r\n") + std::string("NUL\0tail\r\n", 10);
   nlohmann::json journal;
 
   int prepare(UnprotectRecoveryState state) {
@@ -7090,7 +7423,8 @@ struct UnprotectRecoveryFixture {
     ASSERT_EQ(initialize_legacy_encryption(notebook), 0);
     const std::string original = "# protected before interruption\r\n";
     ASSERT_EQ(vxcore_encryption_create_note(context, notebook_id, "", "recovery.md", "markdown",
-        original.data(), original.size(), &file.value), VXCORE_OK);
+                                            original.data(), original.size(), &file.value),
+              VXCORE_OK);
     ASSERT_EQ(vxcore_tag_create(context, notebook_id, "recovery"), VXCORE_OK);
     ASSERT_EQ(vxcore_file_update_tags(context, notebook_id, "recovery.md.vne", "[\"recovery\"]"),
               VXCORE_OK);
@@ -7105,11 +7439,13 @@ struct UnprotectRecoveryFixture {
     const auto imported = fs_path_to_utf8(notebook.directory.path() / "recovery-attachment.txt");
     write_file(imported, "retained attachment\r\n");
     ASSERT_EQ(vxcore_buffer_insert_attachment(context, buffer.value, imported.c_str(),
-                                              &attachment_name.value), VXCORE_OK);
+                                              &attachment_name.value),
+              VXCORE_OK);
     ASSERT_EQ(vxcore_buffer_get_assets_folder(context, buffer.value, &assets.value), VXCORE_OK);
     assets_path = assets.value;
     write_file(assets_path + "/comments.json", "{\"comments\":[\"retained\"]}");
-    ASSERT_EQ(vxcore_buffer_set_content_raw(context, buffer.value, body.data(), body.size()), VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_set_content_raw(context, buffer.value, body.data(), body.size()),
+              VXCORE_OK);
     ASSERT_EQ(vxcore_buffer_write_backup(context, buffer.value), VXCORE_OK);
     backup_bytes = read_file_content(source_path + ".vswp");
     ASSERT_EQ(vxcore_buffer_close(context, buffer.value), VXCORE_OK);
@@ -7139,8 +7475,8 @@ struct UnprotectRecoveryFixture {
     after_config = config.dump(2);
     const std::string transaction_id = "33333333-3333-4333-8333-333333333333";
     const std::string object_id = "44444444-4444-4444-8444-444444444444";
-    const auto header = nlohmann::json::parse(source_bytes.substr(
-        12, EncryptionSnapshotFixture::little32(source_bytes, 8)));
+    const auto header = nlohmann::json::parse(
+        source_bytes.substr(12, EncryptionSnapshotFixture::little32(source_bytes, 8)));
     ASSERT_NE(header["documentId"], file.value);
     directory = notebook.path + "/vx_notebook/vx_transfer/encryption/" + transaction_id;
     stage_path = directory + "/" + object_id + ".plain";
@@ -7149,21 +7485,34 @@ struct UnprotectRecoveryFixture {
     const auto absolute = [](const std::string &path) {
       return std::filesystem::weakly_canonical(utf8_to_fs_path(path)).generic_u8string();
     };
-    journal = {{"version", 3}, {"operation", "unprotect"}, {"transactionId", transaction_id},
-        {"notebookId", notebook_id}, {"phase", "prepared"}, {"parentPath", "."},
-        {"sourcePath", "recovery.md.vne"}, {"targetPath", "recovery.md"}, {"fileId", file.value},
-        {"documentId", header["documentId"]}, {"editorType", "markdown"}, {"modifiedUtc", modified},
+    journal = {
+        {"version", 3},
+        {"operation", "unprotect"},
+        {"transactionId", transaction_id},
+        {"notebookId", notebook_id},
+        {"phase", "prepared"},
+        {"parentPath", "."},
+        {"sourcePath", "recovery.md.vne"},
+        {"targetPath", "recovery.md"},
+        {"fileId", file.value},
+        {"documentId", header["documentId"]},
+        {"editorType", "markdown"},
+        {"modifiedUtc", modified},
         {"beforeConfigSha256", encryption_sha256(before_config)},
         {"afterConfigSha256", encryption_sha256(after_config)},
-        {"objects", nlohmann::json::array({{{"objectId", object_id}, {"kind", "plaintext"},
+        {"objects", nlohmann::json::array({{{"objectId", object_id},
+                                            {"kind", "plaintext"},
                                             {"sha256", encryption_sha256(body)}}})},
-        {"preconditions", nlohmann::json::array({
-            {{"path", absolute(notebook.key_path())}, {"sha256", encryption_sha256(key_bytes)}},
-            {{"path", absolute(source_path)}, {"sha256", encryption_sha256(source_bytes)}},
-            {{"path", absolute(source_path + ".vswp")}, {"sha256", encryption_sha256(backup_bytes)}}})},
-        {"cleanup", nlohmann::json::array({
-            {{"path", "recovery.md.vne"}, {"sha256", encryption_sha256(source_bytes)}},
-            {{"path", "recovery.md.vne.vswp"}, {"sha256", encryption_sha256(backup_bytes)}}})}};
+        {"preconditions",
+         nlohmann::json::array(
+             {{{"path", absolute(notebook.key_path())}, {"sha256", encryption_sha256(key_bytes)}},
+              {{"path", absolute(source_path)}, {"sha256", encryption_sha256(source_bytes)}},
+              {{"path", absolute(source_path + ".vswp")},
+               {"sha256", encryption_sha256(backup_bytes)}}})},
+        {"cleanup",
+         nlohmann::json::array(
+             {{{"path", "recovery.md.vne"}, {"sha256", encryption_sha256(source_bytes)}},
+              {{"path", "recovery.md.vne.vswp"}, {"sha256", encryption_sha256(backup_bytes)}}})}};
     if (state != UnprotectRecoveryState::Prepared && state != UnprotectRecoveryState::StagingOnly) {
       write_file(target_path, body);
       journal["phase"] = "publishing";
@@ -7191,15 +7540,16 @@ struct UnprotectRecoveryFixture {
 };
 
 int test_encryption_unprotect_recovery() {
-  for (const auto state : {UnprotectRecoveryState::Prepared, UnprotectRecoveryState::PublishedBody,
-                           UnprotectRecoveryState::PublishedConfig,
-                           UnprotectRecoveryState::CommittedPartial,
-                           UnprotectRecoveryState::CommittedClean}) {
+  for (const auto state :
+       {UnprotectRecoveryState::Prepared, UnprotectRecoveryState::PublishedBody,
+        UnprotectRecoveryState::PublishedConfig, UnprotectRecoveryState::CommittedPartial,
+        UnprotectRecoveryState::CommittedClean}) {
     UnprotectRecoveryFixture fixture;
     ASSERT_EQ(fixture.prepare(state), 0);
     EncryptionTestString reopened;
     ASSERT_EQ(vxcore_notebook_open(fixture.notebook.context.value, fixture.notebook.path.c_str(),
-                                   &reopened.value), VXCORE_OK);
+                                   &reopened.value),
+              VXCORE_OK);
     ASSERT_EQ(std::string(reopened.value), std::string(fixture.notebook.notebook_id.value));
     ASSERT_EQ(encryption_status(fixture.notebook.context.value, reopened.value)["unlocked"], false);
     ASSERT_EQ(read_file_content(fixture.target_path), fixture.body);
@@ -7213,16 +7563,19 @@ int test_encryption_unprotect_recovery() {
     ASSERT(encryption_file_tree(fixture.assets_path) == fixture.assets_before);
     EncryptionTestString attachments, tagged;
     ASSERT_EQ(vxcore_node_list_attachments(fixture.notebook.context.value, reopened.value,
-        "recovery.md", &attachments.value), VXCORE_OK);
+                                           "recovery.md", &attachments.value),
+              VXCORE_OK);
     ASSERT(nlohmann::json::parse(attachments.value) ==
            nlohmann::json::array({"recovery-attachment.txt"}));
     ASSERT_EQ(vxcore_tag_find_files(fixture.notebook.context.value, reopened.value,
-        "[\"recovery\"]", "AND", &tagged.value), VXCORE_OK);
+                                    "[\"recovery\"]", "AND", &tagged.value),
+              VXCORE_OK);
     const auto tags = nlohmann::json::parse(tagged.value);
     ASSERT_EQ(tags["matchCount"], 1);
     ASSERT_EQ(tags["matches"][0]["fileName"], "recovery.md");
-    ASSERT_EQ(assert_unprotected_note_writable(fixture.notebook, fixture.file.value,
-                                               "recovery.md", fixture.body), 0);
+    ASSERT_EQ(assert_unprotected_note_writable(fixture.notebook, fixture.file.value, "recovery.md",
+                                               fixture.body),
+              0);
     const auto saved = read_file_content(fixture.target_path);
     // Restart preserves the local index; explicit notebook close removes it.
     vxcore_context_destroy(fixture.notebook.context.value);
@@ -7230,15 +7583,18 @@ int test_encryption_unprotect_recovery() {
     ASSERT_EQ(vxcore_context_create(nullptr, &fixture.notebook.context.value), VXCORE_OK);
     EncryptionTestString reopened_again;
     ASSERT_EQ(vxcore_notebook_open(fixture.notebook.context.value, fixture.notebook.path.c_str(),
-                                   &reopened_again.value), VXCORE_OK);
-    ASSERT_EQ(assert_unprotected_note_writable(fixture.notebook, fixture.file.value,
-                                               "recovery.md", saved), 0);
+                                   &reopened_again.value),
+              VXCORE_OK);
+    ASSERT_EQ(assert_unprotected_note_writable(fixture.notebook, fixture.file.value, "recovery.md",
+                                               saved),
+              0);
   }
   UnprotectRecoveryFixture orphan;
   ASSERT_EQ(orphan.prepare(UnprotectRecoveryState::StagingOnly), 0);
   EncryptionTestString reopened;
   ASSERT_EQ(vxcore_notebook_open(orphan.notebook.context.value, orphan.notebook.path.c_str(),
-                                 &reopened.value), VXCORE_OK);
+                                 &reopened.value),
+            VXCORE_OK);
   ASSERT_FALSE(path_exists(orphan.directory));
   ASSERT_FALSE(path_exists(orphan.target_path));
   ASSERT_EQ(read_file_content(orphan.source_path), orphan.source_bytes);
@@ -7247,34 +7603,84 @@ int test_encryption_unprotect_recovery() {
   ASSERT_EQ(read_file_content(orphan.notebook.key_path()), orphan.key_bytes);
   ASSERT(encryption_file_tree(orphan.assets_path) == orphan.assets_before);
   ASSERT_EQ(encryption_status(orphan.notebook.context.value, reopened.value,
-                              "recovery.md.vne")["encrypted"], true);
+                              "recovery.md.vne")["encrypted"],
+            true);
   ASSERT_EQ(encryption_status(orphan.notebook.context.value, reopened.value)["unlocked"], false);
   return 0;
 }
 
 int test_encryption_unprotect_recovery_rejects_changed_inputs() {
   enum class Changed {
-    Target, TargetBackup, Config, Source, Backup, Key, Stage, MissingStage, WrongStageSuffix,
-    SourcePath, TargetPath, ParentPath, CleanupPath, ConditionPath, DocumentId, ObjectKind,
-    ExtraObject, ObjectId, Version, Operation, MissingOperation, VersionTwoOperation, ExtraKey,
-    ExtraObjectKey, SourceMetadata, ResultMetadata, PublishedSource, PublishedBackup,
-    PublishedKey, CommittedTarget
+    Target,
+    TargetBackup,
+    Config,
+    Source,
+    Backup,
+    Key,
+    Stage,
+    MissingStage,
+    WrongStageSuffix,
+    SourcePath,
+    TargetPath,
+    ParentPath,
+    CleanupPath,
+    ConditionPath,
+    DocumentId,
+    ObjectKind,
+    ExtraObject,
+    ObjectId,
+    Version,
+    Operation,
+    MissingOperation,
+    VersionTwoOperation,
+    ExtraKey,
+    ExtraObjectKey,
+    SourceMetadata,
+    ResultMetadata,
+    PublishedSource,
+    PublishedBackup,
+    PublishedKey,
+    CommittedTarget
   };
-  for (const auto changed : {Changed::Target, Changed::TargetBackup, Changed::Config,
-      Changed::Source, Changed::Backup, Changed::Key, Changed::Stage, Changed::MissingStage,
-      Changed::WrongStageSuffix, Changed::SourcePath, Changed::TargetPath, Changed::ParentPath,
-      Changed::CleanupPath, Changed::ConditionPath, Changed::DocumentId, Changed::ObjectKind,
-      Changed::ExtraObject, Changed::ObjectId, Changed::Version, Changed::Operation,
-      Changed::MissingOperation, Changed::VersionTwoOperation, Changed::ExtraKey,
-      Changed::ExtraObjectKey, Changed::SourceMetadata, Changed::ResultMetadata,
-      Changed::PublishedSource, Changed::PublishedBackup,
-      Changed::PublishedKey, Changed::CommittedTarget}) {
+  for (const auto changed : {Changed::Target,
+                             Changed::TargetBackup,
+                             Changed::Config,
+                             Changed::Source,
+                             Changed::Backup,
+                             Changed::Key,
+                             Changed::Stage,
+                             Changed::MissingStage,
+                             Changed::WrongStageSuffix,
+                             Changed::SourcePath,
+                             Changed::TargetPath,
+                             Changed::ParentPath,
+                             Changed::CleanupPath,
+                             Changed::ConditionPath,
+                             Changed::DocumentId,
+                             Changed::ObjectKind,
+                             Changed::ExtraObject,
+                             Changed::ObjectId,
+                             Changed::Version,
+                             Changed::Operation,
+                             Changed::MissingOperation,
+                             Changed::VersionTwoOperation,
+                             Changed::ExtraKey,
+                             Changed::ExtraObjectKey,
+                             Changed::SourceMetadata,
+                             Changed::ResultMetadata,
+                             Changed::PublishedSource,
+                             Changed::PublishedBackup,
+                             Changed::PublishedKey,
+                             Changed::CommittedTarget}) {
     UnprotectRecoveryFixture fixture;
-    const bool published = changed == Changed::PublishedSource || changed == Changed::PublishedBackup ||
+    const bool published = changed == Changed::PublishedSource ||
+                           changed == Changed::PublishedBackup ||
                            changed == Changed::PublishedKey || changed == Changed::ResultMetadata;
-    ASSERT_EQ(fixture.prepare(changed == Changed::CommittedTarget ?
-        UnprotectRecoveryState::CommittedClean : published ? UnprotectRecoveryState::PublishedConfig :
-        UnprotectRecoveryState::Prepared), 0);
+    ASSERT_EQ(
+        fixture.prepare(changed == Changed::CommittedTarget ? UnprotectRecoveryState::CommittedClean
+                        : published ? UnprotectRecoveryState::PublishedConfig
+                                    : UnprotectRecoveryState::Prepared),
+        0);
     const auto outside = fs_path_to_utf8(fixture.notebook.directory.path() / "recovery-victim");
     write_file(outside, "outside must never be removed or replaced");
     switch (changed) {
@@ -7320,12 +7726,13 @@ int test_encryption_unprotect_recovery_rejects_changed_inputs() {
         fixture.journal["parentPath"] = "other-parent";
         break;
       case Changed::CleanupPath:
-        fixture.journal["cleanup"][0]["path"] = "vx_assets/" + std::string(fixture.file.value) +
-                                                  "/recovery-attachment.txt";
+        fixture.journal["cleanup"][0]["path"] =
+            "vx_assets/" + std::string(fixture.file.value) + "/recovery-attachment.txt";
         break;
       case Changed::ConditionPath:
         fixture.journal["preconditions"][1]["path"] = outside;
-        fixture.journal["preconditions"][1]["sha256"] = encryption_sha256(read_file_content(outside));
+        fixture.journal["preconditions"][1]["sha256"] =
+            encryption_sha256(read_file_content(outside));
         break;
       case Changed::DocumentId:
         fixture.journal["documentId"] = fixture.file.value;
@@ -7378,7 +7785,7 @@ int test_encryption_unprotect_recovery_rejects_changed_inputs() {
     const auto before = encryption_file_tree(fixture.notebook.path);
     EncryptionTestString reopened;
     const auto error = vxcore_notebook_open(fixture.notebook.context.value,
-        fixture.notebook.path.c_str(), &reopened.value);
+                                            fixture.notebook.path.c_str(), &reopened.value);
     ASSERT_EQ(error, VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED);
     ASSERT_NULL(reopened.value);
     ASSERT(encryption_file_tree(fixture.notebook.path) == before);
@@ -7398,7 +7805,8 @@ int test_encrypted_note_plaintext_assets() {
   EncryptionTestString file, buffer;
   const std::string body = "# Protected body, ordinary resources\r\n";
   ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "assets.md", "markdown",
-      body.data(), body.size(), &file.value), VXCORE_OK);
+                                          body.data(), body.size(), &file.value),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_open_by_node_id(context, file.value, &buffer.value), VXCORE_OK);
   // Session restoration keeps the buffer ID without loading its body or keys.
   vxcore_context_destroy(context);
@@ -7426,8 +7834,9 @@ int test_encrypted_note_plaintext_assets() {
   // Old encrypted-object magic in an asset is just bytes, never a decode route.
   const std::string image = std::string("VNOTEE1\0", 8) + "ordinary image bytes\r\n";
   EncryptionTestString image_path;
-  ASSERT_EQ(vxcore_buffer_insert_asset_raw(context, buffer.value, "named image.png",
-      image.data(), image.size(), &image_path.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_insert_asset_raw(context, buffer.value, "named image.png", image.data(),
+                                           image.size(), &image_path.value),
+            VXCORE_OK);
   ASSERT_EQ(std::string(image_path.value), prefix + "named image.png");
   ASSERT_EQ(read_file_content(fixture.path + "/" + image_path.value), image);
   const auto imported = fs_path_to_utf8(fixture.directory.path() / "salary.txt");
@@ -7435,12 +7844,14 @@ int test_encrypted_note_plaintext_assets() {
   write_file(imported, attachment);
   EncryptionTestString attachment_name, copied_path, listed;
   ASSERT_EQ(vxcore_buffer_insert_attachment(context, buffer.value, imported.c_str(),
-      &attachment_name.value), VXCORE_OK);
+                                            &attachment_name.value),
+            VXCORE_OK);
   ASSERT_EQ(std::string(attachment_name.value), "salary.txt");
   const auto image_source = fs_path_to_utf8(fixture.directory.path() / "copied.png");
   write_file(image_source, image);
-  ASSERT_EQ(vxcore_buffer_insert_asset(context, buffer.value, image_source.c_str(),
-      &copied_path.value), VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_buffer_insert_asset(context, buffer.value, image_source.c_str(), &copied_path.value),
+      VXCORE_OK);
   ASSERT_EQ(std::string(copied_path.value), prefix + "copied.png");
   const std::string comments = "{\"comments\":[{\"text\":\"ordinary comment\"}]}\r\n";
   write_file(std::string(assets.value) + "/comments.json", comments);
@@ -7448,40 +7859,49 @@ int test_encrypted_note_plaintext_assets() {
   ASSERT(nlohmann::json::parse(listed.value) == nlohmann::json::array({"salary.txt"}));
   EncryptionResourceCapture capture;
   ASSERT_EQ(vxcore_buffer_read_resource(context, buffer.value, image_path.value,
-      capture_encryption_resource, &capture), VXCORE_OK);
+                                        capture_encryption_resource, &capture),
+            VXCORE_OK);
   ASSERT_EQ(capture.calls, 1);
   ASSERT_EQ(capture.bytes, image);
   const auto outside = fs_path_to_utf8(fixture.directory.path() / "outside.txt");
   write_file(outside, "must not read");
   ASSERT_EQ(vxcore_buffer_read_resource(context, buffer.value, "../outside.txt",
-      capture_encryption_resource, &capture), VXCORE_ERR_INVALID_PARAM);
+                                        capture_encryption_resource, &capture),
+            VXCORE_ERR_INVALID_PARAM);
   ASSERT_EQ(capture.calls, 1);
   ASSERT_EQ(vxcore_buffer_read_resource(context, buffer.value, outside.c_str(),
-      capture_encryption_resource, &capture), VXCORE_ERR_INVALID_PARAM);
+                                        capture_encryption_resource, &capture),
+            VXCORE_ERR_INVALID_PARAM);
   ASSERT_EQ(capture.calls, 1);
   const auto destination = fs_path_to_utf8(fixture.directory.path() / "exported.png");
   write_file(destination, "existing export");
-  ASSERT_EQ(vxcore_buffer_export_resource(context, buffer.value, "../outside.txt",
-      destination.c_str()), VXCORE_ERR_INVALID_PARAM);
+  ASSERT_EQ(
+      vxcore_buffer_export_resource(context, buffer.value, "../outside.txt", destination.c_str()),
+      VXCORE_ERR_INVALID_PARAM);
   ASSERT_EQ(read_file_content(destination), "existing export");
   const auto protected_destination = fixture.path + "/must-not-export.png";
   ASSERT_EQ(vxcore_buffer_export_resource(context, buffer.value, image_path.value,
-      protected_destination.c_str()), VXCORE_ERR_INVALID_PARAM);
+                                          protected_destination.c_str()),
+            VXCORE_ERR_INVALID_PARAM);
   ASSERT_FALSE(path_exists(protected_destination));
   ASSERT_EQ(vxcore_notebook_set_read_only(context, notebook, true), VXCORE_OK);
   const auto read_only_tree = encryption_file_tree(fixture.path);
   EncryptionTestString rejected;
   ASSERT_EQ(vxcore_buffer_insert_asset_raw(context, buffer.value, "blocked.png", image.data(),
-      image.size(), &rejected.value), VXCORE_ERR_READ_ONLY);
+                                           image.size(), &rejected.value),
+            VXCORE_ERR_READ_ONLY);
   ASSERT_NULL(rejected.value);
-  ASSERT_EQ(vxcore_buffer_insert_asset(context, buffer.value, image_source.c_str(),
-      &rejected.value), VXCORE_ERR_READ_ONLY);
+  ASSERT_EQ(
+      vxcore_buffer_insert_asset(context, buffer.value, image_source.c_str(), &rejected.value),
+      VXCORE_ERR_READ_ONLY);
   ASSERT_NULL(rejected.value);
-  ASSERT_EQ(vxcore_buffer_insert_attachment(context, buffer.value, imported.c_str(),
-      &rejected.value), VXCORE_ERR_READ_ONLY);
+  ASSERT_EQ(
+      vxcore_buffer_insert_attachment(context, buffer.value, imported.c_str(), &rejected.value),
+      VXCORE_ERR_READ_ONLY);
   ASSERT_NULL(rejected.value);
   ASSERT_EQ(vxcore_buffer_rename_attachment(context, buffer.value, "salary.txt", "renamed.txt",
-      &rejected.value), VXCORE_ERR_READ_ONLY);
+                                            &rejected.value),
+            VXCORE_ERR_READ_ONLY);
   ASSERT_NULL(rejected.value);
   ASSERT_EQ(vxcore_buffer_delete_attachment(context, buffer.value, "salary.txt"),
             VXCORE_ERR_READ_ONLY);
@@ -7489,16 +7909,19 @@ int test_encrypted_note_plaintext_assets() {
             VXCORE_ERR_READ_ONLY);
   ASSERT(encryption_file_tree(fixture.path) == read_only_tree);
   ASSERT_EQ(vxcore_buffer_read_resource(context, buffer.value, (prefix + "comments.json").c_str(),
-      capture_encryption_resource, &capture), VXCORE_OK);
+                                        capture_encryption_resource, &capture),
+            VXCORE_OK);
   ASSERT_EQ(capture.bytes, comments);
-  ASSERT_EQ(vxcore_buffer_export_resource(context, buffer.value, image_path.value,
-      destination.c_str()), VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_buffer_export_resource(context, buffer.value, image_path.value, destination.c_str()),
+      VXCORE_OK);
   ASSERT_EQ(read_file_content(destination), image);
   ASSERT(encryption_file_tree(fixture.path) == read_only_tree);
   ASSERT_EQ(vxcore_notebook_set_read_only(context, notebook, false), VXCORE_OK);
   EncryptionTestString renamed, renamed_list;
   ASSERT_EQ(vxcore_buffer_rename_attachment(context, buffer.value, "salary.txt", "renamed.txt",
-      &renamed.value), VXCORE_OK);
+                                            &renamed.value),
+            VXCORE_OK);
   ASSERT_EQ(std::string(renamed.value), "renamed.txt");
   ASSERT_FALSE(path_exists(std::string(assets.value) + "/salary.txt"));
   ASSERT_EQ(read_file_content(std::string(assets.value) + "/renamed.txt"), attachment);
@@ -7530,7 +7953,8 @@ int test_encryption_manifest_compatibility() {
   const std::string body = "\xEF\xBB\xBF# authenticated body\r\n";
   EncryptionTestString file;
   ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "manifest.md", "markdown",
-      body.data(), body.size(), &file.value), VXCORE_OK);
+                                          body.data(), body.size(), &file.value),
+            VXCORE_OK);
   const auto path = fixture.path + "/manifest.md.vne";
   EncryptionSnapshotFixture codec;
   std::string payload;
@@ -7554,12 +7978,13 @@ int test_encryption_manifest_compatibility() {
   ASSERT_EQ(vxcore_buffer_close(context, buffer.value), VXCORE_OK);
   ASSERT_EQ(codec.load(fixture, read_file_content(path), payload), 0);
   ASSERT(nlohmann::json::parse(payload.substr(12 + saved.size())) == manifest);
-  const nlohmann::json resource = {
-      {"resourceId", "11111111-1111-4111-8111-111111111111"},
-      {"objectId", "22222222-2222-4222-8222-222222222222"},
-      {"name", "old-encrypted.png"}, {"mediaType", "image/png"}, {"role", "image"}};
+  const nlohmann::json resource = {{"resourceId", "11111111-1111-4111-8111-111111111111"},
+                                   {"objectId", "22222222-2222-4222-8222-222222222222"},
+                                   {"name", "old-encrypted.png"},
+                                   {"mediaType", "image/png"},
+                                   {"role", "image"}};
   const nlohmann::json legacy = {{"editorType", "markdown"},
-      {"resources", nlohmann::json::array({resource})}};
+                                 {"resources", nlohmann::json::array({resource})}};
   ASSERT_EQ(codec.encode(body, legacy.dump(), encoded), 0);
   write_file(path, encoded);
   EncryptionTestString rejected;
@@ -7580,7 +8005,8 @@ int test_encryption_note_and_backup_tamper() {
   const std::string body = "# authenticated multi-record body\r\n" + std::string(70000, 'x');
   EncryptionTestString file, buffer;
   ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "tamper.md", "markdown",
-      body.data(), body.size(), &file.value), VXCORE_OK);
+                                          body.data(), body.size(), &file.value),
+            VXCORE_OK);
   const auto path = fixture.path + "/tamper.md.vne";
   const auto original = read_file_content(path);
   ASSERT_EQ(vxcore_buffer_open_by_node_id(context, file.value, &buffer.value), VXCORE_OK);
@@ -7589,8 +8015,9 @@ int test_encryption_note_and_backup_tamper() {
   ASSERT_EQ(vxcore_buffer_get_content_raw(context, buffer.value, &data, &size), VXCORE_OK);
   ASSERT_EQ(std::string(static_cast<const char *>(data), size), body);
   const auto recovered = body + "\r\nbackup";
-  ASSERT_EQ(vxcore_buffer_set_content_raw(context, buffer.value, recovered.data(), recovered.size()),
-            VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_buffer_set_content_raw(context, buffer.value, recovered.data(), recovered.size()),
+      VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_write_backup(context, buffer.value), VXCORE_OK);
   const auto backup = read_file_content(path + ".vswp");
   auto damaged_backup = backup;
@@ -7637,43 +8064,57 @@ int test_encrypted_folder_transfer_mixed_contexts() {
   EncryptionTestString folder, legacy, first, second, destination, anchor;
   ASSERT_EQ(vxcore_folder_create(context, notebook, "", "Mixed", &folder.value), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "Mixed", "legacy.txt", "text",
-      "legacy content", 14, &legacy.value), VXCORE_OK);
+                                          "legacy content", 14, &legacy.value),
+            VXCORE_OK);
   ASSERT_EQ(make_legacy_note(fixture, fixture.path + "/Mixed/legacy.txt.vne"), 0);
   ASSERT_EQ(initialize_test_encryption(context, notebook), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "Mixed", "first.txt", "text",
-      "first context", 13, &first.value), VXCORE_OK);
+                                          "first context", 13, &first.value),
+            VXCORE_OK);
   ASSERT_EQ(initialize_test_encryption(context, notebook), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "Mixed", "second.txt", "text",
-      "second context", 14, &second.value), VXCORE_OK);
+                                          "second context", 14, &second.value),
+            VXCORE_OK);
   const auto destination_path = fs_path_to_utf8(fixture.directory.path() / "mixed-destination");
   ASSERT_EQ(vxcore_notebook_create(context, destination_path.c_str(), "{\"name\":\"Destination\"}",
-      VXCORE_NOTEBOOK_BUNDLED, &destination.value), VXCORE_OK);
+                                   VXCORE_NOTEBOOK_BUNDLED, &destination.value),
+            VXCORE_OK);
   ASSERT_EQ(initialize_test_encryption(context, destination.value), VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_create_note(context, destination.value, "", "anchor.txt", "text",
-      "destination", 11, &anchor.value), VXCORE_OK);
-  const auto destination_key = encrypted_header(read_file_content(destination_path + "/anchor.txt.vne"));
+                                          "destination", 11, &anchor.value),
+            VXCORE_OK);
+  const auto destination_key =
+      encrypted_header(read_file_content(destination_path + "/anchor.txt.vne"));
   ASSERT_FALSE(path_exists(destination_path + "/vx_notebook/encryption.vne"));
   ASSERT_EQ(vxcore_encryption_lock_all(context), VXCORE_OK);
   for (const auto *path : {"Mixed/legacy.txt.vne", "Mixed/second.txt.vne"}) {
     ASSERT_EQ(vxcore_encryption_unlock_note(context, notebook, path, kEncryptionPassword.data(),
-        kEncryptionPassword.size()), VXCORE_OK);
+                                            kEncryptionPassword.size()),
+              VXCORE_OK);
   }
   ASSERT_EQ(vxcore_encryption_unlock_note(context, destination.value, "anchor.txt.vne",
-      kEncryptionPassword.data(), kEncryptionPassword.size()), VXCORE_OK);
+                                          kEncryptionPassword.data(), kEncryptionPassword.size()),
+            VXCORE_OK);
   const auto source_before = encryption_file_tree(fixture.path + "/Mixed");
   const auto destination_before = encryption_file_tree(destination_path);
-  const nlohmann::json options = {{"operation", "copy"}, {"conflictPolicy", "rename"},
-      {"timestampPolicy", "reset"}, {"createMissingTags", true}, {"preserveRelativeLinks", true}};
+  const nlohmann::json options = {{"operation", "copy"},
+                                  {"conflictPolicy", "rename"},
+                                  {"timestampPolicy", "reset"},
+                                  {"createMissingTags", true},
+                                  {"preserveRelativeLinks", true}};
   VxCoreNodeTransferHandle transfer = nullptr;
   ASSERT_EQ(vxcore_node_transfer_prepare(context, notebook, "Mixed", destination.value, "",
-      options.dump().c_str(), nullptr, nullptr, &transfer), VXCORE_ERR_ENCRYPTION_LOCKED);
+                                         options.dump().c_str(), nullptr, nullptr, &transfer),
+            VXCORE_ERR_ENCRYPTION_LOCKED);
   ASSERT_NULL(transfer);
   ASSERT(encryption_file_tree(fixture.path + "/Mixed") == source_before);
   ASSERT(encryption_file_tree(destination_path) == destination_before);
   ASSERT_EQ(vxcore_encryption_unlock_note(context, notebook, "Mixed/first.txt.vne",
-      kEncryptionPassword.data(), kEncryptionPassword.size()), VXCORE_OK);
+                                          kEncryptionPassword.data(), kEncryptionPassword.size()),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_node_transfer_prepare(context, notebook, "Mixed", destination.value, "",
-      options.dump().c_str(), nullptr, nullptr, &transfer), VXCORE_OK);
+                                         options.dump().c_str(), nullptr, nullptr, &transfer),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_encryption_lock_all(context), VXCORE_ERR_INVALID_STATE);
   EncryptionTestString result;
   ASSERT_EQ(vxcore_node_transfer_commit(context, transfer, &result.value), VXCORE_OK);
@@ -7681,18 +8122,20 @@ int test_encrypted_folder_transfer_mixed_contexts() {
   ASSERT(committed.at("status") == "copied");
   const auto batch = committed.at("eventBatchId").get<std::string>();
   ASSERT_EQ(vxcore_node_transfer_dispatch_events(context, batch.c_str()), VXCORE_OK);
-  const std::pair<const char *, const char *> notes[] = {
-      {"legacy.txt.vne", "legacy content"}, {"first.txt.vne", "first context"},
-      {"second.txt.vne", "second context"}};
+  const std::pair<const char *, const char *> notes[] = {{"legacy.txt.vne", "legacy content"},
+                                                         {"first.txt.vne", "first context"},
+                                                         {"second.txt.vne", "second context"}};
   for (const auto &note : notes) {
-    const auto relative = committed.at("destinationRelativePath").get<std::string>() + "/" + note.first;
+    const auto relative =
+        committed.at("destinationRelativePath").get<std::string>() + "/" + note.first;
     const auto header = encrypted_header(read_file_content(destination_path + "/" + relative));
     const auto source_header = encrypted_header(source_before.at(note.first));
     ASSERT(header.at("version") == 2);
     ASSERT(header.at("notebookKeyId") == destination_key.at("notebookKeyId"));
     ASSERT(header.at("documentId") != source_header.at("documentId"));
     EncryptionTestString buffer;
-    ASSERT_EQ(vxcore_buffer_open(context, destination.value, relative.c_str(), &buffer.value), VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_open(context, destination.value, relative.c_str(), &buffer.value),
+              VXCORE_OK);
     const void *data = nullptr;
     size_t size = 0;
     ASSERT_EQ(vxcore_buffer_get_content_raw(context, buffer.value, &data, &size), VXCORE_OK);
@@ -7712,11 +8155,13 @@ int test_encrypted_note_transfer_plaintext_assets() {
   const auto destination_path = fs_path_to_utf8(fixture.directory.path() / "transfer-destination");
   EncryptionTestString destination_id;
   ASSERT_EQ(vxcore_notebook_create(context, destination_path.c_str(), "{\"name\":\"Destination\"}",
-      VXCORE_NOTEBOOK_BUNDLED, &destination_id.value), VXCORE_OK);
+                                   VXCORE_NOTEBOOK_BUNDLED, &destination_id.value),
+            VXCORE_OK);
   ASSERT_EQ(initialize_test_encryption(context, destination_id.value, notebook), VXCORE_OK);
   EncryptionTestString file, buffer, assets;
-  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "source.md", "markdown",
-      "", 0, &file.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "source.md", "markdown", "", 0,
+                                          &file.value),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_open_by_node_id(context, file.value, &buffer.value), VXCORE_OK);
   const void *data = nullptr;
   size_t size = 0;
@@ -7727,24 +8172,27 @@ int test_encrypted_note_transfer_plaintext_assets() {
   const std::string comments = "{\"comments\":[{\"text\":\"ordinary transfer comment\"}]}\r\n";
   EncryptionTestString image_path, attachment_name;
   ASSERT_EQ(vxcore_buffer_insert_asset_raw(context, buffer.value, "image.png", image.data(),
-      image.size(), &image_path.value), VXCORE_OK);
+                                           image.size(), &image_path.value),
+            VXCORE_OK);
   const auto imported = fs_path_to_utf8(fixture.directory.path() / "spec.pdf");
   write_file(imported, attachment);
   ASSERT_EQ(vxcore_buffer_insert_attachment(context, buffer.value, imported.c_str(),
-      &attachment_name.value), VXCORE_OK);
+                                            &attachment_name.value),
+            VXCORE_OK);
   ASSERT_EQ(std::string(attachment_name.value), "spec.pdf");
   write_file(std::string(assets.value) + "/comments.json", comments);
   const auto body_for = [](const std::string &id) {
-    return std::string("\xEF\xBB\xBF# PRIVATE_TRANSFER_BODY\r\n") +
-        "![image](vx_assets/" + id + "/image.png)\r\n" +
-        "[attachment](vx_assets/" + id + "/spec.pdf)\r\n";
+    return std::string("\xEF\xBB\xBF# PRIVATE_TRANSFER_BODY\r\n") + "![image](vx_assets/" + id +
+           "/image.png)\r\n" + "[attachment](vx_assets/" + id + "/spec.pdf)\r\n";
   };
   const auto body = body_for(file.value);
-  ASSERT_EQ(vxcore_buffer_set_content_raw(context, buffer.value, body.data(), body.size()), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_set_content_raw(context, buffer.value, body.data(), body.size()),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_save(context, buffer.value), VXCORE_OK);
   const auto backup_body = body + "Unsaved backup\r\n";
-  ASSERT_EQ(vxcore_buffer_set_content_raw(context, buffer.value, backup_body.data(),
-      backup_body.size()), VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_buffer_set_content_raw(context, buffer.value, backup_body.data(), backup_body.size()),
+      VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_write_backup(context, buffer.value), VXCORE_OK);
   const auto source_path = fixture.path + "/source.md.vne";
   const auto source_ciphertext = read_file_content(source_path);
@@ -7759,16 +8207,19 @@ int test_encrypted_note_transfer_plaintext_assets() {
     const bool copy = std::string(operation) == "copy";
     const std::string folder = copy ? "Copied" : "Moved";
     EncryptionTestString folder_id;
-    ASSERT_EQ(vxcore_folder_create(context, destination_id.value, "", folder.c_str(),
-        &folder_id.value), VXCORE_OK);
-    const nlohmann::json options = {
-        {"operation", operation}, {"conflictPolicy", "rename"},
-        {"timestampPolicy", copy ? "reset" : "preserve"},
-        {"createMissingTags", true}, {"preserveRelativeLinks", true}};
+    ASSERT_EQ(
+        vxcore_folder_create(context, destination_id.value, "", folder.c_str(), &folder_id.value),
+        VXCORE_OK);
+    const nlohmann::json options = {{"operation", operation},
+                                    {"conflictPolicy", "rename"},
+                                    {"timestampPolicy", copy ? "reset" : "preserve"},
+                                    {"createMissingTags", true},
+                                    {"preserveRelativeLinks", true}};
     VxCoreNodeTransferHandle transfer = nullptr;
-    ASSERT_EQ(vxcore_node_transfer_prepare(context, notebook, "source.md.vne",
-        destination_id.value, folder.c_str(), options.dump().c_str(), nullptr, nullptr,
-        &transfer), VXCORE_OK);
+    ASSERT_EQ(vxcore_node_transfer_prepare(context, notebook, "source.md.vne", destination_id.value,
+                                           folder.c_str(), options.dump().c_str(), nullptr, nullptr,
+                                           &transfer),
+              VXCORE_OK);
     ASSERT_NOT_NULL(transfer);
     ASSERT_EQ(vxcore_encryption_lock_all(context), VXCORE_ERR_INVALID_STATE);
     EncryptionTestString result;
@@ -7782,7 +8233,8 @@ int test_encrypted_note_transfer_plaintext_assets() {
     else
       ASSERT_EQ(id, std::string(file.value));
     ASSERT_EQ(relative, folder + "/source.md.vne");
-    if (copy) copied_id = id;
+    if (copy)
+      copied_id = id;
     else {
       moved_id = id;
       ASSERT_NE(id, copied_id);
@@ -7795,29 +8247,31 @@ int test_encrypted_note_transfer_plaintext_assets() {
     ASSERT_EQ(read_file_content(target).substr(0, 8), std::string("VNOTEE1\0", 8));
     ASSERT_EQ(read_file_content(target).find("PRIVATE_TRANSFER_BODY"), std::string::npos);
     ASSERT_EQ(read_file_content(target + ".vswp").substr(0, 8), std::string("VNOTEE1\0", 8));
-    const auto stored_config = nlohmann::json::parse(read_file_content(
-        destination_path + "/vx_notebook/contents/" + folder + "/vx.json"));
-    ASSERT_EQ(stored_config["files"][0]["attachments"],
-              nlohmann::json::array({"spec.pdf"}));
+    const auto stored_config = nlohmann::json::parse(
+        read_file_content(destination_path + "/vx_notebook/contents/" + folder + "/vx.json"));
+    ASSERT_EQ(stored_config["files"][0]["attachments"], nlohmann::json::array({"spec.pdf"}));
     EncryptionTestString transferred, attachments_list, attachment_folder;
     ASSERT_EQ(vxcore_buffer_open_by_node_id(context, id.c_str(), &transferred.value), VXCORE_OK);
     ASSERT_EQ(vxcore_buffer_get_content_raw(context, transferred.value, &data, &size), VXCORE_OK);
     ASSERT_EQ(std::string(static_cast<const char *>(data), size), body_for(id));
-    ASSERT_EQ(vxcore_buffer_get_attachments_folder(context, transferred.value,
-        &attachment_folder.value), VXCORE_OK);
+    ASSERT_EQ(
+        vxcore_buffer_get_attachments_folder(context, transferred.value, &attachment_folder.value),
+        VXCORE_OK);
     ASSERT_EQ(utf8_to_fs_path(attachment_folder.value).lexically_normal(),
               utf8_to_fs_path(target_assets).lexically_normal());
-    ASSERT_EQ(vxcore_buffer_list_attachments(context, transferred.value,
-        &attachments_list.value), VXCORE_OK);
+    ASSERT_EQ(vxcore_buffer_list_attachments(context, transferred.value, &attachments_list.value),
+              VXCORE_OK);
     ASSERT(nlohmann::json::parse(attachments_list.value) == nlohmann::json::array({"spec.pdf"}));
     EncryptionResourceCapture capture;
     ASSERT_EQ(vxcore_buffer_read_resource(context, transferred.value,
-        (folder + "/vx_assets/" + id + "/image.png").c_str(), capture_encryption_resource, &capture),
-        VXCORE_OK);
+                                          (folder + "/vx_assets/" + id + "/image.png").c_str(),
+                                          capture_encryption_resource, &capture),
+              VXCORE_OK);
     ASSERT_EQ(capture.bytes, image);
     ASSERT_EQ(vxcore_buffer_recover_backup(context, transferred.value), VXCORE_OK);
     ASSERT_EQ(vxcore_buffer_get_content_raw(context, transferred.value, &data, &size), VXCORE_OK);
-    ASSERT_EQ(std::string(static_cast<const char *>(data), size), body_for(id) + "Unsaved backup\r\n");
+    ASSERT_EQ(std::string(static_cast<const char *>(data), size),
+              body_for(id) + "Unsaved backup\r\n");
     ASSERT_FALSE(path_exists(target + ".vswp"));
     ASSERT_EQ(vxcore_buffer_close(context, transferred.value), VXCORE_OK);
     ASSERT(encryption_file_tree(target_assets) == asset_tree);
@@ -7851,8 +8305,7 @@ int test_encrypted_note_transfer_plaintext_assets() {
     const auto metadata_path = entry.path() / "vx_notebook" / "contents" / "Moved" / "vx.json";
     const auto metadata = nlohmann::json::parse(read_file_content(fs_path_to_utf8(metadata_path)));
     ASSERT_EQ(metadata["files"][0]["id"], moved_id);
-    ASSERT(metadata["files"][0]["attachments"] ==
-           nlohmann::json::array({"spec.pdf"}));
+    ASSERT(metadata["files"][0]["attachments"] == nlohmann::json::array({"spec.pdf"}));
   }
   ASSERT_EQ(recycled, 1);
   ASSERT_EQ(read_file_content(destination_path + "/Copied/vx_assets/" + copied_id + "/spec.pdf"),
@@ -8670,9 +9123,8 @@ struct MemorySaveWorker {
       : source(state), thread([this, handle]() { result = vxcore_buffer_execute_save(handle); }) {}
   bool WaitStarted() {
     std::unique_lock<std::mutex> lock(source.mutex);
-    return source.condition.wait_for(lock, std::chrono::seconds(5), [&]() {
-      return source.save_entered;
-    });
+    return source.condition.wait_for(lock, std::chrono::seconds(5),
+                                     [&]() { return source.save_entered; });
   }
   void Finish() {
     {
@@ -8712,8 +9164,9 @@ int test_memory_buffer_body_and_failures() {
   ASSERT_EQ(vxcore_context_create(nullptr, &context.value), VXCORE_OK);
   const auto callbacks = source.Callbacks();
   EncryptionTestString id;
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://binary.vne", kMemoryOptions,
-      "ignored", 7, &callbacks, &id.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://binary.vne", kMemoryOptions, "ignored",
+                                      7, &callbacks, &id.value),
+            VXCORE_OK);
   ASSERT_EQ(source.loads, 1);
   ASSERT_EQ(assert_memory_body(context.value, id.value, source.persisted, 0, false), 0);
   const auto facts = memory_buffer_facts(context.value, id.value);
@@ -8726,7 +9179,8 @@ int test_memory_buffer_body_and_failures() {
   ASSERT_FALSE(facts.value("encrypted", false));
 
   const std::string changed("new\0body", 8);
-  ASSERT_EQ(vxcore_buffer_set_content_raw(context.value, id.value, changed.data(), changed.size()), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_set_content_raw(context.value, id.value, changed.data(), changed.size()),
+            VXCORE_OK);
   source.load_error = VXCORE_ERR_IO;
   ASSERT_EQ(vxcore_buffer_reload(context.value, id.value), VXCORE_ERR_IO);
   ASSERT_EQ(assert_memory_body(context.value, id.value, changed, 1, true), 0);
@@ -8774,33 +9228,39 @@ int test_memory_buffer_scratch_read_only_and_resources() {
   ASSERT_EQ(vxcore_context_create(nullptr, &context.value), VXCORE_OK);
   EncryptionTestString scratch, readonly, save_only, output, resource_base;
   const std::string binary("VNOTEE1\0raw bytes", 16);
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://scratch", kMemoryOptions,
-      binary.data(), binary.size(), nullptr, &scratch.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://scratch", kMemoryOptions, binary.data(),
+                                      binary.size(), nullptr, &scratch.value),
+            VXCORE_OK);
   ASSERT_EQ(assert_memory_body(context.value, scratch.value, binary, 0, false), 0);
   ASSERT_FALSE(memory_buffer_facts(context.value, scratch.value).at("canSave").get<bool>());
   ASSERT_FALSE(memory_buffer_facts(context.value, scratch.value).at("canReload").get<bool>());
   ASSERT_EQ(vxcore_buffer_save(context.value, scratch.value), VXCORE_ERR_UNSUPPORTED);
   ASSERT_EQ(vxcore_buffer_reload(context.value, scratch.value), VXCORE_ERR_UNSUPPORTED);
   MemorySaveHandle snapshot;
-  ASSERT_EQ(vxcore_buffer_prepare_save(context.value, scratch.value, &snapshot.value), VXCORE_ERR_UNSUPPORTED);
+  ASSERT_EQ(vxcore_buffer_prepare_save(context.value, scratch.value, &snapshot.value),
+            VXCORE_ERR_UNSUPPORTED);
   ASSERT_NULL(snapshot.value);
   ASSERT_EQ(vxcore_buffer_write_backup(context.value, scratch.value), VXCORE_ERR_UNSUPPORTED);
   ASSERT_EQ(vxcore_buffer_recover_backup(context.value, scratch.value), VXCORE_ERR_UNSUPPORTED);
   ASSERT_EQ(vxcore_buffer_discard_backup(context.value, scratch.value), VXCORE_ERR_UNSUPPORTED);
-  ASSERT_EQ(vxcore_buffer_get_backup_path(context.value, scratch.value, &output.value), VXCORE_ERR_UNSUPPORTED);
+  ASSERT_EQ(vxcore_buffer_get_backup_path(context.value, scratch.value, &output.value),
+            VXCORE_ERR_UNSUPPORTED);
   int has_backup = 1;
   ASSERT_EQ(vxcore_buffer_has_backup(context.value, scratch.value, &has_backup), VXCORE_OK);
   ASSERT_EQ(has_backup, 0);
-  ASSERT_EQ(vxcore_buffer_get_resource_base_path(context.value, scratch.value, &output.value), VXCORE_ERR_UNSUPPORTED);
+  ASSERT_EQ(vxcore_buffer_get_resource_base_path(context.value, scratch.value, &output.value),
+            VXCORE_ERR_UNSUPPORTED);
   EncryptionResourceCapture capture;
   ASSERT_EQ(vxcore_buffer_read_resource(context.value, scratch.value, "CMakeLists.txt",
-      capture_encryption_resource, &capture), VXCORE_ERR_UNSUPPORTED);
+                                        capture_encryption_resource, &capture),
+            VXCORE_ERR_UNSUPPORTED);
   ASSERT_EQ(capture.calls, 0);
   ASSERT_EQ(vxcore_buffer_check_external_changes(context.value, scratch.value), VXCORE_OK);
 
   auto callbacks = source.Callbacks(false);
   ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://save-only", kMemoryOptions,
-      binary.data(), binary.size(), &callbacks, &save_only.value), VXCORE_OK);
+                                      binary.data(), binary.size(), &callbacks, &save_only.value),
+            VXCORE_OK);
   ASSERT_EQ(source.loads, 0);
   ASSERT_EQ(vxcore_buffer_save(context.value, save_only.value), VXCORE_OK);
   ASSERT_EQ(source.persisted, binary);
@@ -8809,32 +9269,44 @@ int test_memory_buffer_scratch_read_only_and_resources() {
 
   callbacks = source.Callbacks();
   const auto root_path = fs_path_to_utf8(directory.path());
-  const auto options = nlohmann::json({{"displayName", "Readonly"}, {"editorType", "text"},
-      {"readOnly", true}, {"resourceBasePath", root_path}}).dump();
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://readonly", options.c_str(),
-      nullptr, 0, &callbacks, &readonly.value), VXCORE_OK);
+  const auto options = nlohmann::json({{"displayName", "Readonly"},
+                                       {"editorType", "text"},
+                                       {"readOnly", true},
+                                       {"resourceBasePath", root_path}})
+                           .dump();
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://readonly", options.c_str(), nullptr, 0,
+                                      &callbacks, &readonly.value),
+            VXCORE_OK);
   ASSERT_FALSE(memory_buffer_facts(context.value, readonly.value).at("canSave").get<bool>());
   ASSERT_TRUE(memory_buffer_facts(context.value, readonly.value).at("readOnly").get<bool>());
-  ASSERT_EQ(vxcore_buffer_set_content_raw(context.value, readonly.value, "bad", 3), VXCORE_ERR_READ_ONLY);
+  ASSERT_EQ(vxcore_buffer_set_content_raw(context.value, readonly.value, "bad", 3),
+            VXCORE_ERR_READ_ONLY);
   ASSERT_EQ(vxcore_buffer_save(context.value, readonly.value), VXCORE_ERR_READ_ONLY);
-  ASSERT_EQ(vxcore_buffer_prepare_save(context.value, readonly.value, &snapshot.value), VXCORE_ERR_READ_ONLY);
+  ASSERT_EQ(vxcore_buffer_prepare_save(context.value, readonly.value, &snapshot.value),
+            VXCORE_ERR_READ_ONLY);
   ASSERT_EQ(assert_memory_body(context.value, readonly.value, binary, 0, false), 0);
   source.persisted = "updated externally";
   ASSERT_EQ(vxcore_buffer_reload(context.value, readonly.value), VXCORE_OK);
   ASSERT_EQ(assert_memory_body(context.value, readonly.value, source.persisted, 1, false), 0);
-  ASSERT_EQ(vxcore_buffer_get_resource_base_path(context.value, readonly.value, &resource_base.value), VXCORE_OK);
+  ASSERT_EQ(
+      vxcore_buffer_get_resource_base_path(context.value, readonly.value, &resource_base.value),
+      VXCORE_OK);
   ASSERT_EQ(std::string(resource_base.value), root_path);
   const std::string resource("asset\0bytes", 11);
   write_file(root_path + "/resource.bin", resource);
   ASSERT_EQ(vxcore_buffer_read_resource(context.value, readonly.value, "resource.bin",
-      capture_encryption_resource, &capture), VXCORE_OK);
+                                        capture_encryption_resource, &capture),
+            VXCORE_OK);
   ASSERT_EQ(capture.bytes, resource);
   ASSERT_EQ(vxcore_buffer_read_resource(context.value, readonly.value, "../outside.bin",
-      capture_encryption_resource, &capture), VXCORE_ERR_INVALID_PARAM);
+                                        capture_encryption_resource, &capture),
+            VXCORE_ERR_INVALID_PARAM);
   ASSERT_EQ(capture.calls, 1);
-  ASSERT_EQ(vxcore_buffer_get_assets_folder(context.value, scratch.value, &output.value), VXCORE_ERR_UNSUPPORTED);
-  ASSERT_EQ(vxcore_buffer_insert_asset_raw(context.value, scratch.value, "asset", "x", 1,
-      &output.value), VXCORE_ERR_UNSUPPORTED);
+  ASSERT_EQ(vxcore_buffer_get_assets_folder(context.value, scratch.value, &output.value),
+            VXCORE_ERR_UNSUPPORTED);
+  ASSERT_EQ(
+      vxcore_buffer_insert_asset_raw(context.value, scratch.value, "asset", "x", 1, &output.value),
+      VXCORE_ERR_UNSUPPORTED);
   return 0;
 }
 
@@ -8845,43 +9317,55 @@ int test_memory_buffer_open_failures_and_ownership() {
   auto callbacks = source.Callbacks();
   EncryptionTestString id, duplicate, widget;
   source.load_error = VXCORE_ERR_IO;
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://ownership", kMemoryOptions,
-      nullptr, 0, &callbacks, &id.value), VXCORE_ERR_IO);
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://ownership", kMemoryOptions, nullptr, 0,
+                                      &callbacks, &id.value),
+            VXCORE_ERR_IO);
   ASSERT_NULL(id.value);
   ASSERT_EQ(source.destroys, 0);
   source.throw_load = true;
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://ownership", kMemoryOptions,
-      nullptr, 0, &callbacks, &id.value), VXCORE_ERR_UNKNOWN);
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://ownership", kMemoryOptions, nullptr, 0,
+                                      &callbacks, &id.value),
+            VXCORE_ERR_UNKNOWN);
   ASSERT_EQ(source.destroys, 0);
   source.throw_load = false;
   source.load_error = VXCORE_OK;
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://ownership", kMemoryOptions,
-      nullptr, 0, &callbacks, &id.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://ownership", kMemoryOptions, nullptr, 0,
+                                      &callbacks, &id.value),
+            VXCORE_OK);
   callbacks = rejected.Callbacks();
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://ownership", kMemoryOptions,
-      "different", 9, &callbacks, &duplicate.value), VXCORE_ERR_ALREADY_EXISTS);
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://ownership", kMemoryOptions, "different",
+                                      9, &callbacks, &duplicate.value),
+            VXCORE_ERR_ALREADY_EXISTS);
   ASSERT_NULL(duplicate.value);
   ASSERT_EQ(rejected.loads, 0);
   ASSERT_EQ(rejected.destroys, 0);
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://ownership", "{",
-      nullptr, 0, &callbacks, &duplicate.value), VXCORE_ERR_ALREADY_EXISTS);
-  ASSERT_EQ(vxcore_buffer_open_virtual(context.value, "vx://ownership", &duplicate.value), VXCORE_ERR_ALREADY_EXISTS);
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://ownership", "{", nullptr, 0, &callbacks,
+                                      &duplicate.value),
+            VXCORE_ERR_ALREADY_EXISTS);
+  ASSERT_EQ(vxcore_buffer_open_virtual(context.value, "vx://ownership", &duplicate.value),
+            VXCORE_ERR_ALREADY_EXISTS);
   ASSERT_NULL(duplicate.value);
-  ASSERT_EQ(vxcore_buffer_open_virtual(context.value, "vx://widget-collision", &widget.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_open_virtual(context.value, "vx://widget-collision", &widget.value),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://widget-collision", kMemoryOptions,
-      nullptr, 0, &callbacks, &duplicate.value), VXCORE_ERR_ALREADY_EXISTS);
+                                      nullptr, 0, &callbacks, &duplicate.value),
+            VXCORE_ERR_ALREADY_EXISTS);
   for (const auto *address : {"", "vx://", "file.txt"}) {
-    ASSERT_EQ(vxcore_buffer_open_memory(context.value, address, kMemoryOptions,
-        nullptr, 0, &callbacks, &duplicate.value), VXCORE_ERR_INVALID_PARAM);
+    ASSERT_EQ(vxcore_buffer_open_memory(context.value, address, kMemoryOptions, nullptr, 0,
+                                        &callbacks, &duplicate.value),
+              VXCORE_ERR_INVALID_PARAM);
   }
-  for (const auto *options : {"[]", "{}", R"({"displayName":"d","editorType":""})",
-       R"({"displayName":"d","editorType":"text","readOnly":1})",
-       R"({"displayName":"d","editorType":"text","resourceBasePath":"."})"}) {
-    ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://invalid", options,
-        nullptr, 0, &callbacks, &duplicate.value), VXCORE_ERR_INVALID_PARAM);
+  for (const auto *options :
+       {"[]", "{}", R"({"displayName":"d","editorType":""})",
+        R"({"displayName":"d","editorType":"text","readOnly":1})",
+        R"({"displayName":"d","editorType":"text","resourceBasePath":"."})"}) {
+    ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://invalid", options, nullptr, 0,
+                                        &callbacks, &duplicate.value),
+              VXCORE_ERR_INVALID_PARAM);
   }
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://invalid", "{",
-      nullptr, 0, &callbacks, &duplicate.value), VXCORE_ERR_JSON_PARSE);
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://invalid", "{", nullptr, 0, &callbacks,
+                                      &duplicate.value),
+            VXCORE_ERR_JSON_PARSE);
   ASSERT_EQ(rejected.loads, 0);
   ASSERT_EQ(rejected.destroys, 0);
   ASSERT_EQ(vxcore_buffer_close(context.value, id.value), VXCORE_OK);
@@ -8895,14 +9379,15 @@ int test_memory_buffer_open_failures_and_ownership() {
       auto &self = *static_cast<ReentrantOpen *>(userdata);
       EncryptionTestString memory, widget;
       self.memory_error = vxcore_buffer_open_memory(self.context, "vx://opening", kMemoryOptions,
-          nullptr, 0, nullptr, &memory.value);
+                                                    nullptr, 0, nullptr, &memory.value);
       self.widget_error = vxcore_buffer_open_virtual(self.context, "vx://opening", &widget.value);
       return VXCORE_OK;
     }
   } opening{context.value};
   const VxCoreBufferContentCallbacks recursive{&opening, ReentrantOpen::Load, nullptr, nullptr};
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://opening", kMemoryOptions,
-      nullptr, 0, &recursive, &duplicate.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://opening", kMemoryOptions, nullptr, 0,
+                                      &recursive, &duplicate.value),
+            VXCORE_OK);
   ASSERT_EQ(opening.memory_error, VXCORE_ERR_ALREADY_EXISTS);
   ASSERT_EQ(opening.widget_error, VXCORE_ERR_ALREADY_EXISTS);
   return 0;
@@ -8914,20 +9399,24 @@ int test_memory_buffer_prepared_save_transitions() {
   ASSERT_EQ(vxcore_context_create(nullptr, &context.value), VXCORE_OK);
   const auto callbacks = source.Callbacks();
   EncryptionTestString id, other;
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://snapshot", kMemoryOptions,
-      nullptr, 0, &callbacks, &id.value), VXCORE_OK);
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://other", kMemoryOptions,
-      nullptr, 0, nullptr, &other.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://snapshot", kMemoryOptions, nullptr, 0,
+                                      &callbacks, &id.value),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://other", kMemoryOptions, nullptr, 0,
+                                      nullptr, &other.value),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_set_content_raw(context.value, id.value, "first", 5), VXCORE_OK);
   MemorySaveHandle first;
   ASSERT_EQ(vxcore_buffer_prepare_save(context.value, id.value, &first.value), VXCORE_OK);
-  ASSERT_EQ(vxcore_buffer_complete_save(context.value, id.value, first.value), VXCORE_ERR_INVALID_STATE);
+  ASSERT_EQ(vxcore_buffer_complete_save(context.value, id.value, first.value),
+            VXCORE_ERR_INVALID_STATE);
   ASSERT_TRUE(source.writes.empty());
   source.block_save = true;
   MemorySaveWorker worker(source, first.value);
   ASSERT_TRUE(worker.WaitStarted());
   ASSERT_EQ(vxcore_buffer_execute_save(first.value), VXCORE_ERR_INVALID_STATE);
-  ASSERT_EQ(vxcore_buffer_complete_save(context.value, id.value, first.value), VXCORE_ERR_INVALID_STATE);
+  ASSERT_EQ(vxcore_buffer_complete_save(context.value, id.value, first.value),
+            VXCORE_ERR_INVALID_STATE);
   ASSERT_EQ(vxcore_buffer_reload(context.value, id.value), VXCORE_ERR_INVALID_STATE);
   ASSERT_EQ(vxcore_buffer_set_content_raw(context.value, id.value, "second", 6), VXCORE_OK);
   worker.Finish();
@@ -8935,16 +9424,17 @@ int test_memory_buffer_prepared_save_transitions() {
   ASSERT_EQ(source.persisted, "first");
   ASSERT_EQ(source.writes.size(), size_t(1));
   ASSERT_EQ(vxcore_buffer_execute_save(first.value), VXCORE_ERR_INVALID_STATE);
-  ASSERT_EQ(vxcore_buffer_complete_save(context.value, other.value, first.value), VXCORE_ERR_INVALID_STATE);
+  ASSERT_EQ(vxcore_buffer_complete_save(context.value, other.value, first.value),
+            VXCORE_ERR_INVALID_STATE);
   VxCoreError wrong_thread = VXCORE_OK;
-  std::thread wrong_owner([&]() {
-    wrong_thread = vxcore_buffer_complete_save(context.value, id.value, first.value);
-  });
+  std::thread wrong_owner(
+      [&]() { wrong_thread = vxcore_buffer_complete_save(context.value, id.value, first.value); });
   wrong_owner.join();
   ASSERT_EQ(wrong_thread, VXCORE_ERR_INVALID_STATE);
   ASSERT_EQ(vxcore_buffer_complete_save(context.value, id.value, first.value), VXCORE_OK);
   ASSERT_EQ(assert_memory_body(context.value, id.value, "second", 2, true), 0);
-  ASSERT_EQ(vxcore_buffer_complete_save(context.value, id.value, first.value), VXCORE_ERR_INVALID_STATE);
+  ASSERT_EQ(vxcore_buffer_complete_save(context.value, id.value, first.value),
+            VXCORE_ERR_INVALID_STATE);
 
   MemorySaveHandle failed;
   source.save_error = VXCORE_ERR_IO;
@@ -8971,22 +9461,26 @@ int test_memory_buffer_prepared_save_lifetime() {
   ASSERT_EQ(vxcore_context_create(nullptr, &context.value), VXCORE_OK);
   auto callbacks = original.Callbacks(false);
   EncryptionTestString id, reopened, detached_id;
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://lifetime", kMemoryOptions,
-      "original", 8, &callbacks, &id.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://lifetime", kMemoryOptions, "original", 8,
+                                      &callbacks, &id.value),
+            VXCORE_OK);
   MemorySaveHandle saved;
   ASSERT_EQ(vxcore_buffer_prepare_save(context.value, id.value, &saved.value), VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_close(context.value, id.value), VXCORE_OK);
   ASSERT_EQ(original.destroys, 0);
   callbacks = replacement.Callbacks(false);
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://lifetime", kMemoryOptions,
-      "replacement", 11, &callbacks, &reopened.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://lifetime", kMemoryOptions, "replacement",
+                                      11, &callbacks, &reopened.value),
+            VXCORE_OK);
   ASSERT_NE(std::string(id.value), std::string(reopened.value));
   ASSERT_EQ(vxcore_buffer_set_content_raw(context.value, reopened.value, "new edit", 8), VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_execute_save(saved.value), VXCORE_OK);
   ASSERT_EQ(original.persisted, "original");
   ASSERT_TRUE(replacement.writes.empty());
-  ASSERT_EQ(vxcore_buffer_complete_save(context.value, id.value, saved.value), VXCORE_ERR_BUFFER_NOT_FOUND);
-  ASSERT_EQ(vxcore_buffer_complete_save(context.value, reopened.value, saved.value), VXCORE_ERR_INVALID_STATE);
+  ASSERT_EQ(vxcore_buffer_complete_save(context.value, id.value, saved.value),
+            VXCORE_ERR_BUFFER_NOT_FOUND);
+  ASSERT_EQ(vxcore_buffer_complete_save(context.value, reopened.value, saved.value),
+            VXCORE_ERR_INVALID_STATE);
   ASSERT_EQ(assert_memory_body(context.value, reopened.value, "new edit", 1, true), 0);
   vxcore_buffer_save_free(saved.value);
   saved.value = nullptr;
@@ -8994,9 +9488,11 @@ int test_memory_buffer_prepared_save_lifetime() {
 
   callbacks = detached.Callbacks(false);
   ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://context-gone", kMemoryOptions,
-      "retained", 8, &callbacks, &detached_id.value), VXCORE_OK);
+                                      "retained", 8, &callbacks, &detached_id.value),
+            VXCORE_OK);
   MemorySaveHandle contextless;
-  ASSERT_EQ(vxcore_buffer_prepare_save(context.value, detached_id.value, &contextless.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_prepare_save(context.value, detached_id.value, &contextless.value),
+            VXCORE_OK);
   vxcore_context_destroy(context.value);
   context.value = nullptr;
   ASSERT_EQ(replacement.destroys, 1);
@@ -9015,8 +9511,9 @@ int test_memory_buffer_session_preserves_live_workspace() {
   EncryptionTestContext context;
   ASSERT_EQ(vxcore_context_create(nullptr, &context.value), VXCORE_OK);
   EncryptionTestString memory, file, workspace, preview, workspace_before, session, workspace_after;
-  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://session", kMemoryOptions,
-      "unsaved", 7, nullptr, &memory.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_open_memory(context.value, "vx://session", kMemoryOptions, "unsaved", 7,
+                                      nullptr, &memory.value),
+            VXCORE_OK);
   const auto path = fs_path_to_utf8(directory.path() / "persisted.txt");
   write_file(path, "file");
   ASSERT_EQ(vxcore_buffer_open(context.value, nullptr, path.c_str(), &file.value), VXCORE_OK);
@@ -9026,14 +9523,19 @@ int test_memory_buffer_session_preserves_live_workspace() {
   ASSERT_EQ(vxcore_workspace_add_buffer(context.value, workspace.value, memory.value), VXCORE_OK);
   ASSERT_EQ(vxcore_workspace_add_buffer(context.value, preview.value, file.value), VXCORE_OK);
   ASSERT_EQ(vxcore_workspace_add_buffer(context.value, preview.value, memory.value), VXCORE_OK);
-  ASSERT_EQ(vxcore_workspace_set_current_buffer(context.value, workspace.value, memory.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_workspace_set_current_buffer(context.value, workspace.value, memory.value),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_workspace_set_buffer_metadata(context.value, workspace.value, memory.value,
-      R"({"cursor":42})"), VXCORE_OK);
+                                                 R"({"cursor":42})"),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_workspace_set_buffer_metadata(context.value, workspace.value, file.value,
-      R"({"cursor":3})"), VXCORE_OK);
+                                                 R"({"cursor":3})"),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_workspace_set_buffer_metadata(context.value, workspace.value, "unknown-buffer",
-      R"({"cursor":9})"), VXCORE_OK);
-  ASSERT_EQ(vxcore_workspace_get(context.value, workspace.value, &workspace_before.value), VXCORE_OK);
+                                                 R"({"cursor":9})"),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_workspace_get(context.value, workspace.value, &workspace_before.value),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_prepare_shutdown(context.value), VXCORE_OK);
   ASSERT_EQ(vxcore_context_get_session_config(context.value, &session.value), VXCORE_OK);
   const auto saved = nlohmann::json::parse(session.value);
@@ -9051,8 +9553,10 @@ int test_memory_buffer_session_preserves_live_workspace() {
   }
   ASSERT_TRUE(found);
   ASSERT_EQ(vxcore_cancel_shutdown(context.value), VXCORE_OK);
-  ASSERT_EQ(vxcore_workspace_get(context.value, workspace.value, &workspace_after.value), VXCORE_OK);
-  ASSERT_EQ(nlohmann::json::parse(workspace_before.value), nlohmann::json::parse(workspace_after.value));
+  ASSERT_EQ(vxcore_workspace_get(context.value, workspace.value, &workspace_after.value),
+            VXCORE_OK);
+  ASSERT_EQ(nlohmann::json::parse(workspace_before.value),
+            nlohmann::json::parse(workspace_after.value));
   ASSERT_EQ(assert_memory_body(context.value, memory.value, "unsaved", 0, false), 0);
   return 0;
 }
@@ -9067,29 +9571,34 @@ int test_prepared_save_rejects_file_and_encrypted_buffers() {
   write_file(path, "ordinary");
   ASSERT_EQ(vxcore_buffer_open(context, nullptr, path.c_str(), &ordinary.value), VXCORE_OK);
   MemorySaveHandle handle;
-  ASSERT_EQ(vxcore_buffer_prepare_save(context, ordinary.value, &handle.value), VXCORE_ERR_UNSUPPORTED);
+  ASSERT_EQ(vxcore_buffer_prepare_save(context, ordinary.value, &handle.value),
+            VXCORE_ERR_UNSUPPORTED);
   ASSERT_NULL(handle.value);
   ASSERT_EQ(read_file_content(path), "ordinary");
   ASSERT_EQ(initialize_test_encryption(context, notebook), VXCORE_OK);
-  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "prepared.txt", "text",
-      "secret", 6, &protected_id.value), VXCORE_OK);
-  ASSERT_EQ(vxcore_buffer_open_by_node_id(context, protected_id.value, &protected_buffer.value), VXCORE_OK);
+  ASSERT_EQ(vxcore_encryption_create_note(context, notebook, "", "prepared.txt", "text", "secret",
+                                          6, &protected_id.value),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_open_by_node_id(context, protected_id.value, &protected_buffer.value),
+            VXCORE_OK);
   const auto protected_path = fixture.path + "/prepared.txt.vne";
   const auto encrypted = read_file_content(protected_path);
   ASSERT_EQ(encrypted.substr(0, 8), std::string("VNOTEE1\0", 8));
-  ASSERT_EQ(vxcore_buffer_prepare_save(context, protected_buffer.value, &handle.value), VXCORE_ERR_UNSUPPORTED);
+  ASSERT_EQ(vxcore_buffer_prepare_save(context, protected_buffer.value, &handle.value),
+            VXCORE_ERR_UNSUPPORTED);
   ASSERT_NULL(handle.value);
   ASSERT_EQ(read_file_content(protected_path), encrypted);
-  ASSERT_EQ(vxcore_buffer_set_content_raw(context, protected_buffer.value, "updated", 7), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_set_content_raw(context, protected_buffer.value, "updated", 7),
+            VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_save(context, protected_buffer.value), VXCORE_OK);
   ASSERT_EQ(vxcore_buffer_reload(context, protected_buffer.value), VXCORE_OK);
   const void *data = nullptr;
   size_t size = 0;
-  ASSERT_EQ(vxcore_buffer_get_content_raw(context, protected_buffer.value, &data, &size), VXCORE_OK);
+  ASSERT_EQ(vxcore_buffer_get_content_raw(context, protected_buffer.value, &data, &size),
+            VXCORE_OK);
   ASSERT_EQ(std::string(static_cast<const char *>(data), size), "updated");
   return 0;
 }
-
 
 int test_attachment_metadata_failures_preserve_bytes_and_disk_truth() {
   int failures = 0;
@@ -9108,7 +9617,9 @@ int test_attachment_metadata_failures_preserve_bytes_and_disk_truth() {
       // BufferTestTempDirectory already isolates the ordinary core test roots.
       ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
       char *book = nullptr, *note = nullptr, *buffer = nullptr, *name = nullptr, *folder = nullptr;
-      ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Attachment failure"})", VXCORE_NOTEBOOK_BUNDLED, &book), VXCORE_OK);
+      ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Attachment failure"})",
+                                       VXCORE_NOTEBOOK_BUNDLED, &book),
+                VXCORE_OK);
       ASSERT_EQ(vxcore_file_create(ctx, book, ".", "Note.md", &note), VXCORE_OK);
       ASSERT_EQ(vxcore_buffer_open_by_node_id(ctx, note, &buffer), VXCORE_OK);
       const auto source = root + "/payload.bin";
@@ -9116,10 +9627,13 @@ int test_attachment_metadata_failures_preserve_bytes_and_disk_truth() {
       write_file(source, bytes);
       if (operation != "insert") {
         ASSERT_EQ(vxcore_buffer_insert_attachment(ctx, buffer, source.c_str(), &name), VXCORE_OK);
-        vxcore_string_free(name); name = nullptr;
+        vxcore_string_free(name);
+        name = nullptr;
       }
       ASSERT_EQ(vxcore_buffer_get_attachments_folder(ctx, buffer, &folder), VXCORE_OK);
-      const std::string assets(folder); vxcore_string_free(folder); folder = nullptr;
+      const std::string assets(folder);
+      vxcore_string_free(folder);
+      folder = nullptr;
       const auto metadata = utf8_to_fs_path(root + "/vx_notebook/contents/vx.json");
       const auto saved = utf8_to_fs_path(root + "/vx_notebook/contents/vx.json.saved");
       const auto metadata_before = read_file_content(fs_path_to_utf8(metadata));
@@ -9137,9 +9651,12 @@ int test_attachment_metadata_failures_preserve_bytes_and_disk_truth() {
       }
 #endif
       VxCoreError error = VXCORE_OK;
-      if (operation == "insert") error = vxcore_buffer_insert_attachment(ctx, buffer, source.c_str(), &name);
-      else if (operation == "rename") error = vxcore_buffer_rename_attachment(ctx, buffer, "payload.bin", "renamed.bin", &name);
-      else error = vxcore_buffer_delete_attachment(ctx, buffer, "payload.bin");
+      if (operation == "insert")
+        error = vxcore_buffer_insert_attachment(ctx, buffer, source.c_str(), &name);
+      else if (operation == "rename")
+        error = vxcore_buffer_rename_attachment(ctx, buffer, "payload.bin", "renamed.bin", &name);
+      else
+        error = vxcore_buffer_delete_attachment(ctx, buffer, "payload.bin");
       if (!readonly) {
         std::filesystem::remove(metadata);
         std::filesystem::rename(saved, metadata);
@@ -9150,21 +9667,26 @@ int test_attachment_metadata_failures_preserve_bytes_and_disk_truth() {
       ASSERT_EQ(read_file_content(fs_path_to_utf8(metadata)), metadata_before);
       char *listed = nullptr;
       const auto listed_error = vxcore_buffer_list_attachments(ctx, buffer, &listed);
-      const auto actual = listed_error == VXCORE_OK ? nlohmann::json::parse(listed) : nlohmann::json();
+      const auto actual =
+          listed_error == VXCORE_OK ? nlohmann::json::parse(listed) : nlohmann::json();
       vxcore_string_free(listed);
-      const auto expected = operation == "insert" ? nlohmann::json::array() : nlohmann::json::array({"payload.bin"});
+      const auto expected =
+          operation == "insert" ? nlohmann::json::array() : nlohmann::json::array({"payload.bin"});
       const auto physical = assets + (operation == "rename" ? "/renamed.bin" : "/payload.bin");
       const bool preserved = read_file_content(physical) == bytes;
       const bool truthful = listed_error == VXCORE_OK && actual == expected;
       std::cout << "  Attachment " << operation << (readonly ? " readonly" : " directory")
-                << ": status=" << error << ", bytes=" << preserved << ", diskTruth=" << truthful << std::endl;
+                << ": status=" << error << ", bytes=" << preserved << ", diskTruth=" << truthful
+                << std::endl;
       if (error == VXCORE_OK || !preserved || !truthful) ++failures;
       ASSERT_EQ(read_file_content(source), bytes);
       if (operation == "rename") ASSERT_FALSE(path_exists(assets + "/payload.bin"));
       listed = nullptr;
       ASSERT_EQ(vxcore_buffer_list_unindexed_attachments(ctx, buffer, &listed), VXCORE_OK);
-      const auto unindexed = operation == "delete" ? nlohmann::json::array() :
-          nlohmann::json::array({operation == "rename" ? "renamed.bin" : "payload.bin"});
+      const auto unindexed =
+          operation == "delete"
+              ? nlohmann::json::array()
+              : nlohmann::json::array({operation == "rename" ? "renamed.bin" : "payload.bin"});
       ASSERT_EQ(nlohmann::json::parse(listed), unindexed);
       vxcore_string_free(listed);
 
@@ -9172,8 +9694,10 @@ int test_attachment_metadata_failures_preserve_bytes_and_disk_truth() {
       // vector that was speculatively changed before failed publication.
       ASSERT_EQ(vxcore_buffer_close(ctx, buffer), VXCORE_OK);
       ASSERT_EQ(vxcore_notebook_close(ctx, book), VXCORE_OK);
-      vxcore_string_free(buffer); buffer = nullptr;
-      vxcore_string_free(book); book = nullptr;
+      vxcore_string_free(buffer);
+      buffer = nullptr;
+      vxcore_string_free(book);
+      book = nullptr;
       ASSERT_EQ(vxcore_notebook_open(ctx, root.c_str(), &book), VXCORE_OK);
       char *reopened_config = nullptr;
       ASSERT_EQ(vxcore_node_get_config(ctx, book, "Note.md", &reopened_config), VXCORE_OK);
@@ -9190,7 +9714,9 @@ int test_attachment_metadata_failures_preserve_bytes_and_disk_truth() {
       ASSERT_EQ(vxcore_notebook_close(ctx, book), VXCORE_OK);
       ASSERT_EQ(vxcore_prepare_shutdown(ctx), VXCORE_OK);
       vxcore_string_free(name);
-      vxcore_string_free(buffer); vxcore_string_free(note); vxcore_string_free(book);
+      vxcore_string_free(buffer);
+      vxcore_string_free(note);
+      vxcore_string_free(book);
       vxcore_context_destroy(ctx);
       cleanup_test_dir(fixture);
     }
@@ -9971,6 +10497,10 @@ int main() {
   RUN_TEST(test_legacy_note_and_backup_migration);
   RUN_TEST(test_legacy_migration_rejects_unsafe_boundaries);
   RUN_TEST(test_encryption_note_through_aliased_parent);
+  RUN_TEST(test_protected_move_ignores_unrelated_broken_subfolder);
+  RUN_TEST(test_protected_move_rejects_destination_id_collision);
+  RUN_TEST(test_protected_move_rejects_unrelated_sibling_id_collision);
+  RUN_TEST(test_protected_move_missing_dest_ancestor_fails_cleanly);
   RUN_TEST(test_encryption_rejects_links_within_notebook);
   RUN_TEST(test_encryption_create_note_transaction);
   RUN_TEST(test_encryption_with_empty_sync_directory);

@@ -266,8 +266,30 @@ std::string BundledFolderManager::GetContentPath(const std::string &folder_path)
   return PathToUtf8(content_path);
 }
 
+namespace {
+std::string CanonicalizeMoveDirPath(std::string path) {
+#ifdef _WIN32
+  std::replace(path.begin(), path.end(), '\\', '/');
+#endif
+  while (path.size() > 1 && path.back() == '/') {
+    path.pop_back();
+  }
+  while (path.size() >= 2 && path.compare(path.size() - 2, 2, "/.") == 0) {
+    path.erase(path.size() - 2);
+    while (path.size() > 1 && path.back() == '/') {
+      path.pop_back();
+    }
+  }
+  return (path.empty() || path == "/") ? std::string(".") : path;
+}
+
+std::string NormalizeCacheKey(const std::string &folder_path) {
+  return NormalizePathForComparison(CanonicalizeMoveDirPath(folder_path));
+}
+}  // namespace
+
 FolderConfig *BundledFolderManager::GetCachedConfig(const std::string &folder_path) {
-  auto it = config_cache_.find(folder_path);
+  auto it = config_cache_.find(NormalizeCacheKey(folder_path));
   if (it != config_cache_.end()) {
     return it->second.get();
   }
@@ -276,11 +298,11 @@ FolderConfig *BundledFolderManager::GetCachedConfig(const std::string &folder_pa
 
 void BundledFolderManager::CacheConfig(const std::string &folder_path,
                                        std::unique_ptr<FolderConfig> config) {
-  config_cache_[folder_path] = std::move(config);
+  config_cache_[NormalizeCacheKey(folder_path)] = std::move(config);
 }
 
 void BundledFolderManager::InvalidateCache(const std::string &folder_path) {
-  config_cache_.erase(folder_path);
+  config_cache_.erase(NormalizeCacheKey(folder_path));
 }
 
 FileRecord *BundledFolderManager::FindFileRecord(FolderConfig &config,
@@ -371,7 +393,8 @@ VxCoreError BundledFolderManager::GetFolderConfig(const std::string &folder_path
                                                   const std::string *parent_id) {
   *out_config = nullptr;
 
-  FolderConfig *cached = GetCachedConfig(folder_path);
+  const std::string canonical_path = CanonicalizeMoveDirPath(GetCleanRelativePath(folder_path));
+  FolderConfig *cached = GetCachedConfig(canonical_path);
   if (cached) {
     // Once it is in cache, we assume that it is up-to-date in store.
     *out_config = cached;
@@ -379,16 +402,16 @@ VxCoreError BundledFolderManager::GetFolderConfig(const std::string &folder_path
   }
 
   std::unique_ptr<FolderConfig> config;
-  VxCoreError error = LoadFolderConfig(folder_path, config);
+  VxCoreError error = LoadFolderConfig(canonical_path, config);
   if (error != VXCORE_OK) {
     return error;
   }
 
   *out_config = config.get();
-  CacheConfig(folder_path, std::move(config));
+  CacheConfig(canonical_path, std::move(config));
 
-  SyncFolderToStore(folder_path, **out_config,
-                    parent_id ? *parent_id : GetParentFolderId(folder_path));
+  SyncFolderToStore(canonical_path, **out_config,
+                    parent_id ? *parent_id : GetParentFolderId(canonical_path));
   return VXCORE_OK;
 }
 
@@ -802,13 +825,14 @@ VxCoreError BundledFolderManager::RenameFolder(const std::string &folder_path,
   }
 
   // Cached descendants must not remain accessible through the old path.
+  const std::string norm_old = NormalizeCacheKey(clean_folder_path);
+  const std::string norm_new = NormalizeCacheKey(new_folder_path);
   const auto is_in_subtree = [](const std::string &path, const std::string &root) {
     return path == root || (path.size() > root.size() && path[root.size()] == '/' &&
                             path.compare(0, root.size(), root) == 0);
   };
   for (auto cached = config_cache_.begin(); cached != config_cache_.end();) {
-    if (is_in_subtree(cached->first, clean_folder_path) ||
-        is_in_subtree(cached->first, new_folder_path)) {
+    if (is_in_subtree(cached->first, norm_old) || is_in_subtree(cached->first, norm_new)) {
       cached = config_cache_.erase(cached);
     } else {
       ++cached;
@@ -820,22 +844,45 @@ VxCoreError BundledFolderManager::RenameFolder(const std::string &folder_path,
   return VXCORE_OK;
 }
 
+namespace {
+VxCoreError LoadFolderConfigStrictFromDisk(const fs::path &root, const fs::path &config_path,
+                                           FolderConfig &out_config);
+bool AffectedConfigsHaveUniqueIds(const std::vector<const FolderConfig *> &configs);
+bool AffectedConfigsMatchStoreOwnership(
+    MetadataStore *store, const std::vector<std::pair<std::string, const FolderConfig *>> &configs);
+}  // namespace
+
 VxCoreError BundledFolderManager::MoveFolder(const std::string &src_path,
                                              const std::string &dest_parent_path) {
   if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
     return notebook_->CheckWritable();
   }
-  std::vector<std::string> identities;
-  const auto identity_error = CollectAllNodeIds(identities);
-  if (identity_error != VXCORE_OK) return identity_error;
-  ClearCache();
+  const auto clean_src_path = CanonicalizeMoveDirPath(GetCleanRelativePath(src_path));
+  const auto clean_dest_parent_path =
+      CanonicalizeMoveDirPath(GetCleanRelativePath(dest_parent_path));
+  const auto [src_parent_path, folder_name] = SplitPath(clean_src_path);
+  const std::string dest_path = ConcatenatePaths(clean_dest_parent_path, folder_name);
+
+  auto invalidate_subtree = [&](const std::string &prefix) {
+    const std::string norm_prefix = NormalizeCacheKey(prefix);
+    if (norm_prefix == ".") {
+      config_cache_.erase(".");
+      return;
+    }
+    const std::string norm_child_prefix = norm_prefix + "/";
+    for (auto it = config_cache_.begin(); it != config_cache_.end();) {
+      const std::string norm_key = NormalizePathForComparison(it->first);
+      if (norm_key == norm_prefix || norm_key.rfind(norm_child_prefix, 0) == 0) {
+        it = config_cache_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  };
+
   VXCORE_LOG_INFO("MoveFolder: src_path=%s, dest_parent_path=%s", src_path.c_str(),
                   dest_parent_path.c_str());
 
-  const auto clean_src_path = GetCleanRelativePath(src_path);
-  const auto clean_dest_parent_path = GetCleanRelativePath(dest_parent_path);
-
-  const auto [src_parent_path, folder_name] = SplitPath(clean_src_path);
   const std::string src_content_path = GetContentPath(clean_src_path);
   const std::string src_config_path = GetConfigPath(clean_src_path);
   const fs::path src_content_path_fs = PathFromUtf8(src_content_path);
@@ -843,17 +890,14 @@ VxCoreError BundledFolderManager::MoveFolder(const std::string &src_path,
 
   if (!fs::exists(src_content_path_fs)) {
     // Distinguish a phantom (indexed in metadata but content deleted on disk)
-    // from a genuinely-unindexed path. Only the phantom case gets the dedicated
-    // NODE_NOT_EXISTS code (so the UI can offer to remove it from the index);
-    // an unknown path stays NOT_FOUND.
-    FolderConfig *existing_config = nullptr;
-    if (GetFolderConfig(clean_src_path, &existing_config) == VXCORE_OK && existing_config) {
+    // from a genuinely-unindexed path without triggering lazy SyncFolderToStore.
+    std::unique_ptr<FolderConfig> existing_config;
+    if (LoadFolderConfig(clean_src_path, existing_config) == VXCORE_OK && existing_config) {
       return VXCORE_ERR_NODE_NOT_EXISTS;
     }
     return VXCORE_ERR_NOT_FOUND;
   }
 
-  const std::string dest_path = ConcatenatePaths(clean_dest_parent_path, folder_name);
   const std::string dest_content_path = GetContentPath(dest_path);
   const std::string dest_config_path = GetConfigPath(dest_path);
   const fs::path dest_content_path_fs = PathFromUtf8(dest_content_path);
@@ -863,25 +907,89 @@ VxCoreError BundledFolderManager::MoveFolder(const std::string &src_path,
     return VXCORE_ERR_ALREADY_EXISTS;
   }
 
-  FolderConfig *src_parent_config = nullptr;
-  VxCoreError error = GetFolderConfig(src_parent_path, &src_parent_config);
+  // Non-recursive, strict disk-authoritative preflight before any GetFolderConfig()
+  // lazy sync can overwrite MetadataStore ownership or accept malformed configs.
+  const fs::path root_fs = PathFromUtf8(notebook_->GetRootFolder());
+  FolderConfig strict_src_parent;
+  VxCoreError error = LoadFolderConfigStrictFromDisk(
+      root_fs, PathFromUtf8(GetConfigPath(src_parent_path)), strict_src_parent);
+  if (error != VXCORE_OK) {
+    return error;
+  }
+  const bool same_parent = NormalizePathForComparison(clean_dest_parent_path) ==
+                           NormalizePathForComparison(src_parent_path);
+  FolderConfig strict_dest_parent;
+  if (same_parent) {
+    strict_dest_parent = strict_src_parent;
+  } else {
+    error = LoadFolderConfigStrictFromDisk(
+        root_fs, PathFromUtf8(GetConfigPath(clean_dest_parent_path)), strict_dest_parent);
+    if (error != VXCORE_OK) {
+      return error;
+    }
+  }
+  FolderConfig strict_folder;
+  error = LoadFolderConfigStrictFromDisk(root_fs, src_config_path_fs, strict_folder);
   if (error != VXCORE_OK) {
     return error;
   }
 
-  FolderConfig *dest_parent_config = nullptr;
-  error = GetFolderConfig(clean_dest_parent_path, &dest_parent_config);
+  std::map<std::string, std::pair<std::string, FolderConfig>> ancestor_configs;
+  std::unordered_set<std::string> seen_norm_paths = {NormalizePathForComparison(src_parent_path),
+                                                     NormalizePathForComparison(clean_src_path)};
+  if (!same_parent) {
+    seen_norm_paths.insert(NormalizePathForComparison(clean_dest_parent_path));
+  }
+
+  // Validate and collect distinct ancestor chains of source and destination parents.
+  auto collect_ancestors = [&](const std::string &folder_rel) -> VxCoreError {
+    std::string cur = folder_rel;
+    while (!cur.empty() && cur != ".") {
+      const auto [parent_rel, _] = SplitPath(cur);
+      const std::string norm_parent = NormalizePathForComparison(parent_rel);
+      if (seen_norm_paths.insert(norm_parent).second) {
+        FolderConfig ancestor_cfg;
+        const VxCoreError anc_err = LoadFolderConfigStrictFromDisk(
+            root_fs, PathFromUtf8(GetConfigPath(parent_rel)), ancestor_cfg);
+        if (anc_err != VXCORE_OK) return anc_err;
+        ancestor_configs.emplace(norm_parent, std::make_pair(parent_rel, std::move(ancestor_cfg)));
+      }
+      cur = parent_rel;
+    }
+    return VXCORE_OK;
+  };
+  error = collect_ancestors(src_parent_path);
+  if (error == VXCORE_OK && !same_parent) error = collect_ancestors(clean_dest_parent_path);
   if (error != VXCORE_OK) {
     return error;
   }
 
-  // Get folder config for its ID (needed for MetadataStore)
-  FolderConfig *folder_config = nullptr;
-  error = GetFolderConfig(clean_src_path, &folder_config);
-  if (error != VXCORE_OK) {
-    return error;
+  std::vector<const FolderConfig *> affected_configs = {&strict_src_parent, &strict_folder};
+  std::vector<std::pair<std::string, const FolderConfig *>> owned_configs = {
+      {src_parent_path, &strict_src_parent}, {clean_src_path, &strict_folder}};
+  if (!same_parent) {
+    affected_configs.push_back(&strict_dest_parent);
+    owned_configs.emplace_back(clean_dest_parent_path, &strict_dest_parent);
+  }
+  for (const auto &[norm_path, entry] : ancestor_configs) {
+    affected_configs.push_back(&entry.second);
+    owned_configs.emplace_back(entry.first, &entry.second);
+  }
+  if (!AffectedConfigsHaveUniqueIds(affected_configs) ||
+      !AffectedConfigsMatchStoreOwnership(notebook_->GetMetadataStore(), owned_configs)) {
+    VXCORE_LOG_ERROR("MoveFolder: duplicate or conflicting node id in affected configs for '%s'",
+                     clean_src_path.c_str());
+    return VXCORE_ERR_INVALID_STATE;
   }
 
+  InvalidateCache(src_parent_path);
+  InvalidateCache(clean_dest_parent_path);
+  invalidate_subtree(clean_src_path);
+  invalidate_subtree(dest_path);
+
+  FolderConfig *src_parent_config = &strict_src_parent;
+  FolderConfig *dest_parent_config = same_parent ? &strict_src_parent : &strict_dest_parent;
+  FolderConfig *folder_config = &strict_folder;
   auto it =
       std::find(src_parent_config->folders.begin(), src_parent_config->folders.end(), folder_name);
   if (it == src_parent_config->folders.end()) {
@@ -922,16 +1030,66 @@ VxCoreError BundledFolderManager::MoveFolder(const std::string &src_path,
     return error;
   }
 
-  // Write-through to MetadataStore (before cache invalidation to avoid dangling pointer)
+  // Write-through to MetadataStore (non-recursively ensuring ancestor/moved rows on cold store).
   if (auto *store = notebook_->GetMetadataStore()) {
-    // Use dest parent's ID (root folder also has an ID now)
-    if (!store->MoveFolder(folder_config->id, dest_parent_config->id)) {
-      VXCORE_LOG_WARN("Failed to move folder in MetadataStore: id=%s", folder_config->id.c_str());
+    std::function<bool(const std::string &, const FolderConfig *)> ensure_folder =
+        [&](const std::string &rel, const FolderConfig *known) -> bool {
+      const FolderConfig *cfg = known;
+      if (!cfg) {
+        auto it_anc = ancestor_configs.find(NormalizePathForComparison(rel));
+        if (it_anc != ancestor_configs.end()) {
+          cfg = &it_anc->second.second;
+        } else if (NormalizePathForComparison(rel) == NormalizePathForComparison(src_parent_path)) {
+          cfg = src_parent_config;
+        } else {
+          return false;
+        }
+      }
+      if (store->GetFolder(cfg->id)) return true;
+      std::string parent_id;
+      if (rel != "." && !rel.empty()) {
+        const auto [p_rel, _] = SplitPath(rel);
+        const FolderConfig *p_cfg = nullptr;
+        auto it_p = ancestor_configs.find(NormalizePathForComparison(p_rel));
+        if (it_p != ancestor_configs.end()) {
+          p_cfg = &it_p->second.second;
+        } else if (NormalizePathForComparison(p_rel) ==
+                   NormalizePathForComparison(src_parent_path)) {
+          p_cfg = src_parent_config;
+        } else {
+          return false;
+        }
+        if (!ensure_folder(p_rel, p_cfg)) return false;
+        parent_id = p_cfg->id;
+      }
+      auto rec = ToStoreFolderRecord(*cfg, parent_id);
+      rec.modified_utc = -1;
+      return store->CreateFolder(rec);
+    };
+    if (ensure_folder(clean_dest_parent_path, dest_parent_config)) {
+      auto existing_folder = store->GetFolder(folder_config->id);
+      if (!existing_folder) {
+        auto rec = ToStoreFolderRecord(*folder_config, dest_parent_config->id);
+        rec.modified_utc = -1;
+        if (!store->CreateFolder(rec)) {
+          VXCORE_LOG_WARN("Failed to create moved folder in MetadataStore: id=%s",
+                          folder_config->id.c_str());
+        }
+      } else if (!store->MoveFolder(folder_config->id, dest_parent_config->id)) {
+        VXCORE_LOG_WARN("Failed to move folder in MetadataStore: id=%s", folder_config->id.c_str());
+      } else if (existing_folder->modified_utc < folder_config->modified_utc) {
+        // Preserve stale sync watermark (including -1 or older positive timestamps) so
+        // moving an unsynced folder never marks it fresh in MetadataStore.
+        store->UpdateFolder(folder_config->id, existing_folder->name, existing_folder->modified_utc,
+                            existing_folder->metadata);
+      }
     }
   }
 
-  InvalidateCache(clean_src_path);
-  InvalidateCache(dest_path);
+  InvalidateCache(src_parent_path);
+  InvalidateCache(clean_dest_parent_path);
+  invalidate_subtree(clean_src_path);
+  invalidate_subtree(dest_path);
 
   VXCORE_LOG_INFO("MoveFolder successful: folder moved from %s to %s", clean_src_path.c_str(),
                   dest_path.c_str());
@@ -1489,48 +1647,107 @@ VxCoreError BundledFolderManager::MoveFile(const std::string &src_file_path,
   if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
     return notebook_->CheckWritable();
   }
-  std::vector<std::string> identities;
-  const auto identity_error = CollectAllNodeIds(identities);
-  if (identity_error != VXCORE_OK) return identity_error;
-  ClearCache();
   const auto clean_src_file_path = GetCleanRelativePath(src_file_path);
-  const auto clean_dest_folder_path = GetCleanRelativePath(dest_folder_path);
-
+  const auto clean_dest_folder_path =
+      CanonicalizeMoveDirPath(GetCleanRelativePath(dest_folder_path));
   const auto [src_folder_path, file_name] = SplitPath(clean_src_file_path);
   VXCORE_LOG_INFO("MoveFile: src_file_path=%s, dest_folder_path=%s", clean_src_file_path.c_str(),
                   clean_dest_folder_path.c_str());
 
-  FolderConfig *src_config = nullptr;
-  VxCoreError error = GetFolderConfig(src_folder_path, &src_config);
+  // Non-recursive, strict disk-authoritative preflight before any GetFolderConfig()
+  // lazy sync can overwrite MetadataStore ownership or accept malformed configs.
+  const fs::path root_fs = PathFromUtf8(notebook_->GetRootFolder());
+  FolderConfig strict_src;
+  VxCoreError error = LoadFolderConfigStrictFromDisk(
+      root_fs, PathFromUtf8(GetConfigPath(src_folder_path)), strict_src);
   if (error != VXCORE_OK) {
     VXCORE_LOG_ERROR("MoveFile: cannot load source folder config: path=%s, error=%d",
                      src_folder_path.c_str(), error);
     return error;
   }
 
-  FileRecord *file = FindFileRecord(*src_config, file_name);
-  if (!file) {
+  const FileRecord *strict_file = FindFileRecord(strict_src, file_name);
+  if (!strict_file) {
     VXCORE_LOG_ERROR(
         "MoveFile: no metadata record for '%s' in source folder '%s' "
         "(vx.json and disk may have drifted)",
         file_name.c_str(), src_folder_path.c_str());
     return VXCORE_ERR_NOT_FOUND;
   }
-  const auto protection = file->CheckProtectionMetadata();
+
+  const bool same_folder = NormalizePathForComparison(src_folder_path) ==
+                           NormalizePathForComparison(clean_dest_folder_path);
+  FolderConfig strict_dest;
+  std::vector<const FolderConfig *> affected_configs = {&strict_src};
+  std::vector<std::pair<std::string, const FolderConfig *>> owned_configs = {
+      {src_folder_path, &strict_src}};
+  if (!same_folder) {
+    error = LoadFolderConfigStrictFromDisk(
+        root_fs, PathFromUtf8(GetConfigPath(clean_dest_folder_path)), strict_dest);
+    if (error != VXCORE_OK) {
+      VXCORE_LOG_ERROR("MoveFile: cannot load destination folder config: path=%s, error=%d",
+                       clean_dest_folder_path.c_str(), error);
+      return error;
+    }
+    affected_configs.push_back(&strict_dest);
+    owned_configs.emplace_back(clean_dest_folder_path, &strict_dest);
+  }
+  std::map<std::string, std::pair<std::string, FolderConfig>> ancestor_configs;
+  std::unordered_set<std::string> seen_norm_paths = {NormalizePathForComparison(src_folder_path)};
+  if (!same_folder) {
+    seen_norm_paths.insert(NormalizePathForComparison(clean_dest_folder_path));
+  }
+
+  // Validate and collect distinct ancestor chains of source and destination folders
+  // (shared across ordinary and protected file moves).
+  auto collect_ancestors = [&](const std::string &folder_rel) -> VxCoreError {
+    std::string cur = folder_rel;
+    while (!cur.empty() && cur != ".") {
+      const auto [parent_rel, _] = SplitPath(cur);
+      const std::string norm_parent = NormalizePathForComparison(parent_rel);
+      if (seen_norm_paths.insert(norm_parent).second) {
+        FolderConfig ancestor_cfg;
+        const VxCoreError anc_err = LoadFolderConfigStrictFromDisk(
+            root_fs, PathFromUtf8(GetConfigPath(parent_rel)), ancestor_cfg);
+        if (anc_err != VXCORE_OK) return anc_err;
+        ancestor_configs.emplace(norm_parent, std::make_pair(parent_rel, std::move(ancestor_cfg)));
+      }
+      cur = parent_rel;
+    }
+    return VXCORE_OK;
+  };
+  error = collect_ancestors(src_folder_path);
+  if (error == VXCORE_OK && !same_folder) error = collect_ancestors(clean_dest_folder_path);
+  if (error != VXCORE_OK) {
+    return error;
+  }
+  for (const auto &[norm_path, entry] : ancestor_configs) {
+    affected_configs.push_back(&entry.second);
+    owned_configs.emplace_back(entry.first, &entry.second);
+  }
+  if (!AffectedConfigsHaveUniqueIds(affected_configs) ||
+      !AffectedConfigsMatchStoreOwnership(notebook_->GetMetadataStore(), owned_configs)) {
+    VXCORE_LOG_ERROR("MoveFile: duplicate or conflicting node id in affected configs for '%s'",
+                     clean_src_file_path.c_str());
+    return VXCORE_ERR_INVALID_STATE;
+  }
+
+  InvalidateCache(src_folder_path);
+  InvalidateCache(clean_dest_folder_path);
+
+  const auto protection = strict_file->CheckProtectionMetadata();
   if (protection != VXCORE_OK) {
     return protection == VXCORE_ERR_ENCRYPTION_LOCKED
                ? MoveProtectedFile(clean_src_file_path, clean_dest_folder_path)
                : protection;
   }
 
-  FolderConfig *dest_config = nullptr;
-  error = GetFolderConfig(clean_dest_folder_path, &dest_config);
-  if (error != VXCORE_OK) {
-    VXCORE_LOG_ERROR("MoveFile: cannot load destination folder config: path=%s, error=%d",
-                     clean_dest_folder_path.c_str(), error);
-    return error;
+  FolderConfig *src_config = &strict_src;
+  FileRecord *file = FindFileRecord(*src_config, file_name);
+  if (!file) {
+    return VXCORE_ERR_NOT_FOUND;
   }
-
+  FolderConfig *dest_config = same_folder ? &strict_src : &strict_dest;
   FileRecord *existing_file = FindFileRecord(*dest_config, file_name);
   if (existing_file) {
     // NOTE: distinct from the on-disk collision below — this one means the
@@ -1544,7 +1761,7 @@ VxCoreError BundledFolderManager::MoveFile(const std::string &src_file_path,
   }
 
   const std::string src_content_path = GetContentPath(src_folder_path);
-  const std::string dest_content_path = GetContentPath(dest_folder_path);
+  const std::string dest_content_path = GetContentPath(clean_dest_folder_path);
   fs::path src_fs_path = PathFromUtf8(src_content_path) / PathFromUtf8(file_name);
   fs::path dest_fs_path = PathFromUtf8(dest_content_path) / PathFromUtf8(file_name);
 
@@ -1668,10 +1885,53 @@ VxCoreError BundledFolderManager::MoveFile(const std::string &src_file_path,
     return error;
   }
 
-  // Write-through to MetadataStore
+  InvalidateCache(src_folder_path);
+  InvalidateCache(clean_dest_folder_path);
+  // Write-through to MetadataStore (non-recursively ensuring dest ancestor/file row on cold store).
   if (auto *store = notebook_->GetMetadataStore()) {
-    if (!store->MoveFile(file_copy.id, dest_config->id)) {
-      VXCORE_LOG_WARN("Failed to move file in MetadataStore: id=%s", file_copy.id.c_str());
+    std::function<bool(const std::string &, const FolderConfig *)> ensure_folder =
+        [&](const std::string &rel, const FolderConfig *known) -> bool {
+      const FolderConfig *cfg = known;
+      if (!cfg) {
+        auto it_anc = ancestor_configs.find(NormalizePathForComparison(rel));
+        if (it_anc != ancestor_configs.end()) {
+          cfg = &it_anc->second.second;
+        } else if (NormalizePathForComparison(rel) == NormalizePathForComparison(src_folder_path)) {
+          cfg = src_config;
+        } else {
+          return false;
+        }
+      }
+      if (store->GetFolder(cfg->id)) return true;
+      std::string parent_id;
+      if (rel != "." && !rel.empty()) {
+        const auto [p_rel, _] = SplitPath(rel);
+        const FolderConfig *p_cfg = nullptr;
+        auto it_p = ancestor_configs.find(NormalizePathForComparison(p_rel));
+        if (it_p != ancestor_configs.end()) {
+          p_cfg = &it_p->second.second;
+        } else if (NormalizePathForComparison(p_rel) ==
+                   NormalizePathForComparison(src_folder_path)) {
+          p_cfg = src_config;
+        } else {
+          return false;
+        }
+        if (!ensure_folder(p_rel, p_cfg)) return false;
+        parent_id = p_cfg->id;
+      }
+      auto rec = ToStoreFolderRecord(*cfg, parent_id);
+      rec.modified_utc = -1;
+      return store->CreateFolder(rec);
+    };
+    if (ensure_folder(clean_dest_folder_path, dest_config)) {
+      if (!store->GetFile(file_copy.id)) {
+        if (!store->CreateFile(ToStoreFileRecord(file_copy, dest_config->id))) {
+          VXCORE_LOG_WARN("Failed to create moved file in MetadataStore: id=%s",
+                          file_copy.id.c_str());
+        }
+      } else if (!store->MoveFile(file_copy.id, dest_config->id)) {
+        VXCORE_LOG_WARN("Failed to move file in MetadataStore: id=%s", file_copy.id.c_str());
+      }
     }
   }
 
@@ -1958,7 +2218,7 @@ void BundledFolderManager::InvalidateFolderCache(const std::string &folder_path)
 }
 
 VxCoreError BundledFolderManager::ReloadFolderFromDisk(const std::string &folder_path) {
-  const auto clean_folder_path = GetCleanRelativePath(folder_path);
+  const auto clean_folder_path = CanonicalizeMoveDirPath(GetCleanRelativePath(folder_path));
   InvalidateCache(clean_folder_path);
 
   std::unique_ptr<FolderConfig> config;
@@ -1976,7 +2236,7 @@ VxCoreError BundledFolderManager::ReloadFolderFromDisk(const std::string &folder
 
 VxCoreError BundledFolderManager::ReloadAndCheckIndexed(const std::string &relative_path,
                                                         bool *out_is_folder) {
-  const auto clean_path = GetCleanRelativePath(relative_path);
+  const auto clean_path = CanonicalizeMoveDirPath(GetCleanRelativePath(relative_path));
   if (clean_path.empty() || clean_path == ".") {
     VxCoreError error = ReloadFolderFromDisk(".");
     if (error != VXCORE_OK) {
@@ -2006,10 +2266,10 @@ VxCoreError BundledFolderManager::ReloadAndCheckIndexed(const std::string &relat
     return VXCORE_OK;
   }
 
-  const auto folder_it =
-      std::find(parent_config->folders.begin(), parent_config->folders.end(), node_name);
+  const bool is_folder = std::find(parent_config->folders.begin(), parent_config->folders.end(),
+                                   node_name) != parent_config->folders.end();
   InvalidateCache(clean_path);
-  if (folder_it != parent_config->folders.end()) {
+  if (is_folder) {
     if (out_is_folder) {
       *out_is_folder = true;
     }
@@ -2166,7 +2426,12 @@ VxCoreError ImportSafePath(const fs::path &root, const fs::path &path, bool allo
     bool exists = false;
     error = ImportExists(current, exists);
     if (error != VXCORE_OK) return error;
-    if (!exists) return allow_missing ? VXCORE_OK : VXCORE_ERR_NOT_FOUND;
+    if (!exists) {
+      if (!allow_missing) {
+        VXCORE_LOG_WARN("ImportSafePath: path does not exist: %s", PathToUtf8(current).c_str());
+      }
+      return allow_missing ? VXCORE_OK : VXCORE_ERR_NOT_FOUND;
+    }
     error = GetFileIdentity(current, identity);
     if (error != VXCORE_OK) return error;
     auto next = it;
@@ -2250,6 +2515,56 @@ VxCoreError ImportParseConfig(const std::string &bytes, FolderConfig &config,
   } catch (const std::exception &) {
     return VXCORE_ERR_JSON_PARSE;
   }
+}
+
+VxCoreError LoadFolderConfigStrictFromDisk(const fs::path &root, const fs::path &config_path,
+                                           FolderConfig &out_config) {
+  auto err = ImportSafePath(root, config_path);
+  if (err != VXCORE_OK) return err;
+  std::string bytes;
+  err = ImportReadBytes(config_path, bytes);
+  if (err != VXCORE_OK) return err;
+  return ImportParseConfig(bytes, out_config, nullptr, &config_path);
+}
+
+bool AffectedConfigsHaveUniqueIds(const std::vector<const FolderConfig *> &configs) {
+  std::unordered_set<std::string> seen;
+  for (const auto *cfg : configs) {
+    if (!cfg) continue;
+    if (!ImportId(cfg->id) || !seen.insert(cfg->id).second) return false;
+    for (const auto &f : cfg->files) {
+      if (!ImportId(f.id) || !seen.insert(f.id).second) return false;
+    }
+  }
+  return true;
+}
+
+bool AffectedConfigsMatchStoreOwnership(
+    MetadataStore *store,
+    const std::vector<std::pair<std::string, const FolderConfig *>> &configs) {
+  if (!store) return true;
+  for (const auto &[rel_path, cfg] : configs) {
+    if (!cfg) continue;
+    if (store->GetFile(cfg->id)) return false;
+    if (store->GetFolder(cfg->id)) {
+      const auto stored_path = store->GetFolderPath(cfg->id);
+      const auto expected_path = rel_path.empty() ? "." : CleanPath(rel_path);
+      if (NormalizePathForComparison(stored_path.empty() ? "." : CleanPath(stored_path)) !=
+          NormalizePathForComparison(expected_path)) {
+        return false;
+      }
+    }
+    for (const auto &f : cfg->files) {
+      if (store->GetFolder(f.id)) return false;
+      if (const auto stored = store->GetFile(f.id)) {
+        if (stored->folder_id != cfg->id ||
+            NormalizePathForComparison(stored->name) != NormalizePathForComparison(f.name)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
 }
 
 struct ImportFolderRecord {
@@ -2570,19 +2885,116 @@ VxCoreError BundledFolderManager::CollectNodeInventoryAtRoot(const std::string &
 VxCoreError BundledFolderManager::FilterIndexedRelativeLinks(std::vector<std::string> &paths,
                                                              const std::string &source_directory) {
   if (paths.empty()) return VXCORE_OK;
-  std::vector<NoteLinkNode> inventory;
-  const auto error = CollectNodeInventory(inventory);
-  if (error != VXCORE_OK) return error;
-  std::unordered_set<std::string> indexed;
-  for (const auto &node : inventory) {
-    indexed.insert(CleanFsPath(PathFromUtf8(notebook_->GetRootFolder()) / PathFromUtf8(node.path)));
+  const fs::path root_fs = PathFromUtf8(notebook_->GetRootFolder()).lexically_normal();
+  const fs::path src_dir_fs = PathFromUtf8(source_directory).lexically_normal();
+  const fs::path metadata_root = PathFromUtf8(GetConfigPath(".")).parent_path();
+
+  // Non-recursive, disk-authoritative per-folder cache for the duration of this call.
+  std::unordered_map<std::string, FolderConfig> folder_cache;
+  std::unordered_set<std::string> broken_folders;
+  auto load_folder_direct = [&](const std::string &rel_folder,
+                                const FolderConfig **out_cfg) -> VxCoreError {
+    *out_cfg = nullptr;
+    auto it = folder_cache.find(rel_folder);
+    if (it != folder_cache.end()) {
+      *out_cfg = &it->second;
+      return VXCORE_OK;
+    }
+    if (broken_folders.count(rel_folder)) {
+      return VXCORE_ERR_INVALID_STATE;
+    }
+    const fs::path config_path =
+        (rel_folder == "." ? metadata_root : (metadata_root / PathFromUtf8(rel_folder))) /
+        "vx.json";
+    auto err = ImportSafePath(root_fs, config_path);
+    if (err != VXCORE_OK) {
+      broken_folders.insert(rel_folder);
+      return err;
+    }
+    std::string bytes;
+    err = ImportReadBytes(config_path, bytes);
+    if (err != VXCORE_OK) {
+      broken_folders.insert(rel_folder);
+      return err;
+    }
+    FolderConfig cfg;
+    err = ImportParseConfig(bytes, cfg, nullptr, &config_path);
+    if (err != VXCORE_OK) {
+      broken_folders.insert(rel_folder);
+      return err;
+    }
+    auto [inserted, _] = folder_cache.emplace(rel_folder, std::move(cfg));
+    *out_cfg = &inserted->second;
+    return VXCORE_OK;
+  };
+
+  const FolderConfig *root_cfg = nullptr;
+  const auto root_err = load_folder_direct(".", &root_cfg);
+  if (root_err != VXCORE_OK || !root_cfg) {
+    return root_err != VXCORE_OK ? root_err : VXCORE_ERR_INVALID_STATE;
   }
-  paths.erase(std::remove_if(paths.begin(), paths.end(),
-                             [&](const std::string &path) {
-                               return indexed.count(CleanFsPath(PathFromUtf8(source_directory) /
-                                                                PathFromUtf8(path))) != 0;
-                             }),
-              paths.end());
+
+  auto is_indexed_or_uncertain = [&](const std::string &rel_link) -> bool {
+    const fs::path target_fs = (src_dir_fs / PathFromUtf8(rel_link)).lexically_normal();
+    const fs::path rel_fs = target_fs.lexically_relative(root_fs);
+    if (rel_fs.empty()) {
+      return false;
+    }
+    std::vector<std::string> segments;
+    for (const auto &part : rel_fs) {
+      const std::string seg = PathToUtf8(part);
+      if (seg.empty() || seg == ".") continue;
+      if (seg == "..") {
+        // Escapes notebook root: not an indexed notebook node.
+        return false;
+      }
+      segments.push_back(seg);
+    }
+    if (segments.empty()) {
+      // Notebook root itself is indexed.
+      return true;
+    }
+
+    const FolderConfig *current_cfg = root_cfg;
+    std::string current_rel = ".";
+    for (size_t i = 0; i + 1 < segments.size(); ++i) {
+      const std::string norm_dir = NormalizePathForComparison(segments[i]);
+      auto dir_it = std::find_if(
+          current_cfg->folders.begin(), current_cfg->folders.end(),
+          [&](const std::string &f) { return NormalizePathForComparison(f) == norm_dir; });
+      if (dir_it == current_cfg->folders.end()) {
+        // Ancestor is not listed as an indexed folder -> genuinely unindexed path.
+        return false;
+      }
+      current_rel = ConcatenatePaths(current_rel, *dir_it);
+      const FolderConfig *next_cfg = nullptr;
+      const auto err = load_folder_direct(current_rel, &next_cfg);
+      if (err != VXCORE_OK || !next_cfg) {
+        // Ancestor is indexed in its parent vx.json, but its own vx.json is missing/unreadable.
+        // Fail closed: treat targets under broken indexed folders as protected, never as assets.
+        VXCORE_LOG_WARN(
+            "FilterIndexedRelativeLinks: preserving link '%s' under unreadable indexed folder '%s'",
+            rel_link.c_str(), current_rel.c_str());
+        return true;
+      }
+      current_cfg = next_cfg;
+    }
+
+    const std::string norm_leaf = NormalizePathForComparison(segments.back());
+    if (std::any_of(current_cfg->files.begin(), current_cfg->files.end(), [&](const FileRecord &f) {
+          return NormalizePathForComparison(f.name) == norm_leaf;
+        })) {
+      return true;
+    }
+    if (std::any_of(
+            current_cfg->folders.begin(), current_cfg->folders.end(),
+            [&](const std::string &f) { return NormalizePathForComparison(f) == norm_leaf; })) {
+      return true;
+    }
+    return false;
+  };
+
+  paths.erase(std::remove_if(paths.begin(), paths.end(), is_indexed_or_uncertain), paths.end());
   return VXCORE_OK;
 }
 
@@ -2690,6 +3102,46 @@ VxCoreError BundledFolderManager::CompleteNoteLinkSave(const std::string &path) 
     result = VXCORE_ERR_DATABASE;
   }
   return result;
+}
+
+VxCoreError BundledFolderManager::DetectNodeTypeDirect(const std::string &path,
+                                                       NodeType &out_type) const {
+  const auto clean = GetCleanRelativePath(path);
+  if (clean.empty() || clean == ".") {
+    out_type = NodeType::Folder;
+    return VXCORE_OK;
+  }
+  const auto [parent_path, name] = SplitPath(clean);
+  const auto parent_cfg_path = PathFromUtf8(GetConfigPath(parent_path));
+  if (fs::exists(parent_cfg_path)) {
+    std::ifstream input(parent_cfg_path, std::ios::binary);
+    if (input.is_open()) {
+      try {
+        nlohmann::json json;
+        input >> json;
+        if (json.is_object()) {
+          const auto cfg = FolderConfig::FromJson(json);
+          for (const auto &f : cfg.files) {
+            if (f.name == name) {
+              out_type = NodeType::File;
+              return VXCORE_OK;
+            }
+          }
+          if (std::find(cfg.folders.begin(), cfg.folders.end(), name) != cfg.folders.end()) {
+            out_type = NodeType::Folder;
+            return VXCORE_OK;
+          }
+        }
+      } catch (const std::exception &) {
+        // Fall through to folder config check / NOT_FOUND.
+      }
+    }
+  }
+  if (fs::exists(PathFromUtf8(GetConfigPath(clean)))) {
+    out_type = NodeType::Folder;
+    return VXCORE_OK;
+  }
+  return VXCORE_ERR_NOT_FOUND;
 }
 
 VxCoreError BundledFolderManager::ReadFileRecordDirect(const std::string &file_path,
@@ -6601,18 +7053,20 @@ VxCoreError BundledFolderManager::MoveProtectedFile(const std::string &path,
   const auto root = PathFromUtf8(notebook_->GetRootFolder());
   const auto parts = SplitPath(path);
   if (parts.first == destination_folder) return VXCORE_OK;
-  FolderConfig *source = nullptr, *destination = nullptr;
-  auto error = GetFolderConfig(parts.first, &source);
-  if (error == VXCORE_OK) error = GetFolderConfig(destination_folder, &destination);
+  FolderConfig source_config, destination_config;
+  auto error =
+      LoadFolderConfigStrictFromDisk(root, PathFromUtf8(GetConfigPath(parts.first)), source_config);
+  if (error == VXCORE_OK) {
+    error = LoadFolderConfigStrictFromDisk(root, PathFromUtf8(GetConfigPath(destination_folder)),
+                                           destination_config);
+  }
   if (error != VXCORE_OK) return error;
-  const auto *record = FindFileRecord(*source, parts.second);
+  const auto *record = FindFileRecord(source_config, parts.second);
   if (!record) return VXCORE_ERR_NOT_FOUND;
-  if (FindFileRecord(*destination, parts.second)) return VXCORE_ERR_ALREADY_EXISTS;
+  if (FindFileRecord(destination_config, parts.second)) return VXCORE_ERR_ALREADY_EXISTS;
   const auto target = ConcatenatePaths(destination_folder, parts.second);
-  const auto old_assets = PathFromUtf8(GetAssetsFolder(path));
-  const auto new_assets = PathFromUtf8(GetContentPath(destination_folder)) /
-                          PathFromUtf8(notebook_->GetConfig().assets_folder) /
-                          PathFromUtf8(record->id);
+  const auto old_assets = PathFromUtf8(GetPublicAssetsFolder(path)) / PathFromUtf8(record->id);
+  const auto new_assets = PathFromUtf8(GetPublicAssetsFolder(target)) / PathFromUtf8(record->id);
   auto journal = NewRelocationJournal(notebook_);
   error = AddRelocationFile(root, journal, PathFromUtf8(GetContentPath(path)),
                             PathFromUtf8(GetContentPath(target)));
@@ -6624,8 +7078,6 @@ VxCoreError BundledFolderManager::MoveProtectedFile(const std::string &path,
     error =
         AddRelocationFile(root, journal, backup, PathFromUtf8(GetContentPath(target) + ".vswp"));
   }
-  auto source_config = *source;
-  auto destination_config = *destination;
   destination_config.files.push_back(*record);
   source_config.files.erase(
       std::remove_if(source_config.files.begin(), source_config.files.end(),
@@ -6638,6 +7090,24 @@ VxCoreError BundledFolderManager::MoveProtectedFile(const std::string &path,
   if (error == VXCORE_OK)
     error = AddRelocationConfig(journal, PathFromUtf8(GetConfigPath(destination_folder)),
                                 destination_config.ToJson());
+  if (error == VXCORE_OK) {
+    // Validate ancestor chains of source and destination before committing the journal
+    // so missing affected ancestors fail cleanly pre-publication without recovery lockout.
+    auto validate_ancestors = [&](const std::string &folder_rel) -> VxCoreError {
+      std::string cur = folder_rel;
+      while (!cur.empty() && cur != ".") {
+        const auto [parent_rel, _] = SplitPath(cur);
+        FolderConfig ancestor_cfg;
+        const VxCoreError anc_err = LoadFolderConfigStrictFromDisk(
+            root, PathFromUtf8(GetConfigPath(parent_rel)), ancestor_cfg);
+        if (anc_err != VXCORE_OK) return anc_err;
+        cur = parent_rel;
+      }
+      return VXCORE_OK;
+    };
+    error = validate_ancestors(parts.first);
+    if (error == VXCORE_OK) error = validate_ancestors(destination_folder);
+  }
   if (error == VXCORE_OK) error = CommitProtectedRelocation(journal);
   if (error == VXCORE_OK) {
     EmitEvent(events::kFileMoved,
@@ -6876,7 +7346,139 @@ VxCoreError BundledFolderManager::CompleteProtectedRelocation(const fs::path &di
       return failed;
   }
   config_cache_.clear();
-  if (SyncMetadataStoreFromConfigs() != VXCORE_OK) return failed;
+  {
+    auto *store = notebook_->GetMetadataStore();
+    if (!store) return failed;
+    const fs::path metadata_root =
+        PathFromUtf8(GetConfigPath(".")).parent_path().lexically_normal();
+    struct AffectedFolder {
+      std::string rel_path;
+      FolderConfig config;
+    };
+    std::vector<AffectedFolder> affected;
+    std::unordered_map<std::string, std::pair<std::string, FileRecord>> after_files;
+    try {
+      for (const auto &entry : journal["configs"]) {
+        const fs::path cfg_dir =
+            PathFromUtf8(entry["path"].get<std::string>()).parent_path().lexically_normal();
+        const fs::path rel_fs = cfg_dir.lexically_relative(metadata_root);
+        if (rel_fs.empty()) continue;
+        std::string rel_path = PathToGenericUtf8(rel_fs);
+        if (rel_path == ".." || rel_path.rfind("../", 0) == 0) {
+          // Recycle-bin or non-live metadata config: not part of the live MetadataStore.
+          continue;
+        }
+        if (rel_path == ".") {
+          rel_path = ".";
+        } else {
+          rel_path = GetCleanRelativePath(rel_path);
+        }
+        FolderConfig after_cfg =
+            FolderConfig::FromJson(nlohmann::json::parse(entry["after"].get<std::string>()));
+        for (const auto &f : after_cfg.files) {
+          if (!after_files.emplace(f.id, std::make_pair(after_cfg.id, f)).second) {
+            return failed;
+          }
+        }
+        affected.push_back({std::move(rel_path), std::move(after_cfg)});
+      }
+    } catch (const std::exception &) {
+      return failed;
+    }
+
+    if (!store->BeginTransaction()) return failed;
+    bool committed = false;
+    struct StoreTxGuard {
+      MetadataStore *s;
+      bool &ok;
+      ~StoreTxGuard() {
+        if (!ok) s->RollbackTransaction();
+      }
+    } tx_guard{store, committed};
+
+    std::function<bool(const std::string &, const FolderConfig *)> ensure_folder =
+        [&](const std::string &rel_path, const FolderConfig *known_cfg) -> bool {
+      std::unique_ptr<FolderConfig> loaded;
+      const FolderConfig *cfg = known_cfg;
+      if (!cfg) {
+        if (LoadFolderConfig(rel_path, loaded) != VXCORE_OK || !loaded) return false;
+        cfg = loaded.get();
+      }
+      std::string parent_id;
+      if (rel_path != "." && !rel_path.empty()) {
+        const auto [parent_rel, _] = SplitPath(rel_path);
+        std::unique_ptr<FolderConfig> parent_loaded;
+        const FolderConfig *parent_cfg = nullptr;
+        for (const auto &af : affected) {
+          if (af.rel_path == parent_rel) {
+            parent_cfg = &af.config;
+            break;
+          }
+        }
+        if (!parent_cfg) {
+          if (LoadFolderConfig(parent_rel, parent_loaded) != VXCORE_OK || !parent_loaded) {
+            return false;
+          }
+          parent_cfg = parent_loaded.get();
+        }
+        if (!ensure_folder(parent_rel, parent_cfg)) return false;
+        parent_id = parent_cfg->id;
+      }
+      if (!store->GetFolder(cfg->id)) {
+        auto folder_rec = ToStoreFolderRecord(*cfg, parent_id);
+        // Leave sync watermark stale for newly created ancestors whose direct files
+        // have not been synced here, so the next SyncFolderToStore populates them.
+        folder_rec.modified_utc = -1;
+        if (!store->CreateFolder(folder_rec)) return false;
+      }
+      return true;
+    };
+
+    for (const auto &af : affected) {
+      if (!ensure_folder(af.rel_path, &af.config)) return failed;
+      if (!store->UpdateFolder(af.config.id, af.config.name, af.config.modified_utc,
+                               af.config.metadata.dump())) {
+        return failed;
+      }
+      const std::unordered_set<std::string> keep_folders(af.config.folders.begin(),
+                                                         af.config.folders.end());
+      for (const auto &sf : store->ListFolders(af.config.id)) {
+        if (keep_folders.find(sf.name) == keep_folders.end()) {
+          if (!store->DeleteFolder(sf.id)) return failed;
+        }
+      }
+      for (const auto &sf : store->ListFiles(af.config.id)) {
+        if (after_files.find(sf.id) == after_files.end()) {
+          if (!store->DeleteFile(sf.id)) return failed;
+        }
+      }
+    }
+
+    for (const auto &[file_id, target_entry] : after_files) {
+      const auto &[dest_folder_id, file_rec] = target_entry;
+      if (const auto existing = store->GetFile(file_id)) {
+        if (existing->folder_id != dest_folder_id) {
+          if (!store->MoveFile(file_id, dest_folder_id)) return failed;
+        }
+        if (!store->UpdateFile(file_rec.id, file_rec.name, file_rec.modified_utc,
+                               file_rec.metadata.dump())) {
+          return failed;
+        }
+        if (existing->tags != file_rec.tags && !store->SetFileTags(file_rec.id, file_rec.tags)) {
+          return failed;
+        }
+        if (existing->attachments != file_rec.attachments &&
+            !store->SetFileAttachments(file_rec.id, file_rec.attachments)) {
+          return failed;
+        }
+      } else {
+        if (!store->CreateFile(ToStoreFileRecord(file_rec, dest_folder_id))) return failed;
+      }
+    }
+
+    if (!store->CommitTransaction()) return failed;
+    committed = true;
+  }
   for (const auto &file : journal["files"]) {
     if (file["retain"].get<bool>()) continue;
     const auto source = PathFromUtf8(file["source"].get<std::string>());

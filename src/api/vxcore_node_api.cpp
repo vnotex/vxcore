@@ -8,6 +8,7 @@
 
 #include "api/api_utils.h"
 #include "core/buffer_manager.h"
+#include "core/bundled_folder_manager.h"
 #include "core/content_processor/content_processor.h"
 #include "core/context.h"
 #include "core/event_manager.h"
@@ -666,7 +667,7 @@ VXCORE_API VxCoreError vxcore_node_rename(VxCoreContextHandle context, const cha
   }
 
   vxcore::VxCoreContext *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
-
+  ctx->last_error.clear();
   try {
     vxcore::Notebook *notebook = ctx->notebook_manager->GetNotebook(notebook_id);
     if (!notebook) {
@@ -684,6 +685,8 @@ VXCORE_API VxCoreError vxcore_node_rename(VxCoreContextHandle context, const cha
     vxcore::NodeType node_type;
     VxCoreError err = DetectNodeType(notebook, node_path, node_type);
     if (err != VXCORE_OK) {
+      ctx->last_error =
+          std::string("Node not found: ") + node_path + " (" + vxcore_error_message(err) + ")";
       return err;
     }
 
@@ -695,6 +698,8 @@ VXCORE_API VxCoreError vxcore_node_rename(VxCoreContextHandle context, const cha
     }
 
     if (err != VXCORE_OK) {
+      ctx->last_error = std::string("Rename '") + node_path + "' to '" + new_name +
+                        "' failed: " + vxcore_error_message(err);
       return err;
     }
 
@@ -724,7 +729,7 @@ VXCORE_API VxCoreError vxcore_node_move(VxCoreContextHandle context, const char 
   }
 
   vxcore::VxCoreContext *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
-
+  ctx->last_error.clear();
   try {
     vxcore::Notebook *notebook = ctx->notebook_manager->GetNotebook(notebook_id);
     if (!notebook) {
@@ -739,9 +744,17 @@ VXCORE_API VxCoreError vxcore_node_move(VxCoreContextHandle context, const char 
     }
 
     // Detect node type
+    // Detect node type without mutating cache/MetadataStore on bundled notebooks.
     vxcore::NodeType node_type;
-    VxCoreError err = DetectNodeType(notebook, src_path, node_type);
+    VxCoreError err = VXCORE_OK;
+    if (auto *bundled = dynamic_cast<vxcore::BundledFolderManager *>(folder_manager)) {
+      err = bundled->DetectNodeTypeDirect(src_path, node_type);
+    } else {
+      err = DetectNodeType(notebook, src_path, node_type);
+    }
     if (err != VXCORE_OK) {
+      ctx->last_error =
+          std::string("Node not found: ") + src_path + " (" + vxcore_error_message(err) + ")";
       return err;
     }
 
@@ -754,6 +767,8 @@ VXCORE_API VxCoreError vxcore_node_move(VxCoreContextHandle context, const char 
     }
 
     if (move_err != VXCORE_OK) {
+      ctx->last_error = std::string("Move '") + src_path + "' to '" + dest_path +
+                        "' failed: " + vxcore_error_message(move_err);
       return move_err;
     }
 
@@ -784,7 +799,7 @@ VXCORE_API VxCoreError vxcore_node_copy(VxCoreContextHandle context, const char 
   }
 
   vxcore::VxCoreContext *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
-
+  ctx->last_error.clear();
   try {
     vxcore::Notebook *notebook = ctx->notebook_manager->GetNotebook(notebook_id);
     if (!notebook) {
@@ -802,6 +817,8 @@ VXCORE_API VxCoreError vxcore_node_copy(VxCoreContextHandle context, const char 
     vxcore::NodeType node_type;
     VxCoreError err = DetectNodeType(notebook, src_path, node_type);
     if (err != VXCORE_OK) {
+      ctx->last_error =
+          std::string("Node not found: ") + src_path + " (" + vxcore_error_message(err) + ")";
       return err;
     }
 
@@ -816,6 +833,8 @@ VXCORE_API VxCoreError vxcore_node_copy(VxCoreContextHandle context, const char 
     }
 
     if (err != VXCORE_OK) {
+      ctx->last_error = std::string("Copy '") + src_path + "' to '" + dest_path +
+                        "' failed: " + vxcore_error_message(err);
       return err;
     }
 

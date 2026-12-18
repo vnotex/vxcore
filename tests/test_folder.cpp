@@ -11054,6 +11054,903 @@ int test_typed_folder_snapshot_lifetime_and_metadata() {
   return 0;
 }
 
+int test_move_with_unrelated_broken_subfolder() {
+  std::cout << "  Running test_move_with_unrelated_broken_subfolder..." << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  auto cleanup_ctx = [&]() { vxcore_context_destroy(ctx); };
+
+  std::string nb_dir = get_test_path("test_move_broken_subfolder");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"MoveBrokenSub\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  // Create an unrelated folder tree and corrupt one of its subfolders by deleting its vx.json.
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "broken_parent", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, "broken_parent", "missing_child", &id),
+            VXCORE_OK);
+  vxcore_string_free(id);
+  // Put a file on disk inside broken_parent/missing_child, then remove its vx.json metadata.
+  write_file(nb_dir + "/broken_parent/missing_child/nested.md", "# nested\n");
+  std::error_code ec;
+  std::filesystem::remove(
+      std::filesystem::u8path(nb_dir + "/vx_notebook/contents/broken_parent/missing_child/vx.json"),
+      ec);
+  ASSERT_FALSE(ec);
+
+  // Create source & destination folders and a file with 3 kinds of relative links:
+  // 1) genuinely unindexed local asset, 2) valid indexed note, 3) link into broken indexed folder.
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "src_dir", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "dst_dir", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, "src_dir", "movable_sub", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  // Also create a broken indexed subfolder directly beneath src_dir so DiscoverRelativeLinks
+  // discovers the link into it (links starting with "../" are skipped by DiscoverRelativeLinks).
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, "src_dir", "broken_sub", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  write_file(nb_dir + "/src_dir/broken_sub/nested.md", "# nested under src_dir\n");
+  std::filesystem::remove(
+      std::filesystem::u8path(nb_dir + "/vx_notebook/contents/src_dir/broken_sub/vx.json"), ec);
+  ASSERT_FALSE(ec);
+
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "src_dir", "indexed_target.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "src_dir", "note.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  write_file(nb_dir + "/src_dir/local_img.png", "PNGDATA");
+  write_file(nb_dir + "/src_dir/indexed_target.md", "# indexed\n");
+  write_file(nb_dir + "/src_dir/note.md",
+             "![img](local_img.png)\n[idx](indexed_target.md)\n"
+             "[idx_upper](INDEXED_TARGET.MD)\n"
+             "[broken](broken_sub/nested.md)\n");
+
+  // File move must succeed despite unrelated missing subfolder vx.json.
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "src_dir/note.md", "dst_dir"), VXCORE_OK);
+  ASSERT_TRUE(path_exists(nb_dir + "/dst_dir/note.md"));
+  ASSERT_FALSE(path_exists(nb_dir + "/src_dir/note.md"));
+  // Unindexed asset moved with note; indexed target (incl. case variant) and broken-indexed
+  // target stayed in place.
+  ASSERT_TRUE(path_exists(nb_dir + "/dst_dir/local_img.png"));
+  ASSERT_FALSE(path_exists(nb_dir + "/src_dir/local_img.png"));
+  ASSERT_TRUE(path_exists(nb_dir + "/src_dir/indexed_target.md"));
+  ASSERT_FALSE(path_exists(nb_dir + "/dst_dir/indexed_target.md"));
+  ASSERT_TRUE(path_exists(nb_dir + "/src_dir/broken_sub/nested.md"));
+  ASSERT_FALSE(path_exists(nb_dir + "/dst_dir/broken_sub/nested.md"));
+
+  // Folder move must also succeed despite unrelated missing subfolder vx.json.
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "src_dir/movable_sub", "dst_dir"), VXCORE_OK);
+  ASSERT_TRUE(path_exists(nb_dir + "/dst_dir/movable_sub"));
+  ASSERT_FALSE(path_exists(nb_dir + "/src_dir/movable_sub"));
+  vxcore_string_free(notebook_id);
+  cleanup_ctx();
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_move_with_unrelated_broken_subfolder passed" << std::endl;
+  return 0;
+}
+
+int test_move_rejects_duplicate_file_id_before_disk_mutation() {
+  std::cout << "  Running test_move_rejects_duplicate_file_id_before_disk_mutation..." << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_move_dup_id");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"MoveDupId\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "dst", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "a.md", &id), VXCORE_OK);
+  const std::string id_a = id;
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "b.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  // Duplicate a.md's id onto b.md in root vx.json out of band.
+  const std::string root_cfg = nb_dir + "/vx_notebook/contents/vx.json";
+  std::ifstream cfg_in(std::filesystem::u8path(root_cfg), std::ios::binary);
+  ASSERT_TRUE(cfg_in.is_open());
+  nlohmann::json json;
+  cfg_in >> json;
+  cfg_in.close();
+  for (auto &f : json["files"]) {
+    if (f["name"] == "b.md") {
+      f["id"] = id_a;
+    }
+  }
+  write_file(root_cfg, json.dump(2));
+
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "a.md", "dst"), VXCORE_ERR_INVALID_STATE);
+  ASSERT_TRUE(path_exists(nb_dir + "/a.md"));
+  ASSERT_FALSE(path_exists(nb_dir + "/dst/a.md"));
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_move_rejects_duplicate_file_id_before_disk_mutation passed" << std::endl;
+  return 0;
+}
+
+int test_move_failure_sets_fresh_last_error() {
+  std::cout << "  Running test_move_failure_sets_fresh_last_error..." << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_move_last_error");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"MoveLastError\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "dst", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "dup.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "dst", "dup.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "dup.md", "dst"), VXCORE_ERR_ALREADY_EXISTS);
+  const char *last_err = nullptr;
+  ASSERT_EQ(vxcore_context_get_last_error(ctx, &last_err), VXCORE_OK);
+  ASSERT_NOT_NULL(last_err);
+  const std::string detail(last_err);
+  ASSERT_TRUE(detail.find("dup.md") != std::string::npos);
+  ASSERT_TRUE(detail.find("dst") != std::string::npos);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_move_failure_sets_fresh_last_error passed" << std::endl;
+  return 0;
+}
+
+int test_move_rejects_malformed_destination_config() {
+  std::cout << "  Running test_move_rejects_malformed_destination_config..." << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_move_malformed_dest");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"MoveMalformed\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "dst", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "note.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  const std::string dst_cfg = nb_dir + "/vx_notebook/contents/dst/vx.json";
+  const std::string malformed =
+      R"({"id":"dst-id","name":"dst","files":"not-an-array","folders":[]})";
+  write_file(dst_cfg, malformed);
+
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "note.md", "dst"), VXCORE_ERR_INVALID_STATE);
+  ASSERT_TRUE(path_exists(nb_dir + "/note.md"));
+  ASSERT_FALSE(path_exists(nb_dir + "/dst/note.md"));
+  std::ifstream in(std::filesystem::u8path(dst_cfg), std::ios::binary);
+  std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  ASSERT_EQ(after, malformed);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_move_rejects_malformed_destination_config passed" << std::endl;
+  return 0;
+}
+
+int test_move_folder_invalidates_descendant_cache() {
+  std::cout << "  Running test_move_folder_invalidates_descendant_cache..." << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_move_folder_descendant_cache");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"MoveDescCache\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "src", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "dst", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, "src", "sub", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, "src/sub", "child", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  // Warm the descendant cache at the old path before moving its ancestor.
+  char *cfg_json = nullptr;
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "src/sub/child", &cfg_json), VXCORE_OK);
+  ASSERT_NOT_NULL(cfg_json);
+  vxcore_string_free(cfg_json);
+  cfg_json = nullptr;
+
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "src/sub", "dst"), VXCORE_OK);
+  // Old descendant path must NOT be returned from stale cache.
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "src/sub/child", &cfg_json),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "dst/sub/child", &cfg_json), VXCORE_OK);
+  ASSERT_NOT_NULL(cfg_json);
+  vxcore_string_free(cfg_json);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_move_folder_invalidates_descendant_cache passed" << std::endl;
+  return 0;
+}
+
+int test_move_cold_cache_rejects_stolen_metadata_store_id() {
+  std::cout << "  Running test_move_cold_cache_rejects_stolen_metadata_store_id..." << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_move_cold_cache_stolen_id");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"MoveColdStolenId\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "a", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "b", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "c", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "a", "note.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "b", "owner.md", &id), VXCORE_OK);
+  const std::string owner_id = id;
+  vxcore_string_free(id);
+
+  // Restart context so config cache is cold while MetadataStore retains b/owner.md's ownership.
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  ASSERT_EQ(vxcore_notebook_open(ctx, nb_dir.c_str(), &notebook_id), VXCORE_OK);
+
+  // Out-of-band edit: give a/note.md the same id as b/owner.md and bump modified_utc.
+  const std::string a_cfg = nb_dir + "/vx_notebook/contents/a/vx.json";
+  std::ifstream in(std::filesystem::u8path(a_cfg), std::ios::binary);
+  ASSERT_TRUE(in.is_open());
+  nlohmann::json json;
+  in >> json;
+  in.close();
+  json["files"][0]["id"] = owner_id;
+  json["modifiedUtc"] = json.value("modifiedUtc", int64_t(0)) + 10000;
+  write_file(a_cfg, json.dump(2));
+
+  // Move into unrelated folder 'c': must reject BEFORE DetectNodeType/GetFolderConfig can
+  // overwrite MetadataStore ownership of owner_id.
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "a/note.md", "c"), VXCORE_ERR_INVALID_STATE);
+  ASSERT_TRUE(path_exists(nb_dir + "/a/note.md"));
+  ASSERT_FALSE(path_exists(nb_dir + "/c/note.md"));
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_move_cold_cache_rejects_stolen_metadata_store_id passed" << std::endl;
+  return 0;
+}
+
+int test_move_rejects_dest_sibling_borrowed_id() {
+  std::cout << "  Running test_move_rejects_dest_sibling_borrowed_id..." << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_move_dest_sib_borrowed_id");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"MoveDestSibBorrowed\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "src", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "dst", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "third", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "src", "moving.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "dst", "dst_sib.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "third", "owner.md", &id), VXCORE_OK);
+  const std::string owner_id = id;
+  vxcore_string_free(id);
+
+  // Give dst/dst_sib.md the ID already owned by third/owner.md in MetadataStore.
+  const std::string dst_cfg = nb_dir + "/vx_notebook/contents/dst/vx.json";
+  std::ifstream in(std::filesystem::u8path(dst_cfg), std::ios::binary);
+  ASSERT_TRUE(in.is_open());
+  nlohmann::json json;
+  in >> json;
+  in.close();
+  const std::string original_dst_cfg = json.dump(2);
+  json["files"][0]["id"] = owner_id;
+  json["modifiedUtc"] = json.value("modifiedUtc", int64_t(0)) + 10000;
+  write_file(dst_cfg, json.dump(2));
+
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "src/moving.md", "dst"), VXCORE_ERR_INVALID_STATE);
+  ASSERT_TRUE(path_exists(nb_dir + "/src/moving.md"));
+  ASSERT_FALSE(path_exists(nb_dir + "/dst/moving.md"));
+
+  // Verify SQLite MetadataStore ownership of third/owner.md was NOT overwritten (before restoring).
+  char *store_path = nullptr;
+  ASSERT_EQ(vxcore_node_get_path_by_id(ctx, notebook_id, owner_id.c_str(), &store_path), VXCORE_OK);
+  ASSERT_EQ(std::string(store_path), "third/owner.md");
+  vxcore_string_free(store_path);
+
+  // Restore dst/vx.json and verify third/owner.md still resolves cleanly to third/owner.md.
+  write_file(dst_cfg, original_dst_cfg);
+  char *resolved_nb = nullptr;
+  char *resolved_path = nullptr;
+  ASSERT_EQ(vxcore_node_resolve_by_id(ctx, owner_id.c_str(), &resolved_nb, &resolved_path),
+            VXCORE_OK);
+  ASSERT_EQ(std::string(resolved_path), "third/owner.md");
+  vxcore_string_free(resolved_nb);
+  vxcore_string_free(resolved_path);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_move_rejects_dest_sibling_borrowed_id passed" << std::endl;
+  return 0;
+}
+
+int test_move_case_variant_parent_invalidates_cache() {
+  std::cout << "  Running test_move_case_variant_parent_invalidates_cache..." << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_move_case_parent_cache");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"MoveCaseParent\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "Dst", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "moved.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  // Warm cache under "Dst".
+  char *cfg = nullptr;
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "Dst", &cfg), VXCORE_OK);
+  vxcore_string_free(cfg);
+
+#ifdef _WIN32
+  // Move through differently cased "dst", then create a sibling through "Dst".
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "moved.md", "dst"), VXCORE_OK);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "Dst", "sibling.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  // Both moved.md and sibling.md must remain indexed in Dst/vx.json.
+  char *info = nullptr;
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "Dst/moved.md", &info), VXCORE_OK);
+  vxcore_string_free(info);
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "Dst/sibling.md", &info), VXCORE_OK);
+  vxcore_string_free(info);
+#endif
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_move_case_variant_parent_invalidates_cache passed" << std::endl;
+  return 0;
+}
+
+int test_rename_folder_invalidates_case_normalized_descendant_cache() {
+  std::cout << "  Running test_rename_folder_invalidates_case_normalized_descendant_cache..."
+            << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_rename_folder_desc_cache");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"RenameDescCache\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "old_dir", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, "old_dir", "child", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  // Warm cache for old_dir/child, then rename old_dir -> new_dir.
+  char *cfg = nullptr;
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "old_dir/child", &cfg), VXCORE_OK);
+  vxcore_string_free(cfg);
+  ASSERT_EQ(vxcore_node_rename(ctx, notebook_id, "old_dir", "new_dir"), VXCORE_OK);
+
+  // Updating metadata through the old descendant path must fail (cache must be invalidated).
+  ASSERT_EQ(vxcore_node_update_metadata(ctx, notebook_id, "old_dir/child", "{\"k\":1}"),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_FALSE(path_exists(nb_dir + "/vx_notebook/contents/old_dir/child/vx.json"));
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_rename_folder_invalidates_case_normalized_descendant_cache passed"
+            << std::endl;
+  return 0;
+}
+
+int test_move_missing_dest_ancestor_fails_for_file_and_folder() {
+  std::cout << "  Running test_move_missing_dest_ancestor_fails_for_file_and_folder..."
+            << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_move_missing_dest_ancestor");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"MoveMissingAnc\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "AncParent", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, "AncParent", "DestChild", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "moving_dir", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, ".", "moving.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  std::error_code ec;
+  std::filesystem::remove(
+      std::filesystem::u8path(nb_dir + "/vx_notebook/contents/AncParent/vx.json"), ec);
+  ASSERT_FALSE(ec);
+
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "moving.md", "AncParent/DestChild"),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_TRUE(path_exists(nb_dir + "/moving.md"));
+  ASSERT_FALSE(path_exists(nb_dir + "/AncParent/DestChild/moving.md"));
+
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "moving_dir", "AncParent/DestChild"),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_TRUE(path_exists(nb_dir + "/moving_dir"));
+  ASSERT_FALSE(path_exists(nb_dir + "/AncParent/DestChild/moving_dir"));
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_move_missing_dest_ancestor_fails_for_file_and_folder passed" << std::endl;
+  return 0;
+}
+
+int test_move_updates_empty_metadata_store_immediately() {
+  std::cout << "  Running test_move_updates_empty_metadata_store_immediately..." << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_move_empty_store");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"MoveEmptyStore\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "src", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "dst", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "dst2", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, "src", "sub", &id), VXCORE_OK);
+  const std::string sub_id = id;
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "src/sub", "inner.md", &id), VXCORE_OK);
+  const std::string inner_id = id;
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "src", "note.md", &id), VXCORE_OK);
+  const std::string file_id = id;
+  vxcore_string_free(id);
+
+  // Close notebook and reopen with an empty SQLite store.
+  ASSERT_EQ(vxcore_notebook_close(ctx, notebook_id), VXCORE_OK);
+  vxcore_string_free(notebook_id);
+  notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_open(ctx, nb_dir.c_str(), &notebook_id), VXCORE_OK);
+
+  // Move file and folder twice BEFORE any cache-warming lookup.
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "src/note.md", "dst"), VXCORE_OK);
+  char *path = nullptr;
+  ASSERT_EQ(vxcore_node_get_path_by_id(ctx, notebook_id, file_id.c_str(), &path), VXCORE_OK);
+  ASSERT_EQ(std::string(path), "dst/note.md");
+  vxcore_string_free(path);
+  path = nullptr;
+
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "src/sub", "dst"), VXCORE_OK);
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "dst/sub", "dst2"), VXCORE_OK);
+  ASSERT_EQ(vxcore_node_get_path_by_id(ctx, notebook_id, sub_id.c_str(), &path), VXCORE_OK);
+  ASSERT_EQ(std::string(path), "dst2/sub");
+  vxcore_string_free(path);
+  path = nullptr;
+
+  // Trigger lazy sync of dst2/sub after the two cold moves; inner.md must be populated.
+  char *children_json = nullptr;
+  ASSERT_EQ(vxcore_folder_list_children(ctx, notebook_id, "dst2/sub", &children_json), VXCORE_OK);
+  vxcore_string_free(children_json);
+  ASSERT_EQ(vxcore_node_get_path_by_id(ctx, notebook_id, inner_id.c_str(), &path), VXCORE_OK);
+  ASSERT_EQ(std::string(path), "dst2/sub/inner.md");
+  vxcore_string_free(path);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_move_updates_empty_metadata_store_immediately passed" << std::endl;
+  return 0;
+}
+
+int test_move_rejects_ancestor_id_collision() {
+  std::cout << "  Running test_move_rejects_ancestor_id_collision..." << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_move_ancestor_id_collision");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"MoveAncestorCollision\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "src", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "parent", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, "parent", "dst", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "src", "note.md", &id), VXCORE_OK);
+  const std::string note_id = id;
+  vxcore_string_free(id);
+
+  // Corrupt parent/vx.json so its folder ID collides with src/note.md's ID.
+  const std::string parent_cfg = nb_dir + "/vx_notebook/contents/parent/vx.json";
+  std::ifstream in(std::filesystem::u8path(parent_cfg), std::ios::binary);
+  ASSERT_TRUE(in.is_open());
+  nlohmann::json j;
+  in >> j;
+  in.close();
+  j["id"] = note_id;
+  write_file(parent_cfg, j.dump(2));
+
+  // Close and reopen so MetadataStore is cold.
+  ASSERT_EQ(vxcore_notebook_close(ctx, notebook_id), VXCORE_OK);
+  vxcore_string_free(notebook_id);
+  notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_open(ctx, nb_dir.c_str(), &notebook_id), VXCORE_OK);
+
+  // Move must be rejected before mutation because destination ancestor collides with note_id.
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "src/note.md", "parent/dst"),
+            VXCORE_ERR_INVALID_STATE);
+  ASSERT_TRUE(path_exists(nb_dir + "/src/note.md"));
+  ASSERT_FALSE(path_exists(nb_dir + "/parent/dst/note.md"));
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_move_rejects_ancestor_id_collision passed" << std::endl;
+  return 0;
+}
+
+int test_move_preserves_stale_positive_watermark_for_external_file() {
+  std::cout << "  Running test_move_preserves_stale_positive_watermark_for_external_file..."
+            << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_move_stale_positive_watermark");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"MoveStaleWatermark\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "src", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "dst", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, "src", "sub", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  // Seed a deterministic older positive store watermark (100000) via rebuild_cache.
+  const std::string sub_cfg = nb_dir + "/vx_notebook/contents/src/sub/vx.json";
+  {
+    std::ifstream in(std::filesystem::u8path(sub_cfg), std::ios::binary);
+    ASSERT_TRUE(in.is_open());
+    nlohmann::json j;
+    in >> j;
+    in.close();
+    j["modifiedUtc"] = int64_t(100000);
+    write_file(sub_cfg, j.dump(2));
+  }
+  ASSERT_EQ(vxcore_notebook_rebuild_cache(ctx, notebook_id), VXCORE_OK);
+
+  // Externally add ext.md with modifiedUtc = 200000 (newer than 100000, older than current time).
+  const std::string ext_id = "11111111-2222-3333-4444-555555555555";
+  write_file(nb_dir + "/src/sub/ext.md", "# externally added");
+  {
+    std::ifstream in(std::filesystem::u8path(sub_cfg), std::ios::binary);
+    ASSERT_TRUE(in.is_open());
+    nlohmann::json j;
+    in >> j;
+    in.close();
+    j["modifiedUtc"] = int64_t(200000);
+    j["files"].push_back({{"id", ext_id},
+                          {"name", "ext.md"},
+                          {"createdUtc", int64_t(200000)},
+                          {"modifiedUtc", int64_t(200000)},
+                          {"tags", nlohmann::json::array()},
+                          {"attachments", nlohmann::json::array()},
+                          {"metadata", nlohmann::json::object()}});
+    write_file(sub_cfg, j.dump(2));
+  }
+  char *children_json = nullptr;
+  // Move src/sub to dst, then list dst/sub; lazy sync must run and populate ext.md.
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "src/sub", "dst"), VXCORE_OK);
+  ASSERT_EQ(vxcore_folder_list_children(ctx, notebook_id, "dst/sub", &children_json), VXCORE_OK);
+  vxcore_string_free(children_json);
+  char *path = nullptr;
+  ASSERT_EQ(vxcore_node_get_path_by_id(ctx, notebook_id, ext_id.c_str(), &path), VXCORE_OK);
+  ASSERT_EQ(std::string(path), "dst/sub/ext.md");
+  vxcore_string_free(path);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_move_preserves_stale_positive_watermark_for_external_file passed"
+            << std::endl;
+  return 0;
+}
+
+int test_move_trailing_separator_and_dot_destination() {
+  std::cout << "  Running test_move_trailing_separator_and_dot_destination..." << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_move_trailing_sep_dest");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"MoveTrailingSep\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "src", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "dst", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "src", "a.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "src", "b.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, "src", "f1", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, "src", "f2", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  // Warm cache through trailing-separator alias before moving, then create a sibling through it.
+  char *children_json = nullptr;
+  ASSERT_EQ(vxcore_folder_list_children(ctx, notebook_id, "dst/", &children_json), VXCORE_OK);
+  vxcore_string_free(children_json);
+
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "src/a.md", "dst/"), VXCORE_OK);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "dst/", "sibling.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "src/b.md", "dst/."), VXCORE_OK);
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "src/f1", "dst/"), VXCORE_OK);
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "src/f2", "dst/."), VXCORE_OK);
+
+  ASSERT_TRUE(path_exists(nb_dir + "/dst/a.md"));
+  ASSERT_TRUE(path_exists(nb_dir + "/dst/sibling.md"));
+  ASSERT_TRUE(path_exists(nb_dir + "/dst/b.md"));
+  ASSERT_TRUE(path_exists(nb_dir + "/dst/f1"));
+  ASSERT_TRUE(path_exists(nb_dir + "/dst/f2"));
+
+  char *info = nullptr;
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "dst/a.md", &info), VXCORE_OK);
+  vxcore_string_free(info);
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "dst/sibling.md", &info), VXCORE_OK);
+  vxcore_string_free(info);
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_move_trailing_separator_and_dot_destination passed" << std::endl;
+  return 0;
+}
+
+int test_move_cold_nested_trailing_separator_and_asset_collision() {
+  std::cout << "  Running test_move_cold_nested_trailing_separator_and_asset_collision..."
+            << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_move_cold_alias_and_asset_collision");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"ColdAliasCollision\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "src", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "parent", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, "parent", "dst", &id), VXCORE_OK);
+  const std::string dst_id = id;
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "src", "note.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "parent/dst", "reference.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  // note.md links to an unindexed src/reference.md while parent/dst/reference.md is indexed.
+  write_file(nb_dir + "/src/note.md", "See [ref](reference.md)\n");
+  write_file(nb_dir + "/src/reference.md", "UNINDEXED_SRC_REF");
+  write_file(nb_dir + "/parent/dst/reference.md", "INDEXED_DST_REF");
+
+  // Close and reopen so SQLite MetadataStore is cold.
+  ASSERT_EQ(vxcore_notebook_close(ctx, notebook_id), VXCORE_OK);
+  vxcore_string_free(notebook_id);
+  notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_open(ctx, nb_dir.c_str(), &notebook_id), VXCORE_OK);
+
+  // List nested folder via trailing-separator alias on a cold store.
+  char *children_json = nullptr;
+  ASSERT_EQ(vxcore_folder_list_children(ctx, notebook_id, "parent/dst/", &children_json),
+            VXCORE_OK);
+  vxcore_string_free(children_json);
+
+  // Folder path in SQLite must be "parent/dst", not corrupted to "dst".
+  char *path = nullptr;
+  ASSERT_EQ(vxcore_node_get_path_by_id(ctx, notebook_id, dst_id.c_str(), &path), VXCORE_OK);
+  ASSERT_EQ(std::string(path), "parent/dst");
+  vxcore_string_free(path);
+
+  // Moving src/note.md into parent/dst must succeed AND preserve both reference.md files.
+  ASSERT_EQ(vxcore_node_move(ctx, notebook_id, "src/note.md", "parent/dst"), VXCORE_OK);
+  ASSERT_TRUE(path_exists(nb_dir + "/parent/dst/note.md"));
+  ASSERT_TRUE(path_exists(nb_dir + "/src/reference.md"));
+  auto read_text = [](const std::string &p) {
+    std::ifstream f(std::filesystem::u8path(p), std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  ASSERT_EQ(read_text(nb_dir + "/src/reference.md"), "UNINDEXED_SRC_REF");
+  ASSERT_EQ(read_text(nb_dir + "/parent/dst/reference.md"), "INDEXED_DST_REF");
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_move_cold_nested_trailing_separator_and_asset_collision passed"
+            << std::endl;
+  return 0;
+}
+
+#ifndef _WIN32
+int test_posix_backslash_folder_cache_distinct_from_nested() {
+  std::cout << "  Running test_posix_backslash_folder_cache_distinct_from_nested..." << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_posix_backslash_cache");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"PosixBackslashCache\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "a", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, "a", "b", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "a\\b", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "a/b", "same.md", &id), VXCORE_OK);
+  const std::string nested_id = id;
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, notebook_id, "a\\b", "same.md", &id), VXCORE_OK);
+  const std::string literal_id = id;
+  vxcore_string_free(id);
+  ASSERT_TRUE(nested_id != literal_id);
+
+  char *info = nullptr;
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "a/b/same.md", &info), VXCORE_OK);
+  ASSERT_EQ(nlohmann::json::parse(info).value("id", std::string()), nested_id);
+  vxcore_string_free(info);
+  ASSERT_EQ(vxcore_node_get_config(ctx, notebook_id, "a\\b/same.md", &info), VXCORE_OK);
+  ASSERT_EQ(nlohmann::json::parse(info).value("id", std::string()), literal_id);
+  vxcore_string_free(info);
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_posix_backslash_folder_cache_distinct_from_nested passed" << std::endl;
+  return 0;
+}
+#endif
+
+int test_phantom_folder_list_trailing_separator_and_dot() {
+  std::cout << "  Running test_phantom_folder_list_trailing_separator_and_dot..." << std::endl;
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+
+  std::string nb_dir = get_test_path("test_phantom_folder_trailing_sep");
+  cleanup_test_dir(nb_dir);
+
+  char *notebook_id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, nb_dir.c_str(), "{\"name\":\"PhantomTrailingSep\"}",
+                                   VXCORE_NOTEBOOK_BUNDLED, &notebook_id),
+            VXCORE_OK);
+
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, notebook_id, ".", "phantom", &id), VXCORE_OK);
+  vxcore_string_free(id);
+
+  // Delete phantom directory on disk while keeping it indexed in root vx.json.
+  std::filesystem::remove_all(std::filesystem::u8path(nb_dir + "/phantom"));
+
+  char *children_json = nullptr;
+  ASSERT_EQ(vxcore_folder_list_children(ctx, notebook_id, "phantom/", &children_json),
+            VXCORE_ERR_NODE_NOT_EXISTS);
+  ASSERT_EQ(vxcore_folder_list_children(ctx, notebook_id, "phantom/.", &children_json),
+            VXCORE_ERR_NODE_NOT_EXISTS);
+
+  vxcore_string_free(notebook_id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(nb_dir);
+  std::cout << "  ✓ test_phantom_folder_list_trailing_separator_and_dot passed" << std::endl;
+  return 0;
+}
+
 int main() {
   std::cout << "Running folder tests..." << std::endl;
 
@@ -11330,6 +12227,25 @@ int main() {
 
   // BundledFolderManager read-only tests
   RUN_TEST(test_bundled_folder_manager_read_only);
+  RUN_TEST(test_move_with_unrelated_broken_subfolder);
+  RUN_TEST(test_move_rejects_duplicate_file_id_before_disk_mutation);
+  RUN_TEST(test_move_failure_sets_fresh_last_error);
+  RUN_TEST(test_move_rejects_malformed_destination_config);
+  RUN_TEST(test_move_folder_invalidates_descendant_cache);
+  RUN_TEST(test_move_cold_cache_rejects_stolen_metadata_store_id);
+  RUN_TEST(test_move_rejects_dest_sibling_borrowed_id);
+  RUN_TEST(test_move_case_variant_parent_invalidates_cache);
+  RUN_TEST(test_rename_folder_invalidates_case_normalized_descendant_cache);
+  RUN_TEST(test_move_missing_dest_ancestor_fails_for_file_and_folder);
+  RUN_TEST(test_move_updates_empty_metadata_store_immediately);
+  RUN_TEST(test_move_rejects_ancestor_id_collision);
+  RUN_TEST(test_move_preserves_stale_positive_watermark_for_external_file);
+  RUN_TEST(test_move_trailing_separator_and_dot_destination);
+  RUN_TEST(test_move_cold_nested_trailing_separator_and_asset_collision);
+#ifndef _WIN32
+  RUN_TEST(test_posix_backslash_folder_cache_distinct_from_nested);
+#endif
+  RUN_TEST(test_phantom_folder_list_trailing_separator_and_dot);
 
   std::cout << "✓ All folder tests passed" << std::endl;
   return 0;

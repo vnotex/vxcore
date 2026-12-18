@@ -149,6 +149,9 @@ class BundledFolderManager : public FolderManager {
   // Never calls SyncFolderToStore or traverses unrelated folders.
   VxCoreError ReadFileRecordDirect(const std::string &file_path, FileRecord &out_record,
                                    std::string *out_parent_id = nullptr) const;
+  // Side-effect-free, disk-authoritative node type detection for bundled paths.
+  // Reads only the parent/target vx.json directly without cache or MetadataStore mutation.
+  VxCoreError DetectNodeTypeDirect(const std::string &path, NodeType &out_type) const;
 
   // Atomic single-file metadata.links update in its parent vx.json + targeted
   // SQLite write-through (ensuring ancestor folder rows non-recursively).
