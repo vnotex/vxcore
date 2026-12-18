@@ -56,9 +56,17 @@ json richTextRow(const json &suffixes = json::array({"vhtml"})) {
           {"displayName", "Rich Text"}};
 }
 
+json asciiDocRow(const json &suffixes = json::array({"adoc", "asciidoc", "asc"})) {
+  return {{"name", "AsciiDoc"},
+          {"suffixes", suffixes},
+          {"isNewable", true},
+          {"isSearchable", true},
+          {"displayName", "AsciiDoc"}};
+}
+
 int test_default_registry_without_explicit_array() {
   const FileTypesConfig defaults;
-  ASSERT_EQ(defaults.schema_version, std::uint64_t{3});
+  ASSERT_EQ(defaults.schema_version, std::uint64_t{4});
   const auto *typst = defaults.GetByName("tYpSt");
   ASSERT_NOT_NULL(typst);
   ASSERT_EQ(typst->ToJson(), typstRow());
@@ -75,8 +83,15 @@ int test_default_registry_without_explicit_array() {
   ASSERT_TRUE(defaults.GetBySuffix("VHTML") == richtext);
   ASSERT_TRUE(defaults.GetBySuffix("vhtm") != richtext);
   ASSERT_TRUE(defaults.GetBySuffix("html") != richtext);
-  ASSERT_EQ(defaults.types[defaults.types.size() - 3].name, "TODO");
-  ASSERT_EQ(defaults.types[defaults.types.size() - 2].name, "RichText");
+  const auto *asciidoc = defaults.GetByName("aScIiDoC");
+  ASSERT_NOT_NULL(asciidoc);
+  ASSERT_EQ(asciidoc->ToJson(), asciiDocRow());
+  for (const auto *suffix : {"adoc", "ADOC", "AsciiDoc", "ASC"}) {
+    ASSERT_TRUE(defaults.GetBySuffix(suffix) == asciidoc);
+  }
+  ASSERT_EQ(defaults.types[defaults.types.size() - 4].name, "TODO");
+  ASSERT_EQ(defaults.types[defaults.types.size() - 3].name, "RichText");
+  ASSERT_EQ(defaults.types[defaults.types.size() - 2].name, "AsciiDoc");
   ASSERT_EQ(defaults.types.back().name, "Others");
 
   for (const auto &input :
@@ -84,17 +99,17 @@ int test_default_registry_without_explicit_array() {
         json{{"fileTypes", false}}, json{{"fileTypes", 42}}, json{{"fileTypes", json::object()}}}) {
     const auto config = FileTypesConfig::FromJson(input);
     ASSERT_EQ(config.ToJson(), defaults.ToJson());
-    for (const auto version : {0, 1, 2, 3, 17}) {
+    for (const auto version : {0, 1, 2, 3, 4, 17}) {
       auto versioned = input;
       versioned["schemaVersion"] = version;
       auto expected = defaults.ToJson();
-      expected["schemaVersion"] = std::max(version, 3);
+      expected["schemaVersion"] = std::max(version, 4);
       ASSERT_EQ(FileTypesConfig::FromJson(versioned).ToJson(), expected);
     }
   }
   const auto saved = defaults.ToJson();
   ASSERT_TRUE(saved["schemaVersion"].is_number_integer());
-  ASSERT_EQ(saved["schemaVersion"].get<std::uint64_t>(), std::uint64_t{3});
+  ASSERT_EQ(saved["schemaVersion"].get<std::uint64_t>(), std::uint64_t{4});
   ASSERT_EQ(FileTypesConfig::FromJson(json::parse(saved.dump())).ToJson(), saved);
   return 0;
 }
@@ -105,7 +120,8 @@ int test_legacy_registry_migration() {
   expected_rows.push_back(typstRow());
   expected_rows.push_back(todoRow());
   expected_rows.push_back(richTextRow());
-  const json expected{{"fileTypes", expected_rows}, {"schemaVersion", 3}};
+  expected_rows.push_back(asciiDocRow());
+  const json expected{{"fileTypes", expected_rows}, {"schemaVersion", 4}};
   json inputs = json::array({json{{"fileTypes", rows}}});
   for (const auto &version :
        json::array({nullptr, false, "1", 1.0, 0, std::uint64_t{0}, -1,
@@ -115,7 +131,7 @@ int test_legacy_registry_migration() {
 
   for (const auto &input : inputs) {
     const auto config = FileTypesConfig::FromJson(input);
-    ASSERT_EQ(config.schema_version, std::uint64_t{3});
+    ASSERT_EQ(config.schema_version, std::uint64_t{4});
     ASSERT_EQ(config.ToJson(), expected);
     const auto *typst = config.GetBySuffix("TYPST");
     ASSERT_NOT_NULL(typst);
@@ -139,15 +155,16 @@ int test_legacy_registry_migration() {
   return 0;
 }
 
-int test_schema_one_adds_todo_and_richtext() {
+int test_schema_one_adds_todo_richtext_and_asciidoc() {
   for (const auto &version : json::array({1, std::uint64_t{1}})) {
     const auto rows = legacyRows();
     auto expected_rows = rows;
     expected_rows.push_back(todoRow());
     expected_rows.push_back(richTextRow());
+    expected_rows.push_back(asciiDocRow());
     const auto config =
         FileTypesConfig::FromJson({{"fileTypes", rows}, {"schemaVersion", version}});
-    ASSERT_EQ(config.schema_version, std::uint64_t{3});
+    ASSERT_EQ(config.schema_version, std::uint64_t{4});
     ASSERT_NULL(config.GetByName("Typst"));
     ASSERT_EQ(config.ToJson()["fileTypes"], expected_rows);
     const auto saved = config.ToJson();
@@ -156,19 +173,78 @@ int test_schema_one_adds_todo_and_richtext() {
   return 0;
 }
 
-int test_schema_two_only_adds_richtext() {
+int test_schema_two_adds_richtext_and_asciidoc() {
   for (const auto &version : json::array({2, std::uint64_t{2}})) {
     const auto rows = legacyRows();
     auto expected_rows = rows;
     expected_rows.push_back(richTextRow());
+    expected_rows.push_back(asciiDocRow());
     const auto config =
         FileTypesConfig::FromJson({{"fileTypes", rows}, {"schemaVersion", version}});
-    ASSERT_EQ(config.schema_version, std::uint64_t{3});
+    ASSERT_EQ(config.schema_version, std::uint64_t{4});
     ASSERT_NULL(config.GetByName("Typst"));
     ASSERT_NULL(config.GetByName("TODO"));
     ASSERT_EQ(config.ToJson()["fileTypes"], expected_rows);
     const auto saved = config.ToJson();
     ASSERT_EQ(FileTypesConfig::FromJson(json::parse(saved.dump())).ToJson(), saved);
+  }
+  return 0;
+}
+
+int test_schema_three_adds_only_unclaimed_asciidoc_suffixes() {
+  // Test every combination, including an explicit Others assignment and all
+  // three suffixes claimed by different rows.
+  const char *claimed[] = {"aDoC", "AsCiIdOc", "AsC"};
+  const char *lower[] = {"adoc", "asciidoc", "asc"};
+  for (int mask = 0; mask < 8; ++mask) {
+    auto rows = legacyRows();
+    auto available = json::array();
+    for (int i = 0; i < 3; ++i) {
+      if (mask & (1 << i)) {
+        rows[i]["suffixes"].push_back(claimed[i]);
+      } else {
+        available.push_back(lower[i]);
+      }
+    }
+    const auto config = FileTypesConfig::FromJson({{"fileTypes", rows}, {"schemaVersion", 3}});
+    auto expected = rows;
+    expected.push_back(asciiDocRow(available));
+    ASSERT_EQ(config.schema_version, std::uint64_t{4});
+    ASSERT_EQ(config.ToJson()["fileTypes"], expected);
+    for (int i = 0; i < 3; ++i) {
+      const auto *entry = config.GetBySuffix(lower[i]);
+      ASSERT_NOT_NULL(entry);
+      ASSERT_EQ(entry->ToJson(), (mask & (1 << i)) ? rows[i] : expected.back());
+    }
+    const auto saved = config.ToJson();
+    ASSERT_EQ(FileTypesConfig::FromJson(json::parse(saved.dump())).ToJson(), saved);
+  }
+  return 0;
+}
+
+int test_existing_asciidoc_is_authoritative() {
+  for (const auto &suffixes : {json::array(), json::array({"myDoc", "AdOc"})}) {
+    auto custom = asciiDocRow(suffixes);
+    custom["name"] = "aScIiDoC";
+    custom["isNewable"] = false;
+    custom["isSearchable"] = false;
+    custom["displayName"] = "My docs";
+    custom["metadata"] = {{"displayName_en_US", "Private docs"}, {"custom", {1, false, "a"}}};
+    auto rows = legacyRows();
+    rows.insert(rows.begin() + 1, custom);
+    for (int version : {0, 1, 2, 3, 4, 17}) {
+      const auto config =
+          FileTypesConfig::FromJson({{"fileTypes", rows}, {"schemaVersion", version}});
+      const auto *entry = config.GetByName("AsciiDoc");
+      ASSERT_NOT_NULL(entry);
+      ASSERT_EQ(entry->ToJson(), custom);
+      ASSERT_TRUE(config.GetBySuffix("asc") != entry);
+      ASSERT_TRUE(config.GetBySuffix("asciidoc") != entry);
+      ASSERT_TRUE((config.GetBySuffix("ADOC") == entry) == !suffixes.empty());
+      ASSERT_EQ(config.types.size(), rows.size() + (version < 3 ? 3 - version : 0));
+      const auto saved = config.ToJson();
+      ASSERT_EQ(FileTypesConfig::FromJson(json::parse(saved.dump())).ToJson(), saved);
+    }
   }
   return 0;
 }
@@ -188,6 +264,7 @@ int test_richtext_claimed_suffix_precedence() {
         expected_rows.push_back(todoRow());
       }
       expected_rows.push_back(richTextRow(json::array()));
+      expected_rows.push_back(asciiDocRow());
       ASSERT_EQ(config.ToJson()["fileTypes"], expected_rows);
       const auto *richtext = config.GetByName("richtext");
       ASSERT_NOT_NULL(richtext);
@@ -205,7 +282,7 @@ int test_richtext_claimed_suffix_precedence() {
 }
 
 int test_existing_richtext_is_authoritative() {
-  for (const auto version : {0, 1, 2, 3, 17}) {
+  for (const auto version : {0, 1, 2, 3, 4, 17}) {
     for (const auto &suffixes :
          {json::array(), json::array({"CustomRich", "draft"}), json::array({"VhTmL"})}) {
       auto richtext = richTextRow(suffixes);
@@ -225,6 +302,9 @@ int test_existing_richtext_is_authoritative() {
       }
       if (version < 2) {
         expected_rows.push_back(todoRow());
+      }
+      if (version < 4) {
+        expected_rows.push_back(asciiDocRow());
       }
       ASSERT_EQ(config.ToJson()["fileTypes"], expected_rows);
       const auto *entry = config.GetByName("RichText");
@@ -255,6 +335,7 @@ int test_todo_claimed_suffix_precedence() {
       }
       expected_rows.push_back(todoRow(json::array()));
       expected_rows.push_back(richTextRow());
+      expected_rows.push_back(asciiDocRow());
       ASSERT_EQ(config.ToJson()["fileTypes"], expected_rows);
       const auto *todo = config.GetByName("todo");
       ASSERT_NOT_NULL(todo);
@@ -272,7 +353,7 @@ int test_todo_claimed_suffix_precedence() {
 }
 
 int test_existing_todo_is_authoritative() {
-  for (const auto version : {0, 1, 2, 3, 17}) {
+  for (const auto version : {0, 1, 2, 3, 4, 17}) {
     for (const auto &suffixes :
          {json::array(), json::array({"CustomTodo", "draft"}), json::array({"ToDo"})}) {
       auto todo = todoRow(suffixes);
@@ -292,6 +373,9 @@ int test_existing_todo_is_authoritative() {
       }
       if (version < 3) {
         expected_rows.push_back(richTextRow());
+      }
+      if (version < 4) {
+        expected_rows.push_back(asciiDocRow());
       }
       ASSERT_EQ(config.ToJson()["fileTypes"], expected_rows);
       const auto *entry = config.GetByName("TODO");
@@ -319,6 +403,7 @@ int test_claimed_suffix_precedence() {
     expected_rows.push_back(typstRow(json::array()));
     expected_rows.push_back(todoRow());
     expected_rows.push_back(richTextRow());
+    expected_rows.push_back(asciiDocRow());
     ASSERT_EQ(config.ToJson()["fileTypes"], expected_rows);
     const auto *typst = config.GetByName("Typst");
     ASSERT_NOT_NULL(typst);
@@ -351,6 +436,7 @@ int test_existing_typst_is_authoritative() {
     auto expected_rows = rows;
     expected_rows.push_back(todoRow());
     expected_rows.push_back(richTextRow());
+    expected_rows.push_back(asciiDocRow());
     ASSERT_EQ(config.ToJson()["fileTypes"], expected_rows);
     const auto *entry = config.GetByName("TYPST");
     ASSERT_NOT_NULL(entry);
@@ -371,14 +457,15 @@ int test_existing_typst_is_authoritative() {
 int test_missing_searchable_flag_migration() {
   json rows = json::array();
   json expected_rows = json::array();
-  for (const auto *name :
-       {"tYpSt", "tOdO", "rIcHtExT", "mArKdOwN", "tExT", "mInDmAp", "PDF", "Others", "Custom"}) {
+  for (const auto *name : {"tYpSt", "tOdO", "rIcHtExT", "aScIiDoC", "mArKdOwN", "tExT", "mInDmAp",
+                           "PDF", "Others", "Custom"}) {
     json row{
         {"name", name}, {"suffixes", json::array()}, {"displayName", name}, {"isNewable", false}};
     rows.push_back(row);
     row["isSearchable"] = std::string(name) == "tYpSt" || std::string(name) == "mArKdOwN" ||
                           std::string(name) == "tExT" || std::string(name) == "mInDmAp" ||
-                          std::string(name) == "tOdO" || std::string(name) == "rIcHtExT";
+                          std::string(name) == "tOdO" || std::string(name) == "rIcHtExT" ||
+                          std::string(name) == "aScIiDoC";
     expected_rows.push_back(row);
   }
   const auto migrated = FileTypesConfig::FromJson({{"fileTypes", rows}});
@@ -395,7 +482,7 @@ int test_missing_searchable_flag_migration() {
 
 int test_explicit_empty_registry() {
   json inputs = json::array({json{{"fileTypes", json::array()}}});
-  for (const auto &version : json::array({nullptr, false, "3", 3.0, -1, 0, 1, 2, 3, 17})) {
+  for (const auto &version : json::array({nullptr, false, "3", 3.0, -1, 0, 1, 2, 3, 4, 17})) {
     inputs.push_back({{"fileTypes", json::array()}, {"schemaVersion", version}});
   }
   for (const auto &input : inputs) {
@@ -407,22 +494,25 @@ int test_explicit_empty_registry() {
     ASSERT_NULL(config.GetBySuffix("todo"));
     ASSERT_NULL(config.GetByName("RichText"));
     ASSERT_NULL(config.GetBySuffix("vhtml"));
+    ASSERT_NULL(config.GetByName("AsciiDoc"));
+    ASSERT_NULL(config.GetBySuffix("adoc"));
     const auto saved = config.ToJson();
     ASSERT_EQ(saved["fileTypes"], json::array());
     const auto version = input.value("schemaVersion", json(0));
     ASSERT_EQ(saved["schemaVersion"],
-              version.is_number_integer() && version.get<int>() > 3 ? version : json(3));
+              version.is_number_integer() && version.get<int>() > 4 ? version : json(4));
     ASSERT_EQ(FileTypesConfig::FromJson(json::parse(saved.dump())).ToJson(), saved);
   }
   return 0;
 }
 
 int test_deliberate_deletion_survives_reload() {
-  for (const auto *removed_name : {"Typst", "TODO", "RichText"}) {
+  for (const auto *removed_name : {"Typst", "TODO", "RichText", "AsciiDoc"}) {
     auto config = FileTypesConfig::FromJson({{"fileTypes", legacyRows()}});
     ASSERT_NOT_NULL(config.GetByName("Typst"));
     ASSERT_NOT_NULL(config.GetByName("TODO"));
     ASSERT_NOT_NULL(config.GetByName("RichText"));
+    ASSERT_NOT_NULL(config.GetByName("AsciiDoc"));
     auto replacement = config.types;
     replacement.erase(std::remove_if(replacement.begin(), replacement.end(),
                                      [removed_name](const FileTypeEntry &entry) {
@@ -430,7 +520,7 @@ int test_deliberate_deletion_survives_reload() {
                                      }),
                       replacement.end());
     ASSERT_TRUE(config.SetTypes(std::move(replacement)).success);
-    ASSERT_EQ(config.schema_version, std::uint64_t{3});
+    ASSERT_EQ(config.schema_version, std::uint64_t{4});
     auto expected_rows = legacyRows();
     if (std::string(removed_name) != "Typst") {
       expected_rows.push_back(typstRow());
@@ -440,6 +530,9 @@ int test_deliberate_deletion_survives_reload() {
     }
     if (std::string(removed_name) != "RichText") {
       expected_rows.push_back(richTextRow());
+    }
+    if (std::string(removed_name) != "AsciiDoc") {
+      expected_rows.push_back(asciiDocRow());
     }
     ASSERT_EQ(config.ToJson()["fileTypes"], expected_rows);
     const auto saved = config.ToJson();
@@ -458,7 +551,7 @@ int test_deliberate_deletion_survives_reload() {
 
 int test_current_and_future_schema_versions() {
   for (const auto &version :
-       json::array({3, 17, std::numeric_limits<std::int64_t>::max(), std::uint64_t{1} << 63,
+       json::array({4, 17, std::numeric_limits<std::int64_t>::max(), std::uint64_t{1} << 63,
                     std::numeric_limits<std::uint64_t>::max()})) {
     const json input{{"fileTypes", legacyRows()}, {"schemaVersion", version}};
     auto config = FileTypesConfig::FromJson(input);
@@ -466,6 +559,7 @@ int test_current_and_future_schema_versions() {
     ASSERT_NULL(config.GetByName("Typst"));
     ASSERT_NULL(config.GetByName("TODO"));
     ASSERT_NULL(config.GetByName("RichText"));
+    ASSERT_NULL(config.GetByName("AsciiDoc"));
     ASSERT_EQ(config.ToJson(), input);
     const auto reloaded = FileTypesConfig::FromJson(json::parse(config.ToJson().dump()));
     ASSERT_EQ(reloaded.schema_version, version.get<std::uint64_t>());
@@ -490,8 +584,10 @@ int main() {
   // Pure in-memory config tests: no backend context or user configuration is opened.
   RUN_TEST(test_default_registry_without_explicit_array);
   RUN_TEST(test_legacy_registry_migration);
-  RUN_TEST(test_schema_one_adds_todo_and_richtext);
-  RUN_TEST(test_schema_two_only_adds_richtext);
+  RUN_TEST(test_schema_one_adds_todo_richtext_and_asciidoc);
+  RUN_TEST(test_schema_two_adds_richtext_and_asciidoc);
+  RUN_TEST(test_schema_three_adds_only_unclaimed_asciidoc_suffixes);
+  RUN_TEST(test_existing_asciidoc_is_authoritative);
   RUN_TEST(test_richtext_claimed_suffix_precedence);
   RUN_TEST(test_existing_richtext_is_authoritative);
   RUN_TEST(test_todo_claimed_suffix_precedence);

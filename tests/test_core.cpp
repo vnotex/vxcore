@@ -237,7 +237,7 @@ int test_legacy_search_config_disk_upgrade() {
   const nlohmann::json retired_values[] = {
       {"rg"}, {"rg", "simple"}, {"simple", "rg"}, {"unknown-engine"}, nlohmann::json::array()};
   const auto custom_types = nlohmann::json::parse(R"({
-    "schemaVersion": 3,
+    "schemaVersion": 4,
     "fileTypes": [{"name":"Custom", "suffixes":["custom"], "isNewable":false,
                    "isSearchable":true, "displayName":"Custom notes",
                    "metadata":{"displayName_zh":"Custom translated", "customValue":17}}]

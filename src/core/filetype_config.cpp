@@ -53,7 +53,8 @@ FileTypeEntry FileTypeEntry::FromJson(const nlohmann::json &json) {
     const std::string lower_name = ToLowerString(entry.name);
     entry.is_searchable = lower_name == "markdown" || lower_name == "text" ||
                           lower_name == "mindmap" || lower_name == "typst" ||
-                          lower_name == "todo" || lower_name == "richtext";
+                          lower_name == "todo" || lower_name == "richtext" ||
+                          lower_name == "asciidoc";
   }
 
   if (json.contains("displayName") && json["displayName"].is_string()) {
@@ -119,12 +120,16 @@ FileTypesConfig::FileTypesConfig() {
   types.push_back(FileTypeEntry("Typst", {"typst"}, true, "Typst", true));
   types.push_back(FileTypeEntry("TODO", {"todo"}, true, "TODO", true));
   types.push_back(FileTypeEntry("RichText", {"vhtml"}, true, "Rich Text", true));
+  types.push_back(FileTypeEntry("AsciiDoc", {"adoc", "asciidoc", "asc"}, true, "AsciiDoc", true));
   types.push_back(FileTypeEntry("Others", {}, true, "Others", false));
 }
 
-const FileTypeEntry *FileTypesConfig::GetBySuffix(const std::string &suffix) const {
-  std::string lower_suffix = ToLowerString(suffix);
+namespace {
 
+// During migration an explicit assignment to Others counts as an owner, but
+// the ordinary GetBySuffix fallback to Others does not.
+const FileTypeEntry *FindSuffixOwner(const std::vector<FileTypeEntry> &types,
+                                     const std::string &lower_suffix) {
   for (const auto &type : types) {
     for (const auto &type_suffix : type.suffixes) {
       if (ToLowerString(type_suffix) == lower_suffix) {
@@ -132,7 +137,15 @@ const FileTypeEntry *FileTypesConfig::GetBySuffix(const std::string &suffix) con
       }
     }
   }
+  return nullptr;
+}
 
+}  // namespace
+
+const FileTypeEntry *FileTypesConfig::GetBySuffix(const std::string &suffix) const {
+  if (const auto *entry = FindSuffixOwner(types, ToLowerString(suffix))) {
+    return entry;
+  }
   // Return Others type if not found
   return GetByName("Others");
 }
@@ -182,48 +195,36 @@ FileTypesConfig FileTypesConfig::FromJson(const nlohmann::json &json) {
   config.schema_version = std::max(input_version, config.schema_version);
 
   if (json.contains("fileTypes") && json["fileTypes"].is_array()) {
+    const auto &saved = json["fileTypes"];
+    std::vector<FileTypeEntry> defaults;
+    if (!saved.empty() && input_version < config.schema_version) {
+      defaults.swap(config.types);
+    }
     config.types.clear();
-    for (const auto &entry_json : json["fileTypes"]) {
+    config.types.reserve(saved.size() + (config.schema_version - input_version));
+    for (const auto &entry_json : saved) {
       config.types.push_back(FileTypeEntry::FromJson(entry_json));
     }
-    // Only version-0, nonempty saved registries gain Typst. User rows and
-    // existing suffix ownership remain authoritative, including empty Typst rows.
-    if (input_version == 0 && !config.types.empty() && !config.GetByName("Typst")) {
-      const bool claimed =
-          std::any_of(config.types.begin(), config.types.end(), [](const FileTypeEntry &entry) {
-            return std::any_of(
-                entry.suffixes.begin(), entry.suffixes.end(),
-                [](const std::string &suffix) { return ToLowerString(suffix) == "typst"; });
-          });
-      config.types.emplace_back(
-          "Typst", claimed ? std::vector<std::string>{} : std::vector<std::string>{"typst"}, true,
-          "Typst", true);
-    }
-    // Schema 2 and later preserve deliberate TODO deletion, just as an empty
-    // registry or an existing custom TODO row remains authoritative.
-    if (input_version < 2 && !config.types.empty() && !config.GetByName("TODO")) {
-      const bool claimed =
-          std::any_of(config.types.begin(), config.types.end(), [](const FileTypeEntry &entry) {
-            return std::any_of(
-                entry.suffixes.begin(), entry.suffixes.end(),
-                [](const std::string &suffix) { return ToLowerString(suffix) == "todo"; });
-          });
-      config.types.emplace_back(
-          "TODO", claimed ? std::vector<std::string>{} : std::vector<std::string>{"todo"}, true,
-          "TODO", true);
-    }
-    // Schema 3 and later preserve deliberate RichText deletion, just as an empty
-    // registry or an existing custom RichText row remains authoritative.
-    if (input_version < 3 && !config.types.empty() && !config.GetByName("RichText")) {
-      const bool claimed =
-          std::any_of(config.types.begin(), config.types.end(), [](const FileTypeEntry &entry) {
-            return std::any_of(
-                entry.suffixes.begin(), entry.suffixes.end(),
-                [](const std::string &suffix) { return ToLowerString(suffix) == "vhtml"; });
-          });
-      config.types.emplace_back(
-          "RichText", claimed ? std::vector<std::string>{} : std::vector<std::string>{"vhtml"},
-          true, "Rich Text", true);
+    // Append only types introduced since this registry was saved. A missing
+    // type after its introduction, an empty registry, or an existing row (even
+    // one with no suffixes) is an explicit user choice.
+    if (!defaults.empty()) {
+      for (auto &entry : defaults) {
+        const bool introduced = (input_version < 1 && entry.name == "Typst") ||
+                                (input_version < 2 && entry.name == "TODO") ||
+                                (input_version < 3 && entry.name == "RichText") ||
+                                (input_version < 4 && entry.name == "AsciiDoc");
+        if (!introduced || config.GetByName(entry.name)) {
+          continue;
+        }
+        auto &suffixes = entry.suffixes;
+        suffixes.erase(std::remove_if(suffixes.begin(), suffixes.end(),
+                                      [&config](const std::string &suffix) {
+                                        return FindSuffixOwner(config.types, suffix) != nullptr;
+                                      }),
+                       suffixes.end());
+        config.types.push_back(std::move(entry));
+      }
     }
   }
 
