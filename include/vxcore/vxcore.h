@@ -29,6 +29,13 @@ VXCORE_API void vxcore_get_execution_folder_path(char **out_path);
 VXCORE_API VxCoreError vxcore_context_create(const char *config_json,
                                              VxCoreContextHandle *out_context);
 
+// Optional two-stage desktop startup. Begin resolves paths only. Until finish succeeds,
+// only vxcore_context_get_data_path, vxcore_context_get_config_by_name and destroy are
+// permitted. Finish loads the current native session and all managers synchronously;
+// call it once, after securing primary ownership. On failure destroy the handle.
+VXCORE_API VxCoreError vxcore_context_begin_startup(VxCoreContextHandle *out_context);
+VXCORE_API VxCoreError vxcore_context_finish_startup(VxCoreContextHandle context);
+
 VXCORE_API void vxcore_context_destroy(VxCoreContextHandle context);
 
 // Set the app-wide locale used for locale-aware, UTF-8 output (currently the

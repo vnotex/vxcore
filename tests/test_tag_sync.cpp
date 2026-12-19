@@ -1,3 +1,5 @@
+#include <sqlite3.h>
+
 #include <chrono>
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -150,6 +152,109 @@ int test_sync_tags_basic() {
   vxcore_context_destroy(ctx);
   cleanup_test_dir(get_test_path("test_tag_sync_basic"));
   std::cout << "  ✓ test_sync_tags_basic passed" << std::endl;
+  return 0;
+}
+
+int test_empty_tags_on_session_restore() {
+  vxcore_clear_test_directory();
+  const auto root = get_test_path("empty_tag_restore");
+  cleanup_test_dir(root);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Empty"})",
+                                   VXCORE_NOTEBOOK_BUNDLED, &id),
+            VXCORE_OK);
+  char *local = nullptr;
+  ASSERT_EQ(vxcore_context_get_data_path(ctx, VXCORE_DATA_LOCAL, &local), VXCORE_OK);
+  const auto path = utf8_to_fs_path(local) / "notebooks" / id / "metadata.db";
+  vxcore_string_free(local);
+  vxcore_string_free(id);
+  vxcore_context_destroy(ctx);
+
+  sqlite3 *db = nullptr;
+  ASSERT_EQ(sqlite3_open_v2(fs_path_to_utf8(path).c_str(), &db, SQLITE_OPEN_READWRITE, nullptr),
+            SQLITE_OK);
+  const auto run = [db](const char *sql) {
+    return sqlite3_exec(db, sql, nullptr, nullptr, nullptr);
+  };
+  const auto count = [db](const char *sql) {
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return -1;
+    const int value = sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : -1;
+    sqlite3_finalize(stmt);
+    return value;
+  };
+  const auto restart = []() {
+    VxCoreContextHandle restored = nullptr;
+    const auto result = vxcore_context_create(nullptr, &restored);
+    vxcore_context_destroy(restored);
+    return result;
+  };
+  // An existing installation can have a positive stamp even with no definitions.
+  ASSERT_EQ(
+      run("INSERT OR REPLACE INTO notebook_metadata VALUES('tags_synced_utc','999');"
+          "CREATE TABLE stamp_writes(value TEXT);"
+          "CREATE TRIGGER track_stamp AFTER INSERT ON notebook_metadata "
+          "WHEN NEW.key='tags_synced_utc' BEGIN INSERT INTO stamp_writes VALUES(NEW.value); END;"),
+      SQLITE_OK);
+  ASSERT_EQ(restart(), VXCORE_OK);
+  ASSERT_EQ(count("SELECT count(*) FROM stamp_writes WHERE value='0'"), 1);
+  ASSERT_EQ(restart(), VXCORE_OK);
+  ASSERT_EQ(count("SELECT count(*) FROM stamp_writes"), 1);
+
+  // A zero stamp must not hide stale rows. A failed stamp write rolls deletion back.
+  ASSERT_EQ(run("INSERT INTO tags(name) VALUES('orphan');"
+                "CREATE TRIGGER reject_stamp BEFORE INSERT ON notebook_metadata "
+                "WHEN NEW.key='tags_synced_utc' BEGIN SELECT RAISE(ABORT,'blocked'); END;"),
+            SQLITE_OK);
+  ASSERT_EQ(restart(), VXCORE_OK);
+  ASSERT_EQ(count("SELECT count(*) FROM tags WHERE name='orphan'"), 1);
+  ASSERT_EQ(run("DROP TRIGGER reject_stamp"), SQLITE_OK);
+  ASSERT_EQ(restart(), VXCORE_OK);
+  ASSERT_EQ(count("SELECT count(*) FROM tags"), 0);
+
+  // A failed delete must leave the original stamp and the entire tag tree intact.
+  ASSERT_EQ(run("UPDATE notebook_metadata SET value='999' WHERE key='tags_synced_utc';"
+                "INSERT INTO tags(name) VALUES('branch');"
+                "INSERT INTO tags(name,parent_id) VALUES('leaf',last_insert_rowid());"
+                "CREATE TRIGGER reject_delete BEFORE DELETE ON tags WHEN OLD.name='leaf' "
+                "BEGIN SELECT RAISE(ABORT,'blocked'); END;"),
+            SQLITE_OK);
+  ASSERT_EQ(restart(), VXCORE_OK);
+  ASSERT_EQ(count("SELECT count(*) FROM tags"), 2);
+  ASSERT_EQ(count("SELECT value FROM notebook_metadata WHERE key='tags_synced_utc'"), 999);
+  ASSERT_EQ(run("DROP TRIGGER reject_delete"), SQLITE_OK);
+  ASSERT_EQ(restart(), VXCORE_OK);
+  ASSERT_EQ(count("SELECT count(*) FROM tags"), 0);
+  ASSERT_EQ(count("SELECT value FROM notebook_metadata WHERE key='tags_synced_utc'"), 0);
+
+  // A child sorted before its parent can disappear even when SQLite reports FAIL.
+  // Its absence after the failed statement must never be mistaken for success.
+  ASSERT_EQ(run("UPDATE notebook_metadata SET value='999' WHERE key='tags_synced_utc';"
+                "INSERT INTO tags(name) VALUES('parent');"
+                "INSERT INTO tags(name,parent_id) VALUES('child',last_insert_rowid());"
+                "CREATE TRIGGER fail_child AFTER DELETE ON tags WHEN OLD.name='child' "
+                "BEGIN SELECT RAISE(FAIL,'blocked'); END;"),
+            SQLITE_OK);
+  ASSERT_EQ(restart(), VXCORE_OK);
+  ASSERT_EQ(count("SELECT count(*) FROM tags"), 2);
+  ASSERT_EQ(count("SELECT value FROM notebook_metadata WHERE key='tags_synced_utc'"), 999);
+  ASSERT_EQ(run("DROP TRIGGER fail_child"), SQLITE_OK);
+  ASSERT_EQ(restart(), VXCORE_OK);
+  ASSERT_EQ(count("SELECT count(*) FROM tags"), 0);
+  ASSERT_EQ(count("SELECT value FROM notebook_metadata WHERE key='tags_synced_utc'"), 0);
+
+  const auto config_path = utf8_to_fs_path(root) / "vx_notebook" / "config.json";
+  auto config = nlohmann::json::parse(std::ifstream(config_path));
+  config["tags"] = nlohmann::json::array({{{"name", "Restored"}}});
+  config["tagsModifiedUtc"] = 123;
+  write_file(fs_path_to_utf8(config_path), config.dump());
+  ASSERT_EQ(restart(), VXCORE_OK);
+  ASSERT_EQ(count("SELECT count(*) FROM tags WHERE name='Restored'"), 1);
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  cleanup_test_dir(root);
+  vxcore_clear_test_directory();
   return 0;
 }
 
@@ -671,6 +776,7 @@ int main() {
   RUN_TEST(test_tag_operations_update_timestamp);
   RUN_TEST(test_sync_tags_basic);
   RUN_TEST(test_sync_tags_idempotent);
+  RUN_TEST(test_empty_tags_on_session_restore);
   RUN_TEST(test_sync_tags_parent_ordering);
   RUN_TEST(test_typed_tag_queries_parity_and_lifetime);
   RUN_TEST(test_typed_tag_queries_empty_errors_and_raw);

@@ -3,6 +3,7 @@
 #include <vxcore/notebook_json_keys.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -931,6 +932,7 @@ void NotebookManager::LoadOpenNotebooks() {
   bool changed = false;
 
   for (const auto &record : session_config.notebooks) {
+    const auto started = std::chrono::steady_clock::now();
     const std::string root_clean = CleanPath(record.root_folder);
 
     std::unique_ptr<Notebook> notebook;
@@ -955,6 +957,9 @@ void NotebookManager::LoadOpenNotebooks() {
         VXCORE_LOG_ERROR("Skip invalid notebook type: %d", static_cast<int>(record.type));
         break;
     }
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    VXCORE_LOG_INFO("[startup] stage=notebook_open id=%s loaded=%d step_ms=%.3f", record.id.c_str(),
+                    notebook ? 1 : 0, std::chrono::duration<double, std::milli>(elapsed).count());
 
     if (notebook) {
       // T15: re-apply the persisted per-device read-only flag before the

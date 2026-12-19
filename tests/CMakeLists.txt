@@ -137,6 +137,7 @@ add_vxcore_test(test_missing_nodes)
 
 add_vxcore_test(test_search)
 add_vxcore_test(test_tag_sync)
+target_link_libraries(test_tag_sync PRIVATE sqlite3)
 add_vxcore_test(test_filetype)
 
 # FileTypesConfig has no public C++ exports; test migration without a backend context.

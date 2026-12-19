@@ -152,16 +152,12 @@ VXCORE_API const char *vxcore_error_message(VxCoreError error) {
 
 namespace vxcore {
 
-VxCoreError InitializeContext(std::unique_ptr<vxcore::ConfigManager> config_manager,
-                              VxCoreContextHandle *out_context) {
+static VxCoreError FinishStartup(VxCoreContext *ctx) {
   // One-shot explicit registration of built-in sync backends. Idempotent
   // (first-wins inside SyncBackendRegistry::Register) so safe to call on
   // every context_create. Replaces the previous static-init token in
   // git_sync_backend.cpp which MSVC /OPT:REF dead-stripped from vnote.exe.
   vxcore::RegisterBuiltinBackends(vxcore::SyncBackendRegistry::Instance());
-
-  auto ctx = std::make_unique<vxcore::VxCoreContext>();
-  ctx->config_manager = std::move(config_manager);
 
   VxCoreError err = ctx->config_manager->LoadConfigs();
   if (err != VXCORE_OK) {
@@ -171,8 +167,12 @@ VxCoreError InitializeContext(std::unique_ptr<vxcore::ConfigManager> config_mana
   ctx->notebook_manager = std::make_unique<vxcore::NotebookManager>(ctx->config_manager.get());
   ctx->buffer_manager = std::make_unique<vxcore::BufferManager>(ctx->config_manager.get(),
                                                                 ctx->notebook_manager.get());
+  // A partially initialized context may be destroyed after the startup lock is
+  // released. Only a fully operational context may save the session on teardown.
+  ctx->buffer_manager->SetShutdownCalled(true);
   ctx->workspace_manager = std::make_unique<vxcore::WorkspaceManager>(ctx->config_manager.get(),
                                                                       ctx->buffer_manager.get());
+  ctx->workspace_manager->SetShutdownCalled(true);
   ctx->template_manager = std::make_unique<vxcore::TemplateManager>(ctx->config_manager.get());
   ctx->snippet_manager = std::make_unique<vxcore::SnippetManager>(ctx->config_manager.get());
   ctx->sync_manager = std::make_unique<vxcore::SyncManager>(ctx->notebook_manager.get());
@@ -199,6 +199,17 @@ VxCoreError InitializeContext(std::unique_ptr<vxcore::ConfigManager> config_mana
     VXCORE_LOG_WARN("Activity tracking disabled: failed to initialize activity.db");
   }
 
+  ctx->workspace_manager->SetShutdownCalled(false);
+  ctx->buffer_manager->SetShutdownCalled(false);
+  return VXCORE_OK;
+}
+
+VxCoreError InitializeContext(std::unique_ptr<vxcore::ConfigManager> config_manager,
+                              VxCoreContextHandle *out_context) {
+  auto ctx = std::make_unique<VxCoreContext>();
+  ctx->config_manager = std::move(config_manager);
+  const auto err = FinishStartup(ctx.get());
+  if (err != VXCORE_OK) return err;
   *out_context = reinterpret_cast<VxCoreContextHandle>(ctx.release());
   return VXCORE_OK;
 }
@@ -214,6 +225,34 @@ VXCORE_API VxCoreError vxcore_context_create(const char *config_json,
   } catch (...) {
     // Preserve the legacy factory's exception-to-error contract.
     return VXCORE_ERR_OUT_OF_MEMORY;
+  }
+}
+
+VXCORE_API VxCoreError vxcore_context_begin_startup(VxCoreContextHandle *out_context) {
+  if (!out_context) return VXCORE_ERR_NULL_POINTER;
+  *out_context = nullptr;
+  try {
+    auto ctx = std::make_unique<vxcore::VxCoreContext>();
+    ctx->config_manager = std::make_unique<vxcore::ConfigManager>();
+    *out_context = reinterpret_cast<VxCoreContextHandle>(ctx.release());
+    return VXCORE_OK;
+  } catch (const std::bad_alloc &) {
+    return VXCORE_ERR_OUT_OF_MEMORY;
+  } catch (...) {
+    return VXCORE_ERR_IO;
+  }
+}
+
+VXCORE_API VxCoreError vxcore_context_finish_startup(VxCoreContextHandle context) {
+  if (!context) return VXCORE_ERR_NULL_POINTER;
+  auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
+  if (ctx->notebook_manager) return VXCORE_ERR_INVALID_STATE;
+  try {
+    return vxcore::FinishStartup(ctx);
+  } catch (const std::bad_alloc &) {
+    return VXCORE_ERR_OUT_OF_MEMORY;
+  } catch (...) {
+    return VXCORE_ERR_UNKNOWN;
   }
 }
 

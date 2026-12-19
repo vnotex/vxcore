@@ -350,6 +350,14 @@ VxCoreError Notebook::SyncTagsToMetadataStore() {
     return VXCORE_OK;  // No sync needed
   }
 
+  // An unversioned empty config is common. Check for orphan tags rather than assuming
+  // an old sync timestamp proves the cache is empty. Retire legacy positive stamps
+  // once, so they cannot mask older definitions subsequently restored from disk.
+  const bool unversioned_empty = config_.tags_modified_utc == 0 && config_.tags.empty();
+  if (unversioned_empty && tags_synced_utc == 0 && metadata_store_->ListTags().empty()) {
+    return VXCORE_OK;
+  }
+
   VXCORE_LOG_INFO("Syncing tags to MetadataStore: config=%lld, db=%lld", config_.tags_modified_utc,
                   tags_synced_utc);
 
@@ -416,20 +424,33 @@ VxCoreError Notebook::SyncTagsToMetadataStore() {
   if (success) {
     auto db_tags = metadata_store_->ListTags();
     for (const auto &db_tag : db_tags) {
-      if (tag_depth.find(db_tag.name) == tag_depth.end()) {
+      // Delete each orphan subtree at its root. The store cascades child and file-tag
+      // removals, so a failed delete is always an error, regardless of listing order.
+      if (tag_depth.find(db_tag.name) == tag_depth.end() &&
+          (db_tag.parent_name.empty() || tag_depth.count(db_tag.parent_name))) {
         VXCORE_LOG_INFO("Deleting orphan tag: %s", db_tag.name.c_str());
         if (!metadata_store_->DeleteTag(db_tag.name)) {
-          VXCORE_LOG_WARN("Failed to delete orphan tag: %s", db_tag.name.c_str());
-          // Continue anyway - orphan cleanup is best-effort
+          VXCORE_LOG_ERROR("Failed to delete orphan tag: %s", db_tag.name.c_str());
+          success = false;
+          break;
         }
       }
     }
   }
 
-  // 7. Commit or rollback
+  // Publish the stamp atomically with the tag changes, never ahead of a rollback.
+  const int64_t sync_time = config_.tags_modified_utc > 0 || unversioned_empty
+                                ? config_.tags_modified_utc
+                                : GetCurrentTimestampMillis();
+  if (success &&
+      !metadata_store_->SetNotebookMetadata("tags_synced_utc", std::to_string(sync_time))) {
+    VXCORE_LOG_ERROR("Failed to update tag sync timestamp");
+    success = false;
+  }
   if (success) {
     if (!metadata_store_->CommitTransaction()) {
       VXCORE_LOG_ERROR("Failed to commit tag sync transaction");
+      metadata_store_->RollbackTransaction();
       return VXCORE_ERR_UNKNOWN;
     }
   } else {
@@ -437,12 +458,7 @@ VxCoreError Notebook::SyncTagsToMetadataStore() {
     return VXCORE_ERR_UNKNOWN;
   }
 
-  // 8. Update tags_synced_utc in DB
-  int64_t sync_time =
-      config_.tags_modified_utc > 0 ? config_.tags_modified_utc : GetCurrentTimestampMillis();
-  metadata_store_->SetNotebookMetadata("tags_synced_utc", std::to_string(sync_time));
-
-  // 9. If config had tags_modified_utc=0, set it to current time and save
+  // Backfill a missing configuration timestamp only for actual tag definitions.
   if (config_.tags_modified_utc == 0 && !config_.tags.empty()) {
     config_.tags_modified_utc = sync_time;
     // Note: UpdateConfig is virtual, will save to appropriate location

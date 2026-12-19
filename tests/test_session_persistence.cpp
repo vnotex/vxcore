@@ -77,6 +77,42 @@ int test_workspace_record_roundtrip() {
   return 0;
 }
 
+int test_staged_startup_reads_session_only_after_ownership() {
+  vxcore_clear_test_directory();
+  VxCoreContextHandle startup = nullptr;
+  ASSERT_EQ(vxcore_context_begin_startup(&startup), VXCORE_OK);
+  char *local = nullptr;
+  ASSERT_EQ(vxcore_context_get_data_path(startup, VXCORE_DATA_LOCAL, &local), VXCORE_OK);
+  const auto session = utf8_to_fs_path(local) / "vxsession.json";
+  vxcore_string_free(local);
+  ASSERT_FALSE(std::filesystem::exists(session));
+
+  // Another instance may complete its final session write while we acquire the lock.
+  VxCoreContextHandle primary = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &primary), VXCORE_OK);
+  char *ws = nullptr;
+  ASSERT_EQ(vxcore_workspace_create(primary, "Last saved", &ws), VXCORE_OK);
+  ASSERT_EQ(vxcore_workspace_set_current(primary, ws), VXCORE_OK);
+  ASSERT_EQ(vxcore_prepare_shutdown(primary), VXCORE_OK);
+  vxcore_context_destroy(primary);
+
+  const auto saved = read_session_file();
+  VxCoreContextHandle secondary = nullptr;
+  ASSERT_EQ(vxcore_context_begin_startup(&secondary), VXCORE_OK);
+  vxcore_context_destroy(secondary);
+  ASSERT(read_session_file() == saved);
+
+  ASSERT_EQ(vxcore_context_finish_startup(startup), VXCORE_OK);
+  ASSERT_EQ(vxcore_context_finish_startup(startup), VXCORE_ERR_INVALID_STATE);
+  char *current = nullptr;
+  ASSERT_EQ(vxcore_workspace_get_current(startup, &current), VXCORE_OK);
+  ASSERT_EQ(std::string(current), std::string(ws));
+  vxcore_string_free(current);
+  vxcore_string_free(ws);
+  vxcore_context_destroy(startup);
+  return 0;
+}
+
 int test_session_recovery_enabled() {
   std::cout << "  Running test_session_recovery_enabled..." << std::endl;
 
@@ -892,6 +928,7 @@ int main() {
   vxcore_clear_test_directory();
 
   RUN_TEST(test_workspace_record_roundtrip);
+  RUN_TEST(test_staged_startup_reads_session_only_after_ownership);
   RUN_TEST(test_session_recovery_enabled);
   RUN_TEST(test_session_recovery_disabled);
   RUN_TEST(test_missing_files_skipped);
