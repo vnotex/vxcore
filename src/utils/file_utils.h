@@ -147,6 +147,9 @@ VxCoreError GetFileIdentity(const std::filesystem::path &path, FileIdentity &out
 VxCoreError RenameNoReplace(const std::filesystem::path &from, const std::filesystem::path &to,
                             FileAccess access = FileAccess::kDefault);
 
+// Rename a notebook entry, allowing Windows case changes but not occupied names.
+VxCoreError RenameNodePath(const std::filesystem::path &from, const std::filesystem::path &to);
+
 // POSIX checks directory fsync and close. Windows only verifies an ordinary
 // directory: durability relies on checked file flushes and WRITE_THROUGH moves,
 // not an unsupported directory-fsync/power-loss guarantee.

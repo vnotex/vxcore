@@ -803,15 +803,9 @@ VxCoreError RawFolderManager::RenameFolder(const std::string &folder_path,
   std::string new_abs = ConcatenatePaths(notebook_->GetRootFolder(), new_rel);
   auto new_fs = PathFromUtf8(new_abs);
 
-  if (fs::exists(new_fs)) {
-    return VXCORE_ERR_ALREADY_EXISTS;
-  }
-
-  // Filesystem first
-  try {
-    fs::rename(old_fs, new_fs);
-  } catch (const std::exception &) {
-    return VXCORE_ERR_IO;
+  err = RenameNodePath(old_fs, new_fs);
+  if (err != VXCORE_OK) {
+    return err;
   }
 
   // DB second — update name
@@ -1439,15 +1433,9 @@ VxCoreError RawFolderManager::RenameFile(const std::string &file_path,
     return VXCORE_ERR_NOT_FOUND;
   }
 
-  if (fs::exists(fs_new)) {
-    return VXCORE_ERR_ALREADY_EXISTS;
-  }
-
-  // Filesystem first
-  try {
-    fs::rename(fs_old, fs_new);
-  } catch (const std::exception &) {
-    return VXCORE_ERR_IO;
+  err = RenameNodePath(fs_old, fs_new);
+  if (err != VXCORE_OK) {
+    return err;
   }
 
   // DB second — UUID preserved

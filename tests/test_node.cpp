@@ -285,6 +285,66 @@ int test_node_rename_folder() {
   return 0;
 }
 
+#ifdef _WIN32
+int test_node_rename_case_only() {
+  // exists() also accepts the old spelling on Windows. Inspect actual directory entries.
+  const auto has_entry = [](const std::string &parent, const char *name) {
+    for (const auto &entry : std::filesystem::directory_iterator(utf8_to_fs_path(parent))) {
+      if (entry.path().filename() == name) return true;
+    }
+    return false;
+  };
+
+  for (const auto type : {VXCORE_NOTEBOOK_BUNDLED, VXCORE_NOTEBOOK_RAW}) {
+    const auto root =
+        get_test_path(type == VXCORE_NOTEBOOK_RAW ? "rename_case_raw" : "rename_case_bundled");
+    cleanup_test_dir(root);
+    VxCoreContextHandle ctx = nullptr;
+    ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+    char *notebook = nullptr;
+    ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Rename"})", type, &notebook),
+              VXCORE_OK);
+    char *folder = nullptr;
+    char *file = nullptr;
+    ASSERT_EQ(vxcore_folder_create(ctx, notebook, ".", "myfolder", &folder), VXCORE_OK);
+    ASSERT_EQ(vxcore_file_create(ctx, notebook, "myfolder", "note.md", &file), VXCORE_OK);
+    write_file(root + "/myfolder/note.md", "original");
+
+    ASSERT_EQ(vxcore_node_rename(ctx, notebook, "myfolder/note.md", "Note.md"), VXCORE_OK);
+    ASSERT(has_entry(root + "/myfolder", "Note.md"));
+    ASSERT_EQ(vxcore_node_rename(ctx, notebook, "myfolder/Note.md", "NOTE.md"), VXCORE_OK);
+    ASSERT_EQ(vxcore_node_rename(ctx, notebook, "myfolder", "MyFolder"), VXCORE_OK);
+    ASSERT(has_entry(root, "MyFolder"));
+    ASSERT(has_entry(root + "/MyFolder", "NOTE.md"));
+    if (type == VXCORE_NOTEBOOK_BUNDLED) {
+      ASSERT(has_entry(root + "/vx_notebook/contents", "MyFolder"));
+    }
+
+    write_file(root + "/MyFolder/taken.md", "other");
+    ASSERT_EQ(vxcore_node_rename(ctx, notebook, "MyFolder/NOTE.md", "taken.md"),
+              VXCORE_ERR_ALREADY_EXISTS);
+    std::string body;
+    std::ifstream(utf8_to_fs_path(root + "/MyFolder/NOTE.md")) >> body;
+    ASSERT_EQ(body, "original");
+    std::ifstream(utf8_to_fs_path(root + "/MyFolder/taken.md")) >> body;
+    ASSERT_EQ(body, "other");
+    char *path = nullptr;
+    ASSERT_EQ(vxcore_node_get_path_by_id(ctx, notebook, folder, &path), VXCORE_OK);
+    ASSERT_EQ(std::string(path), "MyFolder");
+    vxcore_string_free(path);
+    ASSERT_EQ(vxcore_node_get_path_by_id(ctx, notebook, file, &path), VXCORE_OK);
+    ASSERT_EQ(std::string(path), "MyFolder/NOTE.md");
+    vxcore_string_free(path);
+    vxcore_string_free(file);
+    vxcore_string_free(folder);
+    vxcore_string_free(notebook);
+    vxcore_context_destroy(ctx);
+    cleanup_test_dir(root);
+  }
+  return 0;
+}
+#endif
+
 int test_node_move_file() {
   std::cout << "  Running test_node_move_file..." << std::endl;
   cleanup_test_dir(get_test_path("test_node_move_file_nb"));
@@ -1011,6 +1071,9 @@ int main() {
   RUN_TEST(test_node_delete_folder);
   RUN_TEST(test_node_rename_file);
   RUN_TEST(test_node_rename_folder);
+#ifdef _WIN32
+  RUN_TEST(test_node_rename_case_only);
+#endif
   RUN_TEST(test_node_move_file);
   RUN_TEST(test_node_move_folder);
   RUN_TEST(test_node_copy_file);

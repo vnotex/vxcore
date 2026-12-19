@@ -919,6 +919,32 @@ VxCoreError RenameNoReplace(const std::filesystem::path &from, const std::filesy
   }
 }
 
+VxCoreError RenameNodePath(const std::filesystem::path &from, const std::filesystem::path &to) {
+  std::error_code ec;
+  const bool occupied = std::filesystem::exists(to, ec);
+  if (ec) return VXCORE_ERR_IO;
+#ifdef _WIN32
+  // On a case-insensitive volume the destination can be the source itself. Let the
+  // non-replacing move distinguish that from two entries in a case-sensitive directory.
+  if (occupied &&
+      (from == to || CompareStringOrdinal(from.c_str(), -1, to.c_str(), -1, TRUE) != CSTR_EQUAL)) {
+    return VXCORE_ERR_ALREADY_EXISTS;
+  }
+  const auto result = RenameNoReplace(from, to);
+  if (result == VXCORE_ERR_IO) {
+    const auto error = GetLastError();
+    if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) {
+      return VXCORE_ERR_ALREADY_EXISTS;
+    }
+  }
+  return result;
+#else
+  if (occupied) return VXCORE_ERR_ALREADY_EXISTS;
+  std::filesystem::rename(from, to, ec);
+  return ec ? VXCORE_ERR_IO : VXCORE_OK;
+#endif
+}
+
 VxCoreError FlushDirectory(const std::filesystem::path &path, FileAccess access) {
 #ifdef _WIN32
   // Windows does not provide the POSIX directory-fsync contract. Check the

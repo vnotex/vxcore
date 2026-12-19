@@ -738,10 +738,6 @@ VxCoreError BundledFolderManager::RenameFolder(const std::string &folder_path,
   const fs::path new_content_path_fs = PathFromUtf8(new_content_path);
   const fs::path new_config_path_fs = PathFromUtf8(new_config_path);
 
-  if (fs::exists(new_content_path_fs)) {
-    return VXCORE_ERR_ALREADY_EXISTS;
-  }
-
   FolderConfig *parent_config = nullptr;
   VxCoreError error = GetFolderConfig(parent_path, &parent_config);
   if (error != VXCORE_OK) {
@@ -752,6 +748,10 @@ VxCoreError BundledFolderManager::RenameFolder(const std::string &folder_path,
   if (it == parent_config->folders.end()) {
     return VXCORE_ERR_NOT_FOUND;
   }
+  if (std::find(parent_config->folders.begin(), parent_config->folders.end(), new_name) !=
+      parent_config->folders.end()) {
+    return VXCORE_ERR_ALREADY_EXISTS;
+  }
 
   FolderConfig *folder_config = nullptr;
   error = GetFolderConfig(clean_folder_path, &folder_config);
@@ -761,24 +761,20 @@ VxCoreError BundledFolderManager::RenameFolder(const std::string &folder_path,
 
   const fs::path old_config_dir = old_config_path_fs.parent_path();
   const fs::path new_config_dir = new_config_path_fs.parent_path();
-  bool content_renamed = false;
-  try {
-    fs::rename(old_content_path_fs, new_content_path_fs);
-    content_renamed = true;
+  error = RenameNodePath(old_content_path_fs, new_content_path_fs);
+  if (error != VXCORE_OK) {
+    return error;
+  }
 
-    // Descendant folder configs live beneath this directory too.
-    fs::rename(old_config_dir, new_config_dir);
-  } catch (const std::exception &e) {
-    VXCORE_LOG_ERROR("RenameFolder: failed to rename %s to %s: %s", clean_folder_path.c_str(),
-                     new_folder_path.c_str(), e.what());
-    if (content_renamed) {
-      std::error_code rollback_error;
-      fs::rename(new_content_path_fs, old_content_path_fs, rollback_error);
-      if (rollback_error) {
-        VXCORE_LOG_ERROR("RenameFolder: failed to restore content from %s to %s: %s",
-                         new_content_path.c_str(), old_content_path.c_str(),
-                         rollback_error.message().c_str());
-      }
+  // Descendant folder configs live beneath this directory too.
+  error = RenameNodePath(old_config_dir, new_config_dir);
+  if (error != VXCORE_OK) {
+    VXCORE_LOG_ERROR("RenameFolder: failed to rename metadata from %s to %s: error=%d",
+                     clean_folder_path.c_str(), new_folder_path.c_str(), error);
+    const auto rollback_error = RenameNodePath(new_content_path_fs, old_content_path_fs);
+    if (rollback_error != VXCORE_OK) {
+      VXCORE_LOG_ERROR("RenameFolder: failed to restore content from %s to %s: error=%d",
+                       new_content_path.c_str(), old_content_path.c_str(), rollback_error);
     }
     return VXCORE_ERR_IO;
   }
@@ -1460,14 +1456,9 @@ VxCoreError BundledFolderManager::RenameFile(const std::string &file_path,
     }
   }
 
-  if (fs::exists(new_file_path)) {
-    return VXCORE_ERR_ALREADY_EXISTS;
-  }
-
-  try {
-    fs::rename(old_file_path, new_file_path);
-  } catch (const std::exception &) {
-    return VXCORE_ERR_IO;
+  error = RenameNodePath(old_file_path, new_file_path);
+  if (error != VXCORE_OK) {
+    return error;
   }
 
   file->name = new_name;
