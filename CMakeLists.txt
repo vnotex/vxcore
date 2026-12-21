@@ -108,6 +108,9 @@ if(VXCORE_INSTALL)
     get_target_property(_vxcore_pugixml_license pugixml VXCORE_LICENSE_FILE)
     install(FILES "${_vxcore_pugixml_license}"
         DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/vxcore RENAME LICENSE.pugixml)
+    get_target_property(_vxcore_yaml_license yaml VXCORE_LICENSE_FILE)
+    install(FILES "${_vxcore_yaml_license}"
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/vxcore RENAME LICENSE.libyaml)
     if(NOT APPLE OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
         get_target_property(_vxcore_curl_license vxcore_webdav_curl VXCORE_LICENSE_FILE)
         install(FILES "${_vxcore_curl_license}"

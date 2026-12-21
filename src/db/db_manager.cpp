@@ -2,8 +2,6 @@
 
 #include <sqlite3.h>
 
-#include <optional>
-
 #include "db_schema.h"
 #include "utils/logger.h"
 
@@ -83,36 +81,39 @@ bool DbManager::InitializeSchema() {
     return false;
   }
 
-  VXCORE_LOG_DEBUG("Initializing database schema");
+  const auto execute = [this](const char *sql) {
+    return sqlite3_exec(db_, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+  };
+  if (!execute("SAVEPOINT metadata_schema")) return false;
 
-  std::string init_script = schema::GetInitializationScript();
-
-  char* err_msg = nullptr;
-  int rc = sqlite3_exec(db_, init_script.c_str(), nullptr, nullptr, &err_msg);
-  if (rc != SQLITE_OK) {
-    std::string error = err_msg ? err_msg : GetLastError();
-    VXCORE_LOG_ERROR("Failed to execute schema initialization: %s", error.c_str());
-    if (err_msg) {
-      sqlite3_free(err_msg);
-    }
-    return false;
-  }
-
-  // Insert or update schema version
-  const char* version_sql = "INSERT OR REPLACE INTO schema_version (version) VALUES (?);";
+  // Older versions inserted one row per distinct version instead of replacing the old row.
   sqlite3_stmt* stmt = nullptr;
-  rc = sqlite3_prepare_v2(db_, version_sql, -1, &stmt, nullptr);
-  if (rc != SQLITE_OK) {
-    VXCORE_LOG_ERROR("Failed to prepare schema version statement: %s", GetLastError().c_str());
-    return false;
-  }
-
-  sqlite3_bind_int(stmt, 1, schema::kCurrentSchemaVersion);
-  rc = sqlite3_step(stmt);
+  bool ok = execute(schema::kCreateSchemaVersionTable) &&
+            sqlite3_prepare_v2(db_, "SELECT COALESCE(MAX(version), 0) FROM schema_version", -1,
+                               &stmt, nullptr) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_ROW;
+  const int version = ok ? sqlite3_column_int(stmt, 0) : 0;
   sqlite3_finalize(stmt);
 
-  if (rc != SQLITE_DONE) {
-    VXCORE_LOG_ERROR("Failed to set schema version: %s", GetLastError().c_str());
+  if (ok && version > schema::kCurrentSchemaVersion) {
+    VXCORE_LOG_ERROR("Unsupported metadata schema version: %d", version);
+    ok = false;
+  }
+  if (ok && version > 0 && version < 5) ok = execute(schema::kUpgradeToV5);
+  if (ok) ok = execute(schema::GetInitializationScript().c_str());
+  if (ok && version > 0 && version < 5) {
+    // The old stamp cannot distinguish configured definitions from assignment-only
+    // names. Reconcile once before the stale folders republish their memberships.
+    ok = execute("DELETE FROM notebook_metadata WHERE key='tags_synced_utc'");
+  }
+  if (ok && version != schema::kCurrentSchemaVersion) {
+    const std::string stamp = "DELETE FROM schema_version; INSERT INTO schema_version VALUES (" +
+                              std::to_string(schema::kCurrentSchemaVersion) + ");";
+    ok = execute(stamp.c_str());
+  }
+  if (!ok || !execute("RELEASE metadata_schema")) {
+    VXCORE_LOG_ERROR("Failed to initialize metadata schema: %s", GetLastError().c_str());
+    execute("ROLLBACK TO metadata_schema; RELEASE metadata_schema");
     return false;
   }
 

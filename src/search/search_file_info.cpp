@@ -25,6 +25,7 @@ SearchFileInfo SearchFileInfo::FromFileRecord(const std::string &file_path,
   info.tags = record.tags;
   info.created_utc = record.created_utc;
   info.modified_utc = record.modified_utc;
+  info.protected_body = record.CheckProtectionMetadata() != VXCORE_OK;
   info.is_folder = false;
   return info;
 }

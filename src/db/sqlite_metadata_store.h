@@ -52,7 +52,7 @@ class SqliteMetadataStore : public MetadataStore {
   bool CreateFolder(const StoreFolderRecord &folder) override;
   VxCoreError InsertFolder(const StoreFolderRecord &folder) override;
   bool UpdateFolder(const std::string &folder_id, const std::string &name, int64_t modified_utc,
-                    const std::string &metadata) override;
+                    const std::string &metadata, bool complete = false) override;
   bool DeleteFolder(const std::string &folder_id) override;
   std::optional<StoreFolderRecord> GetFolder(const std::string &folder_id) override;
   std::optional<StoreFolderRecord> GetFolderByPath(const std::string &path) override;
@@ -80,7 +80,7 @@ class SqliteMetadataStore : public MetadataStore {
 
   // --- Tag Definition Operations ---
   bool CreateOrUpdateTag(const StoreTagRecord &tag) override;
-  bool DeleteTag(const std::string &tag_name) override;
+  bool DeleteTag(const std::string &tag_name, bool keep_assignments = false) override;
   std::optional<StoreTagRecord> GetTag(const std::string &tag_name) override;
   std::vector<StoreTagRecord> ListTags() override;
 
@@ -89,6 +89,13 @@ class SqliteMetadataStore : public MetadataStore {
   bool AddTagToFile(const std::string &file_id, const std::string &tag_name) override;
   bool RemoveTagFromFile(const std::string &file_id, const std::string &tag_name) override;
   std::vector<std::string> GetFileTags(const std::string &file_id) override;
+  bool SetMarkdownTags(const std::string &file_id, const std::vector<std::string> &inline_tags,
+                       const std::vector<std::string> &front_matter, int64_t mtime) override;
+  bool InvalidateMarkdownTags(const std::string &file_id) override;
+  bool InvalidateAllMarkdownTags() override;
+  bool ReadTagFiles(bool pending_only, int64_t after_row, size_t limit,
+                    std::vector<StoreTagFile> &out) override;
+  bool ReadMarkdownTags(std::unordered_map<std::string, StoreMarkdownTags> &out) override;
 
   // --- File-Attachment Operations ---
   bool SetFileAttachments(const std::string &file_id,

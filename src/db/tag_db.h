@@ -18,6 +18,7 @@ struct TagRecord {
   std::string name;
   int64_t parent_id;     // -1 for root tags
   std::string metadata;  // JSON string
+  bool is_explicit = true;
 };
 
 // Tag query result
@@ -26,6 +27,21 @@ struct TagQueryResult {
   int64_t folder_id;
   std::string file_name;
   std::vector<std::string> tags;
+};
+
+// Tag operations can be used standalone or inside a notebook transaction.
+class TagSavepoint {
+ public:
+  explicit TagSavepoint(sqlite3 *db);
+  ~TagSavepoint();
+  TagSavepoint(const TagSavepoint &) = delete;
+  TagSavepoint &operator=(const TagSavepoint &) = delete;
+
+  bool IsOpen() const { return db_ != nullptr; }
+  bool Commit();
+
+ private:
+  sqlite3 *db_;
 };
 
 // Tag database operations (CRUD + queries)
@@ -57,8 +73,8 @@ class TagDb {
   // Gets a tag by id, returns nullopt if not found
   std::optional<TagRecord> GetTagById(int64_t tag_id);
 
-  // Deletes a tag (cascade will delete children and file associations)
-  bool DeleteTag(int64_t tag_id);
+  // Retire a subtree without removing Markdown sources or, during sync, file assignments.
+  bool DeleteTag(int64_t tag_id, bool keep_assignments = false);
 
   // Lists all tags (for notebook config synchronization)
   std::vector<TagRecord> ListAllTags();

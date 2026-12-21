@@ -90,6 +90,86 @@ int test_db_manager_initialize_schema() {
   return 0;
 }
 
+static int QueryInt(sqlite3 *db, const char *sql) {
+  sqlite3_stmt *stmt = nullptr;
+  if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return -1;
+  const int value = sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : -1;
+  sqlite3_finalize(stmt);
+  return value;
+}
+
+int test_db_migrate_populated_v4() {
+  DbManager manager;
+  ASSERT_TRUE(manager.Open(":memory:"));
+  sqlite3 *db = manager.GetHandle();
+  // The old version writer could leave both the latest and earlier stamps.
+  const char *fixture = R"(
+    CREATE TABLE schema_version(version INTEGER PRIMARY KEY);
+    INSERT INTO schema_version VALUES(3), (4);
+    CREATE TABLE folders(id INTEGER PRIMARY KEY, uuid TEXT UNIQUE, parent_id INTEGER,
+                         name TEXT, created_utc INTEGER, modified_utc INTEGER, metadata TEXT);
+    CREATE TABLE files(id INTEGER PRIMARY KEY, uuid TEXT UNIQUE, folder_id INTEGER,
+                       name TEXT, created_utc INTEGER, modified_utc INTEGER, metadata TEXT,
+                       attachments TEXT, FOREIGN KEY(folder_id) REFERENCES folders(id) ON DELETE CASCADE);
+    CREATE TABLE tags(id INTEGER PRIMARY KEY, name TEXT UNIQUE, parent_id INTEGER, metadata TEXT,
+                      FOREIGN KEY(parent_id) REFERENCES tags(id) ON DELETE CASCADE);
+    CREATE TABLE file_tags(file_id INTEGER, tag_id INTEGER, PRIMARY KEY(file_id, tag_id),
+                           FOREIGN KEY(file_id) REFERENCES files(id) ON DELETE CASCADE,
+                           FOREIGN KEY(tag_id) REFERENCES tags(id) ON DELETE CASCADE);
+    CREATE TABLE file_links(source_file_uuid TEXT, url TEXT, target_uuid TEXT,
+                            PRIMARY KEY(source_file_uuid, url));
+    INSERT INTO folders VALUES(1, 'root', NULL, '.', 1, 1, '{}');
+    INSERT INTO files VALUES(7, 'note', 1, 'a.md', 1, 2, '{}', '["image.png"]');
+    INSERT INTO tags VALUES(8, 'parent', NULL, '{}'), (9, 'work', 8, '{"color":"red"}');
+    INSERT INTO file_tags VALUES(7, 9);
+    INSERT INTO file_links VALUES('note', 'b.md', 'other');
+    CREATE TRIGGER reject_stamp BEFORE INSERT ON schema_version WHEN NEW.version = 5
+      BEGIN SELECT RAISE(FAIL, 'reject upgrade'); END;
+  )";
+  ASSERT_EQ(sqlite3_exec(db, fixture, nullptr, nullptr, nullptr), SQLITE_OK);
+  ASSERT_FALSE(manager.InitializeSchema());
+  ASSERT_EQ(sqlite3_get_autocommit(db), 1);
+  ASSERT_EQ(QueryInt(db, "SELECT max(version) FROM schema_version"), 4);
+  ASSERT_EQ(QueryInt(db, "SELECT count(*) FROM pragma_table_info('files') WHERE name='tag_mtime'"),
+            0);
+  ASSERT_EQ(QueryInt(db, "SELECT count(*) FROM pragma_table_info('tags') WHERE name='is_explicit'"),
+            0);
+  ASSERT_EQ(
+      QueryInt(db, "SELECT count(*) FROM pragma_table_info('file_tags') WHERE name='sources'"), 0);
+  ASSERT_EQ(QueryInt(db, "SELECT tag_id FROM file_tags WHERE file_id=7"), 9);
+
+  ASSERT_EQ(sqlite3_exec(db, "DROP TRIGGER reject_stamp", nullptr, nullptr, nullptr), SQLITE_OK);
+  ASSERT_TRUE(manager.InitializeSchema());
+  ASSERT_EQ(QueryInt(db, "SELECT count(*) FROM schema_version"), 1);
+  ASSERT_EQ(QueryInt(db, "SELECT version FROM schema_version"), 5);
+  ASSERT_EQ(QueryInt(db, "SELECT sources FROM file_tags WHERE file_id=7 AND tag_id=9"), 1);
+  FileDb files(db);
+  const auto note = files.GetFileByUuid("note");
+  ASSERT_TRUE(note && note->tags == std::vector<std::string>{"work"});
+  ASSERT_TRUE(note->attachments == std::vector<std::string>{"image.png"});
+  const auto tag = TagDb(db).GetTag("work");
+  ASSERT_TRUE(tag && tag->is_explicit && tag->parent_id == 8);
+  ASSERT_EQ(tag->metadata, R"({"color":"red"})");
+  std::vector<vxcore::StoreNoteLink> links;
+  ASSERT_TRUE(files.ReadNoteLinks(links));
+  ASSERT_EQ(links.size(), 1);
+  ASSERT_EQ(links[0].target_id, "other");
+  std::vector<vxcore::StoreTagFile> pending;
+  ASSERT_TRUE(files.ReadTagFiles(true, 0, 10, pending));
+  ASSERT_EQ(pending.size(), 1);
+  ASSERT_EQ(pending[0].path, "a.md");
+  ASSERT_FALSE(pending[0].mtime.has_value());
+  ASSERT_TRUE(files.SetMarkdownTags("note", {"work", "a/b"}, {}, 10));
+  ASSERT_TRUE(manager.InitializeSchema());
+  ASSERT_EQ(QueryInt(db, "SELECT sources FROM file_tags WHERE tag_id=9"), 3);
+  ASSERT_TRUE(files.ReadTagFiles(true, 0, 10, pending));
+  ASSERT_TRUE(pending.empty());
+  ASSERT_TRUE(files.DeleteFile(7));
+  ASSERT_FALSE(TagDb(db).GetTag("a/b").has_value());
+  ASSERT_TRUE(TagDb(db).GetTag("work").has_value());
+  return 0;
+}
+
 int test_db_manager_transactions() {
   std::cout << "  Running test_db_manager_transactions..." << std::endl;
 
@@ -1271,6 +1351,99 @@ int test_filedb_move_folder_deep_cycle_detection() {
   return 0;
 }
 
+int test_file_tag_sources_and_rollback() {
+  DbManager manager;
+  ASSERT_TRUE(manager.Open(":memory:"));
+  ASSERT_TRUE(manager.InitializeSchema());
+  auto *db = manager.GetHandle();
+  FileDb files(db);
+  TagDb tags(db);
+  const auto folder = files.CreateFolder(-1, ".", 1, 1);
+  const auto id = files.CreateOrUpdateFile("file", folder, "a.md", 1, 2, "{}");
+  ASSERT_NE(id, -1);
+  const auto sources = [db] {
+    return QueryInt(db,
+                    "SELECT sources FROM file_tags JOIN tags ON tag_id=tags.id WHERE name='both'");
+  };
+  ASSERT_TRUE(files.SetFileTags(id, {"both"}));
+  ASSERT_TRUE(files.SetMarkdownTags("file", {"both", "both"}, {"both"}, 10));
+  ASSERT_EQ(sources(), 7);
+  const auto counts = tags.CountFilesByTag();
+  ASSERT_EQ(counts.size(), 1);
+  ASSERT_EQ(counts[0].second, 1);
+  ASSERT_TRUE(files.RemoveTagFromFile(id, "both"));
+  ASSERT_EQ(sources(), 6);
+  ASSERT_TRUE(files.AddTagToFile(id, "both"));
+  ASSERT_EQ(sources(), 7);
+  ASSERT_TRUE(files.SetMarkdownTags("file", {}, {"both"}, 11));
+  ASSERT_EQ(sources(), 5);
+  ASSERT_TRUE(files.SetMarkdownTags("file", {"both"}, {}, 12));
+  ASSERT_EQ(sources(), 3);
+  ASSERT_TRUE(files.SetMarkdownTags("file", {}, {}, 13));
+  ASSERT_EQ(sources(), 1);
+  ASSERT_TRUE(files.SetMarkdownTags("file", {"both", "prior"}, {}, 14));
+  ASSERT_EQ(sqlite3_exec(db, R"(
+      CREATE TRIGGER fail_tag AFTER INSERT ON file_tags
+      WHEN NEW.tag_id = (SELECT id FROM tags WHERE name='bad')
+      BEGIN SELECT RAISE(FAIL, 'rejected'); END;
+    )",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_TRUE(manager.BeginTransaction());
+  ASSERT_TRUE(files.AddTagToFile(id, "outer"));
+  ASSERT_FALSE(files.SetFileTags(id, {"partial", "bad"}));
+  ASSERT_EQ(sources(), 3);
+  ASSERT_FALSE(files.SetMarkdownTags("file", {"partial"}, {"bad"}, 15));
+  ASSERT_TRUE(manager.CommitTransaction());
+  ASSERT_EQ(sources(), 3);
+  ASSERT_EQ(QueryInt(db, "SELECT tag_mtime FROM files WHERE uuid='file'"), 14);
+  ASSERT_TRUE((files.GetFileTags(id) == std::vector<std::string>{"both", "outer"}));
+  ASSERT_TRUE(tags.GetTag("prior").has_value());
+  ASSERT_FALSE(tags.GetTag("partial").has_value());
+  ASSERT_FALSE(tags.GetTag("bad").has_value());
+  return 0;
+}
+
+int test_tag_subtree_demotion() {
+  DbManager manager;
+  ASSERT_TRUE(manager.Open(":memory:"));
+  ASSERT_TRUE(manager.InitializeSchema());
+  auto *db = manager.GetHandle();
+  FileDb files(db);
+  TagDb tags(db);
+  const auto parent = tags.CreateOrUpdateTag("parent", -1, "{}");
+  const auto child = tags.CreateOrUpdateTag("child", parent, "{}");
+  ASSERT_NE(tags.CreateOrUpdateTag("leaf", child, "{}"), -1);
+  ASSERT_NE(tags.CreateOrUpdateTag("sibling", parent, "{}"), -1);
+  const auto folder = files.CreateFolder(-1, ".", 1, 1);
+  const auto id = files.CreateOrUpdateFile("file", folder, "a.md", 1, 2, "{}");
+  ASSERT_TRUE(files.SetFileTags(id, {"parent", "child", "leaf", "sibling"}));
+  ASSERT_TRUE(files.SetMarkdownTags("file", {"parent"}, {"leaf"}, 42));
+  ASSERT_EQ(sqlite3_exec(db, R"(
+      CREATE TRIGGER fail_delete AFTER DELETE ON tags WHEN OLD.name='sibling'
+      BEGIN SELECT RAISE(FAIL, 'rejected'); END;
+    )",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_FALSE(tags.DeleteTag(parent));
+  ASSERT_EQ(files.GetFileTags(id).size(), 4);
+  auto leaf = tags.GetTag("leaf");
+  ASSERT_TRUE(leaf && leaf->is_explicit && leaf->parent_id == child);
+  ASSERT_EQ(sqlite3_exec(db, "DROP TRIGGER fail_delete", nullptr, nullptr, nullptr), SQLITE_OK);
+  ASSERT_TRUE(tags.DeleteTag(parent));
+  ASSERT_TRUE(files.GetFileTags(id).empty());
+  ASSERT_FALSE(tags.GetTag("child").has_value());
+  ASSERT_FALSE(tags.GetTag("sibling").has_value());
+  leaf = tags.GetTag("leaf");
+  ASSERT_TRUE(leaf && !leaf->is_explicit && leaf->parent_id == -1 && leaf->metadata.empty());
+  const auto matches = tags.FindFilesByTagsAnd({"parent", "leaf"});
+  ASSERT_EQ(matches.size(), 1);
+  ASSERT_EQ(matches[0].file_id, id);
+  ASSERT_TRUE(files.SetMarkdownTags("file", {}, {}, 43));
+  ASSERT_TRUE(tags.ListAllTags().empty());
+  return 0;
+}
+
 int test_filedb_set_file_tags_behavior() {
   std::cout << "  Running test_filedb_set_file_tags_behavior..." << std::endl;
 
@@ -1294,7 +1467,6 @@ int test_filedb_set_file_tags_behavior() {
   ASSERT_EQ(tags_before.size(), 2);
 
   // SetFileTags with new tags (should replace, not append)
-  // Note: SetFileTags deletes existing tags first, so partial failure results in no tags
   std::vector<std::string> new_tags = {"tag3", "tag4"};
   ASSERT_TRUE(file_db.SetFileTags(file_id, new_tags));
 
@@ -1336,6 +1508,7 @@ int main() {
   RUN_TEST(test_db_manager_create);
   RUN_TEST(test_db_manager_open_close);
   RUN_TEST(test_db_manager_initialize_schema);
+  RUN_TEST(test_db_migrate_populated_v4);
   RUN_TEST(test_db_manager_transactions);
   RUN_TEST(test_db_manager_rebuild);
 
@@ -1380,6 +1553,8 @@ int main() {
   // Edge case tests
   RUN_TEST(test_filedb_move_folder_deep_cycle_detection);
   RUN_TEST(test_filedb_set_file_tags_behavior);
+  RUN_TEST(test_file_tag_sources_and_rollback);
+  RUN_TEST(test_tag_subtree_demotion);
 
   std::cout << "✓ All DB layer tests passed" << std::endl;
   return 0;

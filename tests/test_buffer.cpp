@@ -6787,9 +6787,13 @@ int test_encryption_protect_body_only() {
   ASSERT_EQ(initialize_test_encryption(context, notebook), VXCORE_OK);
   EncryptionTestString file;
   ASSERT_EQ(vxcore_file_create(context, notebook, "", "source.md", &file.value), VXCORE_OK);
-  const std::string body = "\xEF\xBB\xBF# PRIVATE_CONVERTED_BODY_7e9d\r\n\r\nOriginal text\r\n";
+  const std::string body =
+      "\xEF\xBB\xBF# PRIVATE_CONVERTED_BODY_7e9d\r\n\r\nOriginal #privateTag\r\n";
   const auto source_path = fixture.path + "/source.md";
   write_file(source_path, body);
+  EncryptionTestString before_tags;
+  ASSERT_EQ(vxcore_tag_count_files_by_tag(context, notebook, &before_tags.value), VXCORE_OK);
+  ASSERT(std::string(before_tags.value).find("privateTag") != std::string::npos);
   EncryptionTestString buffer;
   ASSERT_EQ(vxcore_buffer_open(context, notebook, "source.md", &buffer.value), VXCORE_OK);
   const auto imported_source = fs_path_to_utf8(fixture.directory.path() / "salary-private.txt");
@@ -6874,6 +6878,9 @@ int test_encryption_protect_body_only() {
                                            dirty.size(), source_hash.c_str(), &output.value),
             VXCORE_OK);
   ASSERT_EQ(std::string(output.value), "source.md.vne");
+  EncryptionTestString after_tags;
+  ASSERT_EQ(vxcore_tag_count_files_by_tag(context, notebook, &after_tags.value), VXCORE_OK);
+  ASSERT(std::string(after_tags.value).find("privateTag") == std::string::npos);
   ASSERT_FALSE(path_exists(source_path));
   ASSERT_FALSE(path_exists(source_path + ".vswp"));
   ASSERT_EQ(read_file_content(owned), attachment);
@@ -10010,7 +10017,10 @@ int test_note_link_journal_failures_and_restart_recovery() {
     LinkSaveFixture fixture;
     ASSERT_EQ(fixture.Init(), 0);
     ASSERT_EQ(fixture.Fault(fault), 0);
-    const std::string body = "[authorized](target.md#restart)\r\n";
+    EncryptionTestString initial_tags;
+    ASSERT_EQ(vxcore_tag_count_files_by_tag(fixture.Context(), fixture.Book(), &initial_tags.value),
+              VXCORE_OK);
+    const std::string body = "[authorized](target.md#restart) #durable\r\n";
     MemorySaveHandle save;
     ASSERT_EQ(fixture.Prepare(save, body, body, nlohmann::json::array()), VXCORE_OK);
     const auto expected = fault == "cleanup" ? VXCORE_OK : VXCORE_ERR_IO;
@@ -10023,6 +10033,10 @@ int test_note_link_journal_failures_and_restart_recovery() {
     ASSERT_TRUE(installed);
     ASSERT_EQ(body_durable, fault == "config" || fault == "afterConfig" || fault == "cleanup");
     ASSERT_EQ(metadata_durable, fault == "afterConfig" || fault == "cleanup");
+    EncryptionTestString saved_tags;
+    ASSERT_EQ(vxcore_tag_count_files_by_tag(fixture.Context(), fixture.Book(), &saved_tags.value),
+              VXCORE_OK);
+    ASSERT_EQ(std::string(saved_tags.value).find("durable") != std::string::npos, body_durable);
     ASSERT_EQ(
         memory_buffer_facts(fixture.Context(), fixture.buffer.value).at("modified").get<bool>(),
         fault != "cleanup");

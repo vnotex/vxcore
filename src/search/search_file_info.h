@@ -20,6 +20,7 @@ struct SearchFileInfo {
   int64_t created_utc;
   int64_t modified_utc;
   bool is_folder;
+  bool protected_body = false;
 
   nlohmann::json ToJson() const;
 

@@ -372,7 +372,7 @@ VXCORE_API VxCoreError vxcore_search_by_tags(VxCoreContextHandle context, const 
       return VXCORE_ERR_NOT_FOUND;
     }
 
-    auto search_manager = std::make_unique<vxcore::SearchManager>(notebook);
+    auto search_manager = CreateSearchManager(ctx, notebook, nullptr, nullptr);
 
     vxcore::FileSearchResult result;
     std::string input_files_str = input_files_json ? input_files_json : "";
@@ -420,8 +420,7 @@ VxCoreError SearchFilesTyped(VxCoreContextHandle context, const char *notebook_i
       ctx->last_error = "Notebook not found";
       return VXCORE_ERR_NOT_FOUND;
     }
-    auto manager = by_tags ? std::make_unique<vxcore::SearchManager>(notebook)
-                           : CreateSearchManager(ctx, notebook, nullptr, nullptr);
+    auto manager = CreateSearchManager(ctx, notebook, nullptr, nullptr);
     if (!by_tags && cancel_cb) {
       manager->SetCancelCallback(cancel_cb, cancel_userdata);
     }

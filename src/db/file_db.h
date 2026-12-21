@@ -160,15 +160,20 @@ class FileDb {
 
   // --- File-Tag Relationship Operations ---
 
-  // Adds a tag to a file by tag name (gets or creates tag via TagDb)
-  // Note: Caller should use TagDb::GetOrCreateTag() for better control
+  // Metadata assignments are independent of Markdown discoveries.
   bool AddTagToFile(int64_t file_id, const std::string &tag_name);
 
-  // Links a file to tags (replaces existing tags)
+  bool RemoveTagFromFile(int64_t file_id, const std::string &tag_name);
   bool SetFileTags(int64_t file_id, const std::vector<std::string> &tags);
 
-  // Gets all tags for a file
   std::vector<std::string> GetFileTags(int64_t file_id);
+
+  bool SetMarkdownTags(const std::string &uuid, const std::vector<std::string> &inline_tags,
+                       const std::vector<std::string> &front_matter, int64_t mtime);
+  bool InvalidateMarkdownTags(const std::string &uuid);
+  bool ReadTagFiles(bool pending_only, int64_t after_row, size_t limit,
+                    std::vector<StoreTagFile> &out);
+  bool ReadMarkdownTags(std::unordered_map<std::string, StoreMarkdownTags> &out);
 
   // Returns the last error message
   std::string GetLastError() const;

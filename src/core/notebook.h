@@ -10,6 +10,8 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -22,6 +24,9 @@ class EventManager;
 class FolderManager;
 class MetadataStore;
 class NotebookManager;
+struct FileTypesConfig;
+struct StoreMarkdownTags;
+struct VxCoreConfig;
 struct StoreTagQueryResult;
 
 enum class NotebookType { Bundled, Raw };
@@ -192,6 +197,17 @@ class Notebook {
   virtual const std::vector<TagNode> &GetTags() const;
   TagNode *FindTag(const std::string &tag_name);
 
+  // Save workers only enqueue UUIDs. The notebook owner publishes cache changes in batches.
+  void InvalidateMarkdownTags(std::string file_id);
+  VxCoreError RefreshMarkdownTags(const VxCoreConfig &config, bool *pending = nullptr);
+  std::vector<TagNode> IndexedTags() const;
+  // Read-through for search workers: no SQLite writes or changes to the owner's cursor.
+  bool ReadMarkdownTagSnapshot(const std::vector<std::string> &encodings,
+                               std::unordered_map<std::string, StoreMarkdownTags> &out);
+  void AppendMarkdownTags(const FileTypesConfig &types, const std::vector<std::string> &encodings,
+                          const std::string &path, const StoreMarkdownTags *cached,
+                          std::vector<std::string> &tags) const;
+
   // Direct DB-backed tag queries (bypasses SearchManager for efficiency)
   virtual VxCoreError FindFilesByTags(const std::vector<std::string> &tags, bool use_and,
                                       std::vector<StoreTagQueryResult> &out_results);
@@ -218,7 +234,8 @@ class Notebook {
 
   // Syncs tags from NotebookConfig to MetadataStore if config is newer
   // Returns VXCORE_OK on success or if no sync needed
-  VxCoreError SyncTagsToMetadataStore();
+  VxCoreError SyncTagsToMetadataStore(bool force = false);
+  void ResetTagIndex();
 
   std::string GetDbPath() const;
   virtual std::string GetConfigPath() const = 0;
@@ -241,6 +258,21 @@ class Notebook {
   static const char *kConfigFileName;
 
  private:
+  void FlushTagInvalidations();
+  struct TagIndex {
+    std::mutex mutex;
+    std::unordered_set<std::string> dirty;
+    std::unordered_set<std::string> retry;
+    using Folder = std::pair<std::string, std::string>;  // relative path and parent UUID
+    std::vector<Folder> folders{{".", ""}};
+    std::vector<Folder> unavailable;
+    std::unordered_map<std::string, std::string> ordinary;
+    int64_t cursor = 0;
+    bool cold = true;
+    std::vector<std::string> suffixes;
+    std::vector<std::string> encodings;
+  } tag_index_;
+
   void SetTrusted(bool trusted) noexcept;
   bool trusted_ = false;
 };

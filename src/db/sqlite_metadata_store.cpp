@@ -134,8 +134,16 @@ int64_t SqliteMetadataStore::GetFolderDbId(const std::string &folder_uuid) {
 }
 
 int64_t SqliteMetadataStore::GetFileDbId(const std::string &file_uuid) {
-  auto file = file_db_->GetFileByUuid(file_uuid);
-  return file ? file->id : -1;
+  sqlite3_stmt *stmt = nullptr;
+  if (sqlite3_prepare_v2(db_manager_->GetHandle(), "SELECT id FROM files WHERE uuid = ?", -1, &stmt,
+                         nullptr) != SQLITE_OK)
+    return -1;
+  const bool found =
+      sqlite3_bind_text(stmt, 1, file_uuid.c_str(), -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_step(stmt) == SQLITE_ROW;
+  const auto id = found ? sqlite3_column_int64(stmt, 0) : -1;
+  sqlite3_finalize(stmt);
+  return id;
 }
 
 std::string SqliteMetadataStore::GetFolderUuid(int64_t folder_db_id) {
@@ -221,7 +229,8 @@ VxCoreError SqliteMetadataStore::InsertFolder(const StoreFolderRecord &folder) {
 }
 
 bool SqliteMetadataStore::UpdateFolder(const std::string &folder_id, const std::string &name,
-                                       int64_t modified_utc, const std::string &metadata) {
+                                       int64_t modified_utc, const std::string &metadata,
+                                       bool complete) {
   if (!IsOpen()) {
     last_error_ = "Store not open";
     return false;
@@ -234,6 +243,7 @@ bool SqliteMetadataStore::UpdateFolder(const std::string &folder_id, const std::
     return false;
   }
 
+  if (!complete && existing->modified_utc == -1) modified_utc = -1;
   // Early return if nothing changed (skip unnecessary DB write)
   if (existing->name == name && existing->modified_utc == modified_utc &&
       existing->metadata == metadata) {
@@ -616,7 +626,7 @@ bool SqliteMetadataStore::CreateOrUpdateTag(const StoreTagRecord &tag) {
   int64_t parent_id = -1;
   if (!tag.parent_name.empty()) {
     auto parent_tag = tag_db_->GetTag(tag.parent_name);
-    if (parent_tag) {
+    if (parent_tag && parent_tag->is_explicit) {
       parent_id = parent_tag->id;
     }
   }
@@ -630,7 +640,7 @@ bool SqliteMetadataStore::CreateOrUpdateTag(const StoreTagRecord &tag) {
   return true;
 }
 
-bool SqliteMetadataStore::DeleteTag(const std::string &tag_name) {
+bool SqliteMetadataStore::DeleteTag(const std::string &tag_name, bool keep_assignments) {
   if (!IsOpen()) {
     last_error_ = "Store not open";
     return false;
@@ -642,7 +652,7 @@ bool SqliteMetadataStore::DeleteTag(const std::string &tag_name) {
     return false;
   }
 
-  if (!tag_db_->DeleteTag(tag->id)) {
+  if (!tag_db_->DeleteTag(tag->id, keep_assignments)) {
     last_error_ = "Failed to delete tag: " + tag_db_->GetLastError();
     return false;
   }
@@ -664,6 +674,7 @@ std::optional<StoreTagRecord> SqliteMetadataStore::GetTag(const std::string &tag
   StoreTagRecord record;
   record.name = db_tag->name;
   record.metadata = db_tag->metadata;
+  record.is_explicit = db_tag->is_explicit;
 
   // Get parent name if has parent
   if (db_tag->parent_id != -1) {
@@ -696,6 +707,7 @@ std::vector<StoreTagRecord> SqliteMetadataStore::ListTags() {
     StoreTagRecord record;
     record.name = db_tag.name;
     record.metadata = db_tag.metadata;
+    record.is_explicit = db_tag.is_explicit;
     if (db_tag.parent_id != -1) {
       auto it = id_to_name.find(db_tag.parent_id);
       if (it != id_to_name.end()) {
@@ -763,19 +775,7 @@ bool SqliteMetadataStore::RemoveTagFromFile(const std::string &file_id,
     return false;
   }
 
-  // Get current tags
-  auto current_tags = file_db_->GetFileTags(db_id);
-
-  // Remove the specified tag
-  std::vector<std::string> new_tags;
-  for (const auto &tag : current_tags) {
-    if (tag != tag_name) {
-      new_tags.push_back(tag);
-    }
-  }
-
-  // Set updated tags
-  if (!file_db_->SetFileTags(db_id, new_tags)) {
+  if (!file_db_->RemoveTagFromFile(db_id, tag_name)) {
     last_error_ = "Failed to remove tag from file: " + file_db_->GetLastError();
     return false;
   }
@@ -795,6 +795,35 @@ std::vector<std::string> SqliteMetadataStore::GetFileTags(const std::string &fil
   }
 
   return file_db_->GetFileTags(db_id);
+}
+
+bool SqliteMetadataStore::SetMarkdownTags(const std::string &file_id,
+                                          const std::vector<std::string> &inline_tags,
+                                          const std::vector<std::string> &front_matter,
+                                          int64_t mtime) {
+  return IsOpen() && file_db_->SetMarkdownTags(file_id, inline_tags, front_matter, mtime);
+}
+
+bool SqliteMetadataStore::InvalidateMarkdownTags(const std::string &file_id) {
+  return IsOpen() && file_db_->InvalidateMarkdownTags(file_id);
+}
+
+bool SqliteMetadataStore::InvalidateAllMarkdownTags() {
+  return IsOpen() && sqlite3_exec(db_manager_->GetHandle(),
+                                  "UPDATE files SET tag_mtime=NULL WHERE tag_mtime IS NOT NULL",
+                                  nullptr, nullptr, nullptr) == SQLITE_OK;
+}
+
+bool SqliteMetadataStore::ReadTagFiles(bool pending_only, int64_t after_row, size_t limit,
+                                       std::vector<StoreTagFile> &out) {
+  out.clear();
+  return IsOpen() && file_db_->ReadTagFiles(pending_only, after_row, limit, out);
+}
+
+bool SqliteMetadataStore::ReadMarkdownTags(
+    std::unordered_map<std::string, StoreMarkdownTags> &out) {
+  out.clear();
+  return IsOpen() && file_db_->ReadMarkdownTags(out);
 }
 
 // --- File-Attachment Operations ---

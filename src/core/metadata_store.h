@@ -3,10 +3,12 @@
 
 #include <vxcore/vxcore_types.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace vxcore {
@@ -29,7 +31,7 @@ struct StoreFileRecord {
   int64_t created_utc;
   int64_t modified_utc;
   std::string metadata;  // JSON string
-  std::vector<std::string> tags;
+  std::vector<std::string> tags;         // Metadata assignments only, never Markdown discoveries.
   std::vector<std::string> attachments;  // Basenames within the note's assets directory.
 };
 
@@ -43,6 +45,22 @@ struct StoreTagRecord {
   std::string name;
   std::string parent_name;  // Parent tag name, empty for root tags
   std::string metadata;     // JSON string
+  bool is_explicit = true;
+};
+
+// A page of index candidates is ordered by row_id, not by path or UUID.
+struct StoreTagFile {
+  std::string id;
+  std::string path;  // Notebook-relative, without a leading "./".
+  bool encrypted;
+  std::optional<int64_t> mtime;  // NULL until indexed or after invalidation.
+  int64_t row_id;
+};
+
+struct StoreMarkdownTags {
+  std::optional<int64_t> mtime;
+  bool encrypted = false;
+  std::vector<std::string> tags;
 };
 
 // Tag query result
@@ -109,9 +127,10 @@ class MetadataStore {
   // preserves ids verbatim and must fail closed on any collision.
   virtual VxCoreError InsertFolder(const StoreFolderRecord &folder) = 0;
 
-  // Updates folder metadata
+  // Only a transaction publishing every direct file may mark a partial folder complete.
   virtual bool UpdateFolder(const std::string &folder_id, const std::string &name,
-                            int64_t modified_utc, const std::string &metadata) = 0;
+                            int64_t modified_utc, const std::string &metadata,
+                            bool complete = false) = 0;
 
   // Deletes a folder and all its contents (files and subfolders)
   virtual bool DeleteFolder(const std::string &folder_id) = 0;
@@ -197,28 +216,37 @@ class MetadataStore {
   // Creates or updates a tag definition
   virtual bool CreateOrUpdateTag(const StoreTagRecord &tag) = 0;
 
-  // Deletes a tag definition (also removes from all files)
-  virtual bool DeleteTag(const std::string &tag_name) = 0;
+  // Reconciliation retires definitions only. An explicit delete can additionally
+  // remove manual memberships. Neither operation owns Markdown discoveries.
+  virtual bool DeleteTag(const std::string &tag_name, bool keep_assignments = false) = 0;
 
   // Gets a tag by name
   virtual std::optional<StoreTagRecord> GetTag(const std::string &tag_name) = 0;
 
-  // Lists all tag definitions
+  // Lists explicit definitions and discovered tags.
   virtual std::vector<StoreTagRecord> ListTags() = 0;
 
   // --- File-Tag Association Operations ---
 
-  // Sets all tags for a file (replaces existing)
+  // These four operations read or change metadata assignments only.
   virtual bool SetFileTags(const std::string &file_id, const std::vector<std::string> &tags) = 0;
 
-  // Adds a single tag to a file
   virtual bool AddTagToFile(const std::string &file_id, const std::string &tag_name) = 0;
 
-  // Removes a single tag from a file
   virtual bool RemoveTagFromFile(const std::string &file_id, const std::string &tag_name) = 0;
 
-  // Gets all tags for a file
   virtual std::vector<std::string> GetFileTags(const std::string &file_id) = 0;
+
+  // Replace both Markdown sources and publish the indexed mtime atomically.
+  virtual bool SetMarkdownTags(const std::string &file_id,
+                               const std::vector<std::string> &inline_tags,
+                               const std::vector<std::string> &front_matter, int64_t mtime) = 0;
+  virtual bool InvalidateMarkdownTags(const std::string &file_id) = 0;
+  virtual bool InvalidateAllMarkdownTags() = 0;
+  virtual bool ReadTagFiles(bool pending_only, int64_t after_row, size_t limit,
+                            std::vector<StoreTagFile> &out) = 0;
+  // One read-only snapshot, including files with no discoveries, keyed by file UUID.
+  virtual bool ReadMarkdownTags(std::unordered_map<std::string, StoreMarkdownTags> &out) = 0;
 
   // --- File-Attachment Operations ---
 

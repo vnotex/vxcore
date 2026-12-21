@@ -43,6 +43,7 @@ class SimpleSearchBackend {
 
   void SetWorkQueue(WorkQueue *queue);
   void SetCancelFlag(const volatile int *flag);
+  const std::vector<std::string> &Encodings() const { return encodings_; }
 
   // ---- Test-only seams (C++ exports; NOT part of the stable C ABI) ----
   // These exist solely so the concurrency/exception test-suite (T6) can prove

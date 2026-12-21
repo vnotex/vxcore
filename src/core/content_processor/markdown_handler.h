@@ -5,8 +5,16 @@
 
 namespace vxcore {
 
+struct MarkdownTags {
+  std::vector<std::string> inline_tags;
+  std::vector<std::string> front_matter;
+};
+
 class MarkdownHandler : public IFileTypeHandler {
  public:
+  // Unique names in encounter order, independently for each source.
+  MarkdownTags DiscoverTags(const std::string &content) const;
+
   // Includes resolved standard links and images, without graph URL filtering.
   std::vector<NoteLinkSpan> DiscoverNoteLinks(const std::string &content) const;
 

@@ -8,6 +8,49 @@
 #include "test_utils.h"
 #include "vxcore/vxcore.h"
 
+static int test_discover_tags_by_source() {
+  const auto tags = vxcore::MarkdownHandler().DiscoverTags(
+      "---\r\ntitle: '#ignored'\r\ntags: [work/design, 'two words', \"#shared\", shared] # "
+      "ignored\r\n"
+      "---\r\n# Heading #shared #Work #work #work/design #home/design #shared\r\n\r\n"
+      "`#code` \\#escaped [link](note.md#fragment)\r\n\r\n```\r\n#fenced\r\n```\r\n");
+  ASSERT((tags.inline_tags ==
+          std::vector<std::string>{"shared", "Work", "work", "work/design", "home/design"}));
+  ASSERT((tags.front_matter == std::vector<std::string>{"work/design", "two words", "shared"}));
+  return 0;
+}
+
+static int test_discover_yaml_block_and_scalar_tags() {
+  vxcore::MarkdownHandler handler;
+  const auto block = handler.DiscoverTags(
+      "---\nother:\n  tags: [nested]\n\"tags\":\n  - work/design\n  - '  project #1  ' # comment\n"
+      "  - work/design\n  - {tags: [ignored]}\n  - [nested]\n  - ''\n  - \"a\\0b\"\n  - "
+      "'a,b'\n...\n");
+  ASSERT(block.inline_tags.empty());
+  ASSERT((block.front_matter == std::vector<std::string>{"work/design", "project #1", "a,b"}));
+  const auto scalar = handler.DiscoverTags("---\ntags: project alpha\n---\n");
+  ASSERT((scalar.front_matter == std::vector<std::string>{"project alpha"}));
+  std::string deep = "topic";
+  for (int i = 0; i < 32; ++i) deep += "/x";
+  const auto bounded =
+      handler.DiscoverTags("---\ntags: [" + deep + ", ok]\n---\n#" + deep + " #ok");
+  ASSERT(bounded.front_matter == std::vector<std::string>{"ok"});
+  ASSERT(bounded.inline_tags == bounded.front_matter);
+  return 0;
+}
+
+static int test_discover_invalid_yaml_preserves_body_tags() {
+  vxcore::MarkdownHandler handler;
+  for (const auto *yaml : {"tags: [unfinished", "tags: {key: value}", "tags: one\ntags: two",
+                           "tags: one\n--- {tags: two}", "other:\n  tags: nested",
+                           "- tags: ignored", "tags: #comment"}) {
+    const auto tags = handler.DiscoverTags(std::string("---\n") + yaml + "\n---\n#body\n");
+    ASSERT(tags.front_matter.empty());
+    ASSERT((tags.inline_tags == std::vector<std::string>{"body"}));
+  }
+  return 0;
+}
+
 // ============================================================================
 // DiscoverAssetLinks tests
 // ============================================================================
@@ -502,6 +545,10 @@ static int test_dispatcher_has_handler() {
 
 int main() {
   vxcore_set_test_mode(1);
+
+  RUN_TEST(test_discover_tags_by_source);
+  RUN_TEST(test_discover_yaml_block_and_scalar_tags);
+  RUN_TEST(test_discover_invalid_yaml_preserves_body_tags);
 
   // DiscoverAssetLinks
   RUN_TEST(test_discover_image_link);

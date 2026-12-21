@@ -322,7 +322,9 @@ VxCoreError BundledFolderManager::LoadFolderConfig(const std::string &folder_pat
   std::string config_path = GetConfigPath(folder_path);
   fs::path config_file_path = PathFromUtf8(config_path);
 
-  if (!fs::exists(config_file_path)) {
+  std::error_code ec;
+  if (!fs::exists(config_file_path, ec)) {
+    if (ec) return VXCORE_ERR_IO;
     return VXCORE_ERR_NOT_FOUND;
   }
 
@@ -1324,6 +1326,7 @@ VxCoreError BundledFolderManager::UpdateFileMetadata(const std::string &file_pat
     // Write-through to MetadataStore
     if (auto *store = notebook_->GetMetadataStore()) {
       if (!store->UpdateFile(file->id, file->name, file->modified_utc, file->metadata.dump())) {
+        notebook_->InvalidateMarkdownTags(file->id);
         VXCORE_LOG_WARN("Failed to update file in MetadataStore: id=%s", file->id.c_str());
       }
     }
@@ -2211,6 +2214,51 @@ VxCoreError BundledFolderManager::ListFolderContents(const std::string &folder_p
   return VXCORE_OK;
 }
 
+VxCoreError BundledFolderManager::ListFolderContentsForSearch(
+    const std::string &folder_path, bool include_folders_info, bool, FolderContents &out_contents,
+    const std::function<bool()> &is_cancelled) {
+  // Workers must not populate the owner's config cache or trigger SQLite write-through.
+  if (is_cancelled && is_cancelled()) return VXCORE_ERR_CANCELLED;
+  const auto path = GetCleanRelativePath(folder_path);
+  std::unique_ptr<FolderConfig> config;
+  auto error = LoadFolderConfig(path, config);
+  if (error != VXCORE_OK) return error;
+  out_contents.files = std::move(config->files);
+  out_contents.folders.clear();
+  out_contents.folders.reserve(config->folders.size());
+  for (const auto &name : config->folders) {
+    if (is_cancelled && is_cancelled()) return VXCORE_ERR_CANCELLED;
+    if (!IsSingleName(name) || name == "." || name == "..") continue;
+    if (!include_folders_info) {
+      out_contents.folders.emplace_back(name);
+      continue;
+    }
+    std::unique_ptr<FolderConfig> child;
+    const auto child_path = ConcatenatePaths(path, name);
+    if (LoadFolderConfig(child_path, child) == VXCORE_OK) {
+      out_contents.folders.emplace_back(child->id, child->name, child->created_utc,
+                                        child->modified_utc, child->metadata);
+    } else if (!NodeContentExistsOnDisk(child_path, true)) {
+      out_contents.folders.emplace_back(name);
+    }
+  }
+  return VXCORE_OK;
+}
+
+VxCoreError BundledFolderManager::GetFileRecordForSearch(const std::string &file_path, bool,
+                                                         FileRecord &out_record) {
+  return ReadFileRecordDirect(file_path, out_record);
+}
+
+VxCoreError BundledFolderManager::PrepareTagFolder(const std::string &path,
+                                                   const std::string &parent_id,
+                                                   std::unique_ptr<FolderConfig> &config) {
+  const auto error = LoadFolderConfig(path, config);
+  if (error != VXCORE_OK) return error;
+  return SyncFolderToStore(path, *config, parent_id, false, false) ? VXCORE_OK
+                                                                   : VXCORE_ERR_DATABASE;
+}
+
 void BundledFolderManager::ClearCache() { config_cache_.clear(); }
 
 void BundledFolderManager::InvalidateFolderCache(const std::string &folder_path) {
@@ -2750,7 +2798,11 @@ VxCoreError ImportStoreFolders(MetadataStore *store, const std::vector<ImportFol
     for (const auto &entry : *ancestors) {
       if (!insert_only && !folders.empty() && entry.config.id == folders.front().config.id)
         continue;
-      if (!store->CreateFolder(ToStoreFolderRecord(entry.config, entry.parent_id))) {
+      // Never REPLACE an ancestor: cascading deletes would discard its entire subtree.
+      if (store->GetFolder(entry.config.id)) continue;
+      auto ancestor = ToStoreFolderRecord(entry.config, entry.parent_id);
+      ancestor.modified_utc = -1;
+      if (store->InsertFolder(ancestor) != VXCORE_OK) {
         return store->RollbackTransaction() ? VXCORE_ERR_DATABASE : VXCORE_ERR_INVALID_STATE;
       }
     }
@@ -2758,8 +2810,16 @@ VxCoreError ImportStoreFolders(MetadataStore *store, const std::vector<ImportFol
   for (const auto &entry : folders) {
     const auto &config = entry.config;
     const auto record = ToStoreFolderRecord(config, entry.parent_id);
-    error = insert_only ? store->InsertFolder(record)
-                        : (store->CreateFolder(record) ? VXCORE_OK : VXCORE_ERR_DATABASE);
+    if (!insert_only && store->GetFolder(record.id)) {
+      if (!store->UpdateFolder(record.id, record.name, record.modified_utc, record.metadata,
+                               true) ||
+          !SyncFilesToStore(store, config.id, config.files)) {
+        error = VXCORE_ERR_DATABASE;
+        break;
+      }
+      continue;
+    }
+    error = store->InsertFolder(record);
     if (error != VXCORE_OK) break;
     for (const auto &file : config.files) {
       const auto file_record = ToStoreFileRecord(file, config.id);
@@ -3008,9 +3068,10 @@ VxCoreError BundledFolderManager::CompleteNoteLinkSave(const std::string &path) 
     auto *store = notebook_->GetMetadataStore();
     if (result == VXCORE_OK && store) {
       const auto *file = FindFileRecord(*config, PathFilename(path));
+      const auto stored_folder = store->GetFolder(config->id);
       if (!file)
         result = VXCORE_ERR_NOT_FOUND;
-      else if (!store->GetFolder(config->id)) {
+      else if (!stored_folder) {
         // Non-recursive ancestor folder population: ensure only the chain from
         // root to `parent` exists in SQLite without walking unrelated folders.
         std::vector<std::string> chain;
@@ -3048,7 +3109,10 @@ VxCoreError BundledFolderManager::CompleteNoteLinkSave(const std::string &path) 
               break;
             }
             if (!store->GetFolder(dir_cfg->id)) {
-              if (!store->CreateFolder(ToStoreFolderRecord(*dir_cfg, parent_id))) {
+              auto ancestor = ToStoreFolderRecord(*dir_cfg, parent_id);
+              // Only the linked file is published below, not its siblings.
+              ancestor.modified_utc = -1;
+              if (!store->CreateFolder(ancestor)) {
                 ok = false;
                 break;
               }
@@ -3078,7 +3142,10 @@ VxCoreError BundledFolderManager::CompleteNoteLinkSave(const std::string &path) 
         transaction.committed = updated && store->CommitTransaction();
         if (!transaction.committed) result = VXCORE_ERR_DATABASE;
       }
-      if (result == VXCORE_OK) CacheConfig(parent, std::move(config));
+      // A partial path lookup must not suppress lazy sibling publication on the
+      // next metadata edit. Only reuse a complete folder's cached configuration.
+      if (result == VXCORE_OK && stored_folder && stored_folder->modified_utc >= 0)
+        CacheConfig(parent, std::move(config));
     } else if (!store)
       result = VXCORE_ERR_DATABASE;
     if (result != VXCORE_OK) {
@@ -3153,7 +3220,8 @@ VxCoreError BundledFolderManager::ReadFileRecordDirect(const std::string &file_p
   if (clean.empty() || clean == ".") return VXCORE_ERR_INVALID_PARAM;
   const auto [folder_path, file_name] = SplitPath(clean);
   const auto config_path = PathFromUtf8(GetConfigPath(folder_path));
-  if (!fs::exists(config_path)) return VXCORE_ERR_NOT_FOUND;
+  std::error_code ec;
+  if (!fs::exists(config_path, ec)) return ec ? VXCORE_ERR_IO : VXCORE_ERR_NOT_FOUND;
   std::ifstream input(config_path, std::ios::binary);
   if (!input.is_open()) return VXCORE_ERR_IO;
   try {
@@ -3413,8 +3481,8 @@ VxCoreError BundledFolderManager::AttachImportedFolder(const std::string &dest_f
   if (error != VXCORE_OK) return failed(error);  // rename may already have published
   error = ImportReadBytes(parent_path, actual);
   if (error != VXCORE_OK || actual != after) return failed(VXCORE_ERR_INVALID_STATE);
-  before_config.folders.push_back(name);
-  CacheConfig(dest, std::make_unique<FolderConfig>(std::move(before_config)));
+  // Do not cache the destination as fully loaded: the import publishes its
+  // ancestor chain but not the destination's pre-existing direct files.
   for (auto &entry : imported)
     CacheConfig(entry.path, std::make_unique<FolderConfig>(std::move(entry.config)));
   EmitEvent(events::kFolderConfigChanged,
@@ -3722,12 +3790,13 @@ std::string BundledFolderManager::GetParentFolderId(const std::string &folder_pa
   return "";  // Parent not found
 }
 
-void BundledFolderManager::SyncFolderToStore(const std::string &folder_path,
+bool BundledFolderManager::SyncFolderToStore(const std::string &folder_path,
                                              const FolderConfig &config,
-                                             const std::string &parent_folder_id, bool force_sync) {
+                                             const std::string &parent_folder_id, bool force_sync,
+                                             bool recursive) {
   auto *store = notebook_->GetMetadataStore();
   if (!store) {
-    return;  // No store available
+    return false;
   }
 
   // Check staleness by comparing config.modified_utc against stored folder's modified_utc
@@ -3736,7 +3805,7 @@ void BundledFolderManager::SyncFolderToStore(const std::string &folder_path,
     // Folder is up-to-date, no sync needed
     VXCORE_LOG_TRACE("SyncFolderToStore: Folder up-to-date: id=%s, path=%s", config.id.c_str(),
                      folder_path.c_str());
-    return;
+    return true;
   }
 
   VXCORE_LOG_INFO("SyncFolderToStore: Syncing folder: id=%s, path=%s", config.id.c_str(),
@@ -3746,7 +3815,7 @@ void BundledFolderManager::SyncFolderToStore(const std::string &folder_path,
   // before descending so recursive lazy synchronization never nests BEGIN.
   if (!store->BeginTransaction()) {
     VXCORE_LOG_WARN("SyncFolderToStore: Failed to begin cache transaction");
-    return;
+    return false;
   }
   struct CacheTransaction {
     MetadataStore *store;
@@ -3759,9 +3828,10 @@ void BundledFolderManager::SyncFolderToStore(const std::string &folder_path,
   // Reuse db_folder from staleness check (folder exists if db_folder has value)
   if (db_folder.has_value()) {
     // Update existing folder
-    if (!store->UpdateFolder(config.id, config.name, config.modified_utc, config.metadata.dump())) {
+    if (!store->UpdateFolder(config.id, config.name, config.modified_utc, config.metadata.dump(),
+                             true)) {
       VXCORE_LOG_WARN("SyncFolderToStore: Failed to update folder: id=%s", config.id.c_str());
-      return;  // Skip processing its children
+      return false;
     }
   } else {
     // Create new folder
@@ -3769,13 +3839,13 @@ void BundledFolderManager::SyncFolderToStore(const std::string &folder_path,
     if (!store->CreateFolder(folder_record)) {
       VXCORE_LOG_WARN("SyncFolderToStore: Failed to create folder in store: id=%s",
                       config.id.c_str());
-      return;  // Can't proceed without folder
+      return false;
     }
   }
 
   // Stop on the first failed statement: SQLite may already have rolled back
   // after an IO error, so subsequent writes must not escape into autocommit.
-  if (!SyncFilesToStore(store, config.id, config.files)) return;
+  if (!SyncFilesToStore(store, config.id, config.files)) return false;
   if (force_sync) {
     // Reconcile orphaned child folders (present in store but removed from vx.json).
     std::unordered_set<std::string> config_folder_names(config.folders.begin(),
@@ -3785,16 +3855,17 @@ void BundledFolderManager::SyncFolderToStore(const std::string &folder_path,
         if (!store->DeleteFolder(store_folder.id)) {
           VXCORE_LOG_WARN("SyncFolderToStore: Failed to delete orphaned folder: id=%s",
                           store_folder.id.c_str());
-          return;
+          return false;
         }
       }
     }
   }
   if (!store->CommitTransaction()) {
     VXCORE_LOG_WARN("SyncFolderToStore: Failed to commit cache transaction");
-    return;
+    return false;
   }
   transaction.committed = true;
+  if (!recursive) return true;
 
   // Recursively sync subfolders
   // GetFolderConfig performs each child's lazy publication after this folder's
@@ -3812,6 +3883,7 @@ void BundledFolderManager::SyncFolderToStore(const std::string &folder_path,
   }
   VXCORE_LOG_DEBUG("SyncFolderToStore: Completed sync for folder: id=%s, path=%s",
                    config.id.c_str(), folder_path.c_str());
+  return true;
 }
 
 std::string BundledFolderManager::GetRecycleBinPath() const {
@@ -6846,11 +6918,13 @@ VxCoreError BundledFolderManager::CompleteEncryptionTransaction(const fs::path &
     if (!store->BeginTransaction()) {
       return recovery;
     }
+    auto parent_record = ToStoreFolderRecord(config, parent_id);
+    parent_record.modified_utc = -1;  // Conversion publishes only this note.
     const bool folder_stored =
-        store->GetFolder(config.id).has_value()
+        store->GetFolder(config.id)
             ? store->UpdateFolder(config.id, config.name, config.modified_utc,
-                                  config.metadata.dump())
-            : store->CreateFolder(ToStoreFolderRecord(config, parent_id));
+                                  parent_record.metadata)
+            : store->InsertFolder(parent_record) == VXCORE_OK;
     const bool stored = store->GetFile(file_id).has_value()
                             ? store->UpdateFile(file_id, record->name, record->modified_utc,
                                                 record->metadata.dump())
@@ -7437,7 +7511,7 @@ VxCoreError BundledFolderManager::CompleteProtectedRelocation(const fs::path &di
     for (const auto &af : affected) {
       if (!ensure_folder(af.rel_path, &af.config)) return failed;
       if (!store->UpdateFolder(af.config.id, af.config.name, af.config.modified_utc,
-                               af.config.metadata.dump())) {
+                               af.config.metadata.dump(), true)) {
         return failed;
       }
       const std::unordered_set<std::string> keep_folders(af.config.folders.begin(),

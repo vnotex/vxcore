@@ -72,7 +72,8 @@ class SearchManager {
   std::vector<SearchFileInfo> FetchFilesToSearch(
       const SearchScope &scope, const std::string &input_files_json, bool include_folders,
       size_t *encrypted_skipped = nullptr, bool lightweight_listing = false,
-      const std::unordered_set<std::string> *encrypted_marked_paths = nullptr);
+      const std::unordered_set<std::string> *encrypted_marked_paths = nullptr,
+      bool tag_search = false);
   void FilterDefaultContentFileTypes(std::vector<SearchFileInfo> &files,
                                      const SearchScope &scope) const;
 

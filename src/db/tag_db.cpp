@@ -5,6 +5,38 @@
 namespace vxcore {
 namespace db {
 
+namespace {
+
+TagRecord ReadTag(sqlite3_stmt *stmt) {
+  TagRecord tag;
+  tag.id = sqlite3_column_int64(stmt, 0);
+  tag.name = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 1));
+  tag.parent_id = sqlite3_column_type(stmt, 2) == SQLITE_NULL ? -1 : sqlite3_column_int64(stmt, 2);
+  const auto *metadata = sqlite3_column_text(stmt, 3);
+  if (metadata) tag.metadata = reinterpret_cast<const char *>(metadata);
+  tag.is_explicit = sqlite3_column_int(stmt, 4) != 0;
+  return tag;
+}
+
+}  // namespace
+
+TagSavepoint::TagSavepoint(sqlite3 *db) : db_(db) {
+  if (sqlite3_exec(db_, "SAVEPOINT tag_changes", nullptr, nullptr, nullptr) != SQLITE_OK)
+    db_ = nullptr;
+}
+
+TagSavepoint::~TagSavepoint() {
+  if (db_)
+    sqlite3_exec(db_, "ROLLBACK TO tag_changes; RELEASE tag_changes", nullptr, nullptr, nullptr);
+}
+
+bool TagSavepoint::Commit() {
+  if (sqlite3_exec(db_, "RELEASE tag_changes", nullptr, nullptr, nullptr) != SQLITE_OK)
+    return false;
+  db_ = nullptr;
+  return true;
+}
+
 TagDb::TagDb(sqlite3* db) : db_(db) {}
 
 std::string TagDb::GetLastError() const {
@@ -167,7 +199,8 @@ int64_t TagDb::CreateOrUpdateTag(const std::string& tag_name, int64_t parent_id,
   auto existing = GetTag(tag_name);
   if (existing) {
     // Update existing tag
-    const char* update_sql = "UPDATE tags SET parent_id = ?, metadata = ? WHERE id = ?;";
+    const char *update_sql =
+        "UPDATE tags SET parent_id = ?, metadata = ?, is_explicit = 1 WHERE id = ?;";
     sqlite3_stmt* stmt = nullptr;
     int rc = sqlite3_prepare_v2(db_, update_sql, -1, &stmt, nullptr);
     if (rc != SQLITE_OK) {
@@ -226,7 +259,7 @@ int64_t TagDb::GetOrCreateTag(const std::string& tag_name) {
 }
 
 std::optional<TagRecord> TagDb::GetTag(const std::string& tag_name) {
-  const char* sql = "SELECT id, name, parent_id, metadata FROM tags WHERE name = ?;";
+  const char *sql = "SELECT id, name, parent_id, metadata, is_explicit FROM tags WHERE name = ?;";
   sqlite3_stmt* stmt = nullptr;
   int rc = sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);
   if (rc != SQLITE_OK) {
@@ -241,20 +274,14 @@ std::optional<TagRecord> TagDb::GetTag(const std::string& tag_name) {
     return std::nullopt;
   }
 
-  TagRecord tag;
-  tag.id = sqlite3_column_int64(stmt, 0);
-  tag.name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-  tag.parent_id = sqlite3_column_type(stmt, 2) == SQLITE_NULL ? -1 : sqlite3_column_int64(stmt, 2);
-  tag.metadata = sqlite3_column_type(stmt, 3) == SQLITE_NULL
-                     ? ""
-                     : reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+  auto tag = ReadTag(stmt);
 
   sqlite3_finalize(stmt);
   return tag;
 }
 
 std::optional<TagRecord> TagDb::GetTagById(int64_t tag_id) {
-  const char* sql = "SELECT id, name, parent_id, metadata FROM tags WHERE id = ?;";
+  const char *sql = "SELECT id, name, parent_id, metadata, is_explicit FROM tags WHERE id = ?;";
   sqlite3_stmt* stmt = nullptr;
   int rc = sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);
   if (rc != SQLITE_OK) {
@@ -269,37 +296,68 @@ std::optional<TagRecord> TagDb::GetTagById(int64_t tag_id) {
     return std::nullopt;
   }
 
-  TagRecord tag;
-  tag.id = sqlite3_column_int64(stmt, 0);
-  tag.name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-  tag.parent_id = sqlite3_column_type(stmt, 2) == SQLITE_NULL ? -1 : sqlite3_column_int64(stmt, 2);
-  tag.metadata = sqlite3_column_type(stmt, 3) == SQLITE_NULL
-                     ? ""
-                     : reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
+  auto tag = ReadTag(stmt);
 
   sqlite3_finalize(stmt);
   return tag;
 }
 
-bool TagDb::DeleteTag(int64_t tag_id) {
-  // Foreign key cascade will handle deletion of children and file associations
-  const char* sql = "DELETE FROM tags WHERE id = ?;";
+bool TagDb::DeleteTag(int64_t tag_id, bool keep_assignments) {
+  TagSavepoint changes(db_);
+  if (!changes.IsOpen()) return false;
 
-  sqlite3_stmt* stmt = nullptr;
-  int rc = sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);
-  if (rc != SQLITE_OK) {
-    return false;
+  // Detach the entire subtree before deleting any row: ON DELETE CASCADE must not
+  // take a discovered child with its parent. SQLite completes all changes before
+  // yielding the first RETURNING row, including when the parent itself survives.
+  const char *demote = R"(
+    WITH RECURSIVE subtree(id) AS (
+      SELECT id FROM tags WHERE id = ?
+      UNION SELECT t.id FROM tags t JOIN subtree s ON t.parent_id = s.id
+    )
+    UPDATE tags SET is_explicit = 0, parent_id = NULL, metadata = NULL
+    WHERE id IN (SELECT id FROM subtree) RETURNING id
+  )";
+  sqlite3_stmt *subtree = nullptr;
+  sqlite3_stmt *prune = nullptr;
+  sqlite3_stmt *remove = nullptr;
+  sqlite3_stmt *unassign = nullptr;
+  const auto prepare = [this](sqlite3_stmt *&stmt, const char *sql) {
+    return sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK;
+  };
+  bool ok = prepare(subtree, demote) && sqlite3_bind_int64(subtree, 1, tag_id) == SQLITE_OK &&
+            prepare(prune,
+                    "DELETE FROM tags WHERE id = ?1 AND NOT EXISTS "
+                    "(SELECT 1 FROM file_tags WHERE tag_id = ?1 AND (?2 OR sources != 1))") &&
+            sqlite3_bind_int(prune, 2, keep_assignments) == SQLITE_OK;
+  if (ok && !keep_assignments) {
+    ok = prepare(remove, "DELETE FROM file_tags WHERE tag_id = ? AND sources = 1") &&
+         prepare(unassign,
+                 "UPDATE file_tags SET sources = sources & ~1 "
+                 "WHERE tag_id = ? AND (sources & 1) != 0");
   }
-
-  sqlite3_bind_int64(stmt, 1, tag_id);
-  rc = sqlite3_step(stmt);
-  sqlite3_finalize(stmt);
-
-  return rc == SQLITE_DONE;
+  int rc = SQLITE_ERROR;
+  while (ok && (rc = sqlite3_step(subtree)) == SQLITE_ROW) {
+    const auto id = sqlite3_column_int64(subtree, 0);
+    const auto apply = [id](sqlite3_stmt *stmt) {
+      sqlite3_reset(stmt);
+      return sqlite3_bind_int64(stmt, 1, id) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_DONE;
+    };
+    ok = apply(prune) &&
+         (keep_assignments || sqlite3_changes(db_) != 0 || (apply(remove) && apply(unassign)));
+  }
+  sqlite3_finalize(subtree);
+  sqlite3_finalize(prune);
+  sqlite3_finalize(remove);
+  sqlite3_finalize(unassign);
+  return ok && rc == SQLITE_DONE && changes.Commit();
 }
 
 std::vector<TagRecord> TagDb::ListAllTags() {
-  const char* sql = "SELECT id, name, parent_id, metadata FROM tags ORDER BY name;";
+  // Undefined legacy assignments remain file metadata, not Markdown discoveries.
+  const char *sql =
+      "SELECT id, name, parent_id, metadata, is_explicit FROM tags "
+      "WHERE is_explicit OR EXISTS (SELECT 1 FROM file_tags WHERE tag_id = tags.id "
+      "AND (sources & 6) != 0) ORDER BY name;";
 
   sqlite3_stmt* stmt = nullptr;
   int rc = sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);
@@ -309,15 +367,7 @@ std::vector<TagRecord> TagDb::ListAllTags() {
 
   std::vector<TagRecord> tags;
   while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-    TagRecord tag;
-    tag.id = sqlite3_column_int64(stmt, 0);
-    tag.name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-    tag.parent_id =
-        sqlite3_column_type(stmt, 2) == SQLITE_NULL ? -1 : sqlite3_column_int64(stmt, 2);
-    tag.metadata = sqlite3_column_type(stmt, 3) == SQLITE_NULL
-                       ? ""
-                       : reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
-    tags.push_back(tag);
+    tags.push_back(ReadTag(stmt));
   }
 
   sqlite3_finalize(stmt);
@@ -328,11 +378,11 @@ std::vector<TagRecord> TagDb::ListChildTags(int64_t parent_id) {
   const char* sql;
   if (parent_id == -1) {
     sql =
-        "SELECT id, name, parent_id, metadata FROM tags "
+        "SELECT id, name, parent_id, metadata, is_explicit FROM tags "
         "WHERE parent_id IS NULL ORDER BY name;";
   } else {
     sql =
-        "SELECT id, name, parent_id, metadata FROM tags "
+        "SELECT id, name, parent_id, metadata, is_explicit FROM tags "
         "WHERE parent_id = ? ORDER BY name;";
   }
 
@@ -348,15 +398,7 @@ std::vector<TagRecord> TagDb::ListChildTags(int64_t parent_id) {
 
   std::vector<TagRecord> tags;
   while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-    TagRecord tag;
-    tag.id = sqlite3_column_int64(stmt, 0);
-    tag.name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
-    tag.parent_id =
-        sqlite3_column_type(stmt, 2) == SQLITE_NULL ? -1 : sqlite3_column_int64(stmt, 2);
-    tag.metadata = sqlite3_column_type(stmt, 3) == SQLITE_NULL
-                       ? ""
-                       : reinterpret_cast<const char*>(sqlite3_column_text(stmt, 3));
-    tags.push_back(tag);
+    tags.push_back(ReadTag(stmt));
   }
 
   sqlite3_finalize(stmt);

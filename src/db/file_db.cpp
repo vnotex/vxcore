@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <nlohmann/json.hpp>
+#include <string_view>
 #include <utility>
 
 #include "core/folder.h"
@@ -32,6 +33,79 @@ std::vector<std::string> SplitPath(const std::string &path) {
     components.push_back(path.substr(start));
   }
   return components;
+}
+
+constexpr int kMetadata = 1;
+constexpr int kInline = 2;
+constexpr int kFrontMatter = 4;
+constexpr int kMarkdown = kInline | kFrontMatter;
+
+bool IsProtected(const char *name, const char *metadata) {
+  auto json = !metadata || !*metadata || std::string_view(metadata) == "{}"
+                  ? nlohmann::json::object()
+                  : nlohmann::json::parse(metadata, nullptr, false);
+  return !NoteLinks::IsOrdinarySource({"", "", name, false, std::move(json)});
+}
+
+const char *ColumnText(sqlite3_stmt *stmt, int column) {
+  return reinterpret_cast<const char *>(sqlite3_column_text(stmt, column));
+}
+
+std::optional<int64_t> ReadMtime(sqlite3_stmt *stmt, int column) {
+  if (sqlite3_column_type(stmt, column) == SQLITE_NULL) return std::nullopt;
+  return sqlite3_column_int64(stmt, column);
+}
+
+// Delete exhausted memberships first: an intermediate zero mask is never valid.
+bool ClearTagSources(sqlite3 *db, int64_t file_id, int mask, const char *name = nullptr) {
+  const char *statements[] = {
+      "DELETE FROM file_tags WHERE file_id = ?1 AND (sources & ~?2) = 0 "
+      "AND (?3 IS NULL OR tag_id = (SELECT id FROM tags WHERE name = ?3))",
+      "UPDATE file_tags SET sources = sources & ~?2 WHERE file_id = ?1 AND (sources & ?2) != 0 "
+      "AND (?3 IS NULL OR tag_id = (SELECT id FROM tags WHERE name = ?3))"};
+  for (const char *sql : statements) {
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+    const bool ok = sqlite3_bind_int64(stmt, 1, file_id) == SQLITE_OK &&
+                    sqlite3_bind_int(stmt, 2, mask) == SQLITE_OK &&
+                    sqlite3_bind_text(stmt, 3, name, -1, SQLITE_STATIC) == SQLITE_OK &&
+                    sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+    if (!ok) return false;
+  }
+  return true;
+}
+
+// A file assignment is not a notebook definition. Legacy metadata can refer to
+// an undefined name, which must survive definition reconciliation on rebuild.
+bool AddTagSource(sqlite3 *db, int64_t file_id, int source, const std::string *names,
+                  size_t count) {
+  if (!count) return true;
+  sqlite3_stmt *tag = nullptr;
+  sqlite3_stmt *link = nullptr;
+  bool ok = sqlite3_prepare_v2(db,
+                               "INSERT INTO tags(name, is_explicit) SELECT ?1, 0 "
+                               "WHERE NOT EXISTS (SELECT 1 FROM tags WHERE name = ?1)",
+                               -1, &tag, nullptr) == SQLITE_OK &&
+            sqlite3_prepare_v2(
+                db,
+                "INSERT INTO file_tags(file_id, tag_id, sources) VALUES(?1, "
+                "(SELECT id FROM tags WHERE name = ?2), ?3) "
+                "ON CONFLICT(file_id,tag_id) DO UPDATE SET sources = sources | excluded.sources",
+                -1, &link, nullptr) == SQLITE_OK &&
+            sqlite3_bind_int64(link, 1, file_id) == SQLITE_OK &&
+            sqlite3_bind_int(link, 3, source) == SQLITE_OK;
+  for (size_t i = 0; ok && i < count; ++i) {
+    sqlite3_reset(tag);
+    sqlite3_reset(link);
+    ok = sqlite3_bind_text(tag, 1, names[i].c_str(), -1, SQLITE_STATIC) == SQLITE_OK &&
+         sqlite3_step(tag) == SQLITE_DONE &&
+         sqlite3_bind_text(link, 2, names[i].c_str(), -1, SQLITE_STATIC) == SQLITE_OK &&
+         sqlite3_step(link) == SQLITE_DONE;
+  }
+  sqlite3_finalize(tag);
+  sqlite3_finalize(link);
+  return ok;
 }
 
 }  // namespace
@@ -466,7 +540,8 @@ bool FileDb::MoveFolder(int64_t folder_id, int64_t new_parent_id) {
 }
 
 bool FileDb::MoveFile(int64_t file_id, int64_t new_folder_id) {
-  const char *sql = "UPDATE files SET folder_id = ?, modified_utc = ? WHERE id = ?;";
+  const char *sql =
+      "UPDATE files SET folder_id = ?, modified_utc = ?, tag_mtime = NULL WHERE id = ?;";
 
   sqlite3_stmt *stmt = nullptr;
   int rc = sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);
@@ -726,7 +801,9 @@ std::optional<DbFileRecord> FileDb::GetFileByName(int64_t folder_id, const std::
 
 bool FileDb::UpdateFile(int64_t file_id, const std::string &name, int64_t modified_utc,
                         const std::vector<std::string> &tags) {
-  const char *sql = "UPDATE files SET name = ?, modified_utc = ? WHERE id = ?;";
+  TagSavepoint changes(db_);
+  if (!changes.IsOpen()) return false;
+  const char *sql = "UPDATE files SET name = ?, modified_utc = ?, tag_mtime = NULL WHERE id = ?;";
 
   sqlite3_stmt *stmt = nullptr;
   int rc = sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);
@@ -745,8 +822,8 @@ bool FileDb::UpdateFile(int64_t file_id, const std::string &name, int64_t modifi
     return false;
   }
 
-  // Update tags
-  return SetFileTags(file_id, tags);
+  return (!IsProtected(name.c_str(), nullptr) || ClearTagSources(db_, file_id, kMarkdown)) &&
+         SetFileTags(file_id, tags) && changes.Commit();
 }
 
 bool FileDb::DeleteFile(int64_t file_id) {
@@ -801,9 +878,12 @@ std::vector<DbFileRecord> FileDb::ListFiles(int64_t folder_id) {
 
 bool FileDb::UpdateFileMetadata(int64_t file_id, const std::string &name, int64_t modified_utc,
                                 const std::string &metadata) {
+  TagSavepoint changes(db_);
+  if (!changes.IsOpen()) return false;
   sqlite3_stmt *statement = nullptr;
-  if (sqlite3_prepare_v2(db_, "UPDATE files SET name=?,modified_utc=?,metadata=? WHERE id=?", -1,
-                         &statement, nullptr) != SQLITE_OK)
+  if (sqlite3_prepare_v2(
+          db_, "UPDATE files SET name=?,modified_utc=?,metadata=?,tag_mtime=NULL WHERE id=?", -1,
+          &statement, nullptr) != SQLITE_OK)
     return false;
   const bool ok =
       sqlite3_bind_text(statement, 1, name.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
@@ -812,7 +892,10 @@ bool FileDb::UpdateFileMetadata(int64_t file_id, const std::string &name, int64_
       sqlite3_bind_int64(statement, 4, file_id) == SQLITE_OK &&
       sqlite3_step(statement) == SQLITE_DONE;
   sqlite3_finalize(statement);
-  return ok;
+  return ok &&
+         (!IsProtected(name.c_str(), metadata.c_str()) ||
+          ClearTagSources(db_, file_id, kMarkdown)) &&
+         changes.Commit();
 }
 
 bool FileDb::ReplaceNoteLinks(const std::string &source_id, const std::string &name,
@@ -927,79 +1010,127 @@ bool FileDb::ReadNoteLinksByTarget(const std::string &target_id, std::vector<Sto
 // --- File-Tag Relationship Operations ---
 
 bool FileDb::AddTagToFile(int64_t file_id, const std::string &tag_name) {
-  TagDb tag_db(db_);
-  int64_t tag_id = tag_db.GetOrCreateTag(tag_name);
-  if (tag_id == -1) {
-    return false;
-  }
+  TagSavepoint changes(db_);
+  return changes.IsOpen() && AddTagSource(db_, file_id, kMetadata, &tag_name, 1) &&
+         changes.Commit();
+}
 
-  const char *sql = "INSERT OR IGNORE INTO file_tags (file_id, tag_id) VALUES (?, ?);";
-  sqlite3_stmt *stmt = nullptr;
-  int rc = sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);
-  if (rc != SQLITE_OK) {
-    return false;
-  }
-
-  sqlite3_bind_int64(stmt, 1, file_id);
-  sqlite3_bind_int64(stmt, 2, tag_id);
-
-  rc = sqlite3_step(stmt);
-  sqlite3_finalize(stmt);
-
-  return rc == SQLITE_DONE;
+bool FileDb::RemoveTagFromFile(int64_t file_id, const std::string &tag_name) {
+  TagSavepoint changes(db_);
+  return changes.IsOpen() && ClearTagSources(db_, file_id, kMetadata, tag_name.c_str()) &&
+         changes.Commit();
 }
 
 bool FileDb::SetFileTags(int64_t file_id, const std::vector<std::string> &tags) {
-  // Delete existing tags
-  const char *delete_sql = "DELETE FROM file_tags WHERE file_id = ?;";
+  TagSavepoint changes(db_);
+  return changes.IsOpen() && ClearTagSources(db_, file_id, kMetadata) &&
+         AddTagSource(db_, file_id, kMetadata, tags.data(), tags.size()) && changes.Commit();
+}
+
+bool FileDb::SetMarkdownTags(const std::string &uuid, const std::vector<std::string> &inline_tags,
+                             const std::vector<std::string> &front_matter, int64_t mtime) {
+  TagSavepoint changes(db_);
+  if (!changes.IsOpen()) return false;
   sqlite3_stmt *stmt = nullptr;
-  int rc = sqlite3_prepare_v2(db_, delete_sql, -1, &stmt, nullptr);
-  if (rc != SQLITE_OK) {
+  if (sqlite3_prepare_v2(
+          db_, "UPDATE files SET tag_mtime = ? WHERE uuid = ? RETURNING id, name, metadata", -1,
+          &stmt, nullptr) != SQLITE_OK)
     return false;
-  }
-
-  sqlite3_bind_int64(stmt, 1, file_id);
-  rc = sqlite3_step(stmt);
+  const bool found = sqlite3_bind_int64(stmt, 1, mtime) == SQLITE_OK &&
+                     sqlite3_bind_text(stmt, 2, uuid.c_str(), -1, SQLITE_STATIC) == SQLITE_OK &&
+                     sqlite3_step(stmt) == SQLITE_ROW;
+  const auto id = found ? sqlite3_column_int64(stmt, 0) : -1;
+  // A file may have been converted since the indexer read the candidate page.
+  const bool ok = found &&
+                  ((inline_tags.empty() && front_matter.empty()) ||
+                   !IsProtected(ColumnText(stmt, 1), ColumnText(stmt, 2))) &&
+                  sqlite3_step(stmt) == SQLITE_DONE;
   sqlite3_finalize(stmt);
+  return ok && ClearTagSources(db_, id, kMarkdown) &&
+         AddTagSource(db_, id, kInline, inline_tags.data(), inline_tags.size()) &&
+         AddTagSource(db_, id, kFrontMatter, front_matter.data(), front_matter.size()) &&
+         changes.Commit();
+}
 
-  if (rc != SQLITE_DONE) {
+bool FileDb::InvalidateMarkdownTags(const std::string &uuid) {
+  sqlite3_stmt *stmt = nullptr;
+  if (sqlite3_prepare_v2(
+          db_, "UPDATE files SET tag_mtime = NULL WHERE uuid = ? AND tag_mtime IS NOT NULL", -1,
+          &stmt, nullptr) != SQLITE_OK)
     return false;
+  const bool ok = sqlite3_bind_text(stmt, 1, uuid.c_str(), -1, SQLITE_STATIC) == SQLITE_OK &&
+                  sqlite3_step(stmt) == SQLITE_DONE;
+  sqlite3_finalize(stmt);
+  return ok;
+}
+
+bool FileDb::ReadTagFiles(bool pending_only, int64_t after_row, size_t limit,
+                          std::vector<StoreTagFile> &out) {
+  out.clear();
+  // Walk ancestors only for the selected files. A warm pending lookup visits
+  // neither the folder tree nor files outside the partial index.
+  std::string sql = R"(
+    SELECT f.id, f.uuid, f.tag_mtime, f.name, f.metadata, (
+      WITH RECURSIVE paths(folder_id, path) AS (
+        SELECT f.folder_id, f.name
+        UNION ALL
+        SELECT d.parent_id, CASE WHEN d.parent_id IS NULL AND d.name = '.' THEN p.path
+                                  ELSE d.name || '/' || p.path END
+        FROM paths p JOIN folders d ON d.id = p.folder_id
+      ) SELECT path FROM paths WHERE folder_id IS NULL
+    ) FROM files f
+  )";
+  sql += pending_only ? " INDEXED BY idx_files_pending_tags WHERE f.tag_mtime IS NULL AND f.id > ?"
+                      : " WHERE f.id > ?";
+  sql += " ORDER BY f.id LIMIT ?";
+  sqlite3_stmt *stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
+  const bool bound = sqlite3_bind_int64(stmt, 1, after_row) == SQLITE_OK &&
+                     sqlite3_bind_int64(stmt, 2, static_cast<int64_t>(limit)) == SQLITE_OK;
+  int rc = SQLITE_ERROR;
+  while (bound && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    const auto *path = ColumnText(stmt, 5);
+    if (!path) break;
+    out.push_back({ColumnText(stmt, 1), path, IsProtected(ColumnText(stmt, 3), ColumnText(stmt, 4)),
+                   ReadMtime(stmt, 2), sqlite3_column_int64(stmt, 0)});
   }
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_DONE) out.clear();
+  return rc == SQLITE_DONE;
+}
 
-  // Insert new tags
-  const char *insert_sql = "INSERT INTO file_tags (file_id, tag_id) VALUES (?, ?);";
-  TagDb tag_db(db_);
-
-  for (const auto &tag_name : tags) {
-    int64_t tag_id = tag_db.GetOrCreateTag(tag_name);
-    if (tag_id == -1) {
-      return false;
+bool FileDb::ReadMarkdownTags(std::unordered_map<std::string, StoreMarkdownTags> &out) {
+  out.clear();
+  const char *sql =
+      "SELECT f.id, f.uuid, f.tag_mtime, f.name, f.metadata, t.name FROM files f "
+      "LEFT JOIN file_tags ft ON ft.file_id = f.id AND (ft.sources & 6) != 0 "
+      "LEFT JOIN tags t ON t.id = ft.tag_id ORDER BY f.id, t.name";
+  sqlite3_stmt *stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
+  StoreMarkdownTags *current = nullptr;
+  int64_t last_id = -1;
+  int rc;
+  while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    const auto id = sqlite3_column_int64(stmt, 0);
+    if (!current || last_id != id) {
+      last_id = id;
+      current = &out[ColumnText(stmt, 1)];
+      current->mtime = ReadMtime(stmt, 2);
+      current->encrypted = IsProtected(ColumnText(stmt, 3), ColumnText(stmt, 4));
     }
-
-    rc = sqlite3_prepare_v2(db_, insert_sql, -1, &stmt, nullptr);
-    if (rc != SQLITE_OK) {
-      return false;
-    }
-
-    sqlite3_bind_int64(stmt, 1, file_id);
-    sqlite3_bind_int64(stmt, 2, tag_id);
-
-    rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    if (rc != SQLITE_DONE) {
-      return false;
-    }
+    const auto *name = ColumnText(stmt, 5);
+    if (name && !current->encrypted) current->tags.emplace_back(name);
   }
-
-  return true;
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_DONE) out.clear();
+  return rc == SQLITE_DONE;
 }
 
 std::vector<std::string> FileDb::GetFileTags(int64_t file_id) {
   const char *sql =
       "SELECT t.name FROM tags t "
       "JOIN file_tags ft ON t.id = ft.tag_id "
-      "WHERE ft.file_id = ? ORDER BY t.name;";
+      "WHERE ft.file_id = ? AND (ft.sources & 1) != 0 ORDER BY t.name;";
 
   sqlite3_stmt *stmt = nullptr;
   int rc = sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr);

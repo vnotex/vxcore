@@ -108,6 +108,15 @@ class BundledFolderManager : public FolderManager {
   VxCoreError ListFolderContents(const std::string &folder_path, bool include_folders_info,
                                  FolderContents &out_contents) override;
 
+  VxCoreError ListFolderContentsForSearch(const std::string &folder_path, bool include_folders_info,
+                                          bool populate_timestamps, FolderContents &out_contents,
+                                          const std::function<bool()> &is_cancelled) override;
+  VxCoreError GetFileRecordForSearch(const std::string &file_path, bool populate_timestamps,
+                                     FileRecord &out_record) override;
+  // Owner-only: publish one folder, leaving its children for the next index step.
+  VxCoreError PrepareTagFolder(const std::string &path, const std::string &parent_id,
+                               std::unique_ptr<FolderConfig> &config);
+
   VxCoreError SetChildrenOrder(const std::string &folder_path,
                                const std::string &ordered_json) override;
 
@@ -256,8 +265,9 @@ class BundledFolderManager : public FolderManager {
 
   // Sync a single folder's data to MetadataStore after loading from vx.json
   // This is the lazy sync implementation - called when a folder is accessed
-  void SyncFolderToStore(const std::string &folder_path, const FolderConfig &config,
-                         const std::string &parent_folder_id, bool force_sync = false);
+  bool SyncFolderToStore(const std::string &folder_path, const FolderConfig &config,
+                         const std::string &parent_folder_id, bool force_sync = false,
+                         bool recursive = true);
 
   // Get the parent folder's ID (UUID) for a given folder path
   std::string GetParentFolderId(const std::string &folder_path);

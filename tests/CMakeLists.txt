@@ -404,7 +404,7 @@ add_executable(test_content_processor test_content_processor.cpp
     ${CMAKE_SOURCE_DIR}/src/core/content_processor/markdown_handler.cpp
     ${CMAKE_SOURCE_DIR}/src/core/content_processor/content_processor.cpp
     ${CMAKE_SOURCE_DIR}/src/utils/file_utils.cpp)
-target_link_libraries(test_content_processor PRIVATE vxcore cmark)
+target_link_libraries(test_content_processor PRIVATE vxcore cmark yaml)
 target_include_directories(test_content_processor PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party)
 if(MSVC)
     target_compile_definitions(test_content_processor PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -568,7 +568,7 @@ add_executable(test_folder_manager test_folder_manager.cpp
     ${CMAKE_SOURCE_DIR}/src/core/content_processor/content_processor.cpp
     ${CMAKE_SOURCE_DIR}/src/core/content_processor/markdown_handler.cpp)
 target_include_directories(test_folder_manager PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party)
-target_link_libraries(test_folder_manager PRIVATE sqlite3 nlohmann_json cmark sodium libgit2package
+target_link_libraries(test_folder_manager PRIVATE sqlite3 nlohmann_json cmark yaml sodium libgit2package
     vxcore_webdav_curl pugixml::pugixml)
 if(WIN32)
     target_link_libraries(test_folder_manager PRIVATE shell32 ole32)

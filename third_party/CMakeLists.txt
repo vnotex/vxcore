@@ -115,6 +115,30 @@ endfunction()
 
 vxcore_add_sodium()
 
+function(vxcore_add_libyaml)
+  include(FetchContent)
+  set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+  if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+  endif()
+  set(BUILD_SHARED_LIBS OFF)
+  set(BUILD_TESTING OFF)
+  # Add manually with EXCLUDE_FROM_ALL: libyaml installs its SDK unconditionally.
+  FetchContent_Declare(vxcore_libyaml
+    URL https://github.com/yaml/libyaml/archive/refs/tags/0.2.7.tar.gz
+    URL_HASH SHA256=7f76964485c67dc4e1537fdfd4ad5c8772bcef501c5451b617e43f831034994e
+    SOURCE_SUBDIR no_auto_add
+  )
+  FetchContent_MakeAvailable(vxcore_libyaml)
+  add_subdirectory("${vxcore_libyaml_SOURCE_DIR}" "${vxcore_libyaml_BINARY_DIR}" EXCLUDE_FROM_ALL)
+  set_target_properties(yaml PROPERTIES
+    MSVC_RUNTIME_LIBRARY "${CMAKE_MSVC_RUNTIME_LIBRARY}"
+    VXCORE_LICENSE_FILE "${vxcore_libyaml_SOURCE_DIR}/License"
+  )
+endfunction()
+
+vxcore_add_libyaml()
+
 
 # Keep WebDAV dependency options local, just like the sodium adapter above.
 function(vxcore_add_webdav_dependencies)

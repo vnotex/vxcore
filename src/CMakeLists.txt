@@ -129,7 +129,7 @@ target_include_directories(vxcore
         ${PROJECT_SOURCE_DIR}/src
 )
 
-target_link_libraries(vxcore PRIVATE nlohmann_json sqlite3 cmark Threads::Threads libgit2package sodium)
+target_link_libraries(vxcore PRIVATE nlohmann_json sqlite3 cmark yaml Threads::Threads libgit2package sodium)
 target_link_libraries(vxcore PRIVATE vxcore_webdav_curl pugixml::pugixml)
 if(NOT WIN32)
     target_link_libraries(vxcore PRIVATE Iconv::Iconv)

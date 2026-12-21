@@ -389,7 +389,9 @@ VxCoreError BundledNotebook::PersistConfig(const NotebookConfig &config,
       }
     }
     // Preserve unrelated persisted fields, including fields from newer consumers.
-    persisted.update(candidate.ToJson());
+    const auto fields = candidate.ToJson();
+    const bool tags_changed = metadata_store_ && persisted[kJsonKeyTags] != fields.at(kJsonKeyTags);
+    persisted.update(fields);
     auto serialized = persisted.dump(2);
 #ifdef _WIN32
     // Preserve the previous text-mode stream's formatting newlines on Windows.
@@ -406,6 +408,10 @@ VxCoreError BundledNotebook::PersistConfig(const NotebookConfig &config,
     const auto error = WriteFileAtomic(PathFromUtf8(GetConfigPath()), serialized);
     if (error != VXCORE_OK) return error;
     config_ = std::move(candidate);
+    // Two edits can share a millisecond. Compare the actual definitions, not just the stamp.
+    if (tags_changed && SyncTagsToMetadataStore(true) != VXCORE_OK) {
+      VXCORE_LOG_WARN("Tag cache refresh failed after configuration publication");
+    }
 
     // Nullptr guard: event_manager_ is inherited from Notebook (T2). It is
     // nullptr during BundledNotebook::Create's InitOnCreation pass (before
@@ -437,9 +443,7 @@ VxCoreError BundledNotebook::ReloadAfterSync() {
     // Do not use UpdateConfig: refresh is not a new local mutation.
     config_ = std::move(candidate);
     folder_manager_->ClearCache();
-    auto error = RebuildCache();
-    if (error != VXCORE_OK) return error;
-    return SyncTagsToMetadataStore();
+    return RebuildCache();
   } catch (const nlohmann::json::exception &) {
     return VXCORE_ERR_JSON_PARSE;
   } catch (const std::bad_alloc &) {
@@ -455,7 +459,10 @@ VxCoreError BundledNotebook::RebuildCache() {
     VXCORE_LOG_ERROR("RebuildCache: folder_manager is not BundledFolderManager");
     return VXCORE_ERR_INVALID_STATE;
   }
-  return bundled_folder_manager->SyncMetadataStoreFromConfigs();
+  const auto error = bundled_folder_manager->SyncMetadataStoreFromConfigs();
+  if (error != VXCORE_OK) return error;
+  ResetTagIndex();
+  return SyncTagsToMetadataStore(true);
 }
 
 std::string BundledNotebook::GetRecycleBinPath() const {

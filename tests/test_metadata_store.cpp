@@ -776,6 +776,134 @@ int test_metadata_store_file_tags() {
   return 0;
 }
 
+int test_markdown_tag_snapshot() {
+  SqliteMetadataStore store;
+  ASSERT_TRUE(store.Open(":memory:"));
+  ASSERT_TRUE(store.CreateFolder({"root", "", ".", 1, 1, "{}"}));
+  ASSERT_TRUE(store.CreateFolder({"folder", "root", "notes", 1, 1, "{}"}));
+  ASSERT_TRUE(store.CreateOrUpdateTag({"manual", "", "{}"}));
+  ASSERT_TRUE(store.CreateFile({"a", "root", "a.md", 1, 1, "{}", {"manual"}, {}}));
+  ASSERT_TRUE(store.CreateFile({"b", "folder", "b.md", 1, 1, "{}", {}, {}}));
+  std::vector<StoreTagFile> page;
+  ASSERT_TRUE(store.ReadTagFiles(true, 0, 1, page));
+  ASSERT_EQ(page.size(), 1);
+  ASSERT_EQ(page[0].path, "a.md");
+  ASSERT_TRUE(store.ReadTagFiles(true, page[0].row_id, 1, page));
+  ASSERT_EQ(page.size(), 1);
+  ASSERT_EQ(page[0].id, "b");
+  ASSERT_EQ(page[0].path, "notes/b.md");
+  ASSERT_FALSE(page[0].mtime.has_value());
+  constexpr int64_t stamp = -5000000001LL;
+  ASSERT_TRUE(store.SetMarkdownTags("a", {"Topic", "a/b"}, {"a/b", "topic"}, stamp));
+  ASSERT_TRUE(store.SetMarkdownTags("b", {}, {}, 0));
+  ASSERT_TRUE(store.ReadTagFiles(true, 0, 10, page));
+  ASSERT_TRUE(page.empty());
+  ASSERT_TRUE(store.ReadTagFiles(false, 0, 10, page));
+  ASSERT_EQ(page.size(), 2);
+  ASSERT_TRUE(page[0].mtime == stamp && page[1].mtime == 0);
+
+  std::unordered_map<std::string, StoreMarkdownTags> snapshot;
+  ASSERT_TRUE(store.ReadMarkdownTags(snapshot));
+  ASSERT_EQ(snapshot.size(), 2);
+  ASSERT_TRUE(snapshot.at("a").mtime == stamp);
+  ASSERT_TRUE((snapshot.at("a").tags == std::vector<std::string>{"Topic", "a/b", "topic"}));
+  ASSERT_TRUE(snapshot.at("b").mtime == 0 && snapshot.at("b").tags.empty());
+  const auto file = store.GetFile("a");
+  ASSERT_TRUE(file && file->tags == std::vector<std::string>{"manual"});
+  ASSERT_TRUE(store.GetFileTags("a") == file->tags);
+  ASSERT_FALSE(store.GetTag("a").has_value());
+  auto slash = store.GetTag("a/b");
+  ASSERT_TRUE(slash && !slash->is_explicit && slash->parent_name.empty());
+  const auto definitions = store.ListTags();
+  ASSERT_EQ(definitions.size(), 4);
+  for (const auto &tag : definitions) ASSERT_EQ(tag.is_explicit, tag.name == "manual");
+  ASSERT_TRUE(store.CreateOrUpdateTag({"a/b", "", "{}"}));
+  slash = store.GetTag("a/b");
+  ASSERT_TRUE(slash && slash->is_explicit);
+  ASSERT_EQ(store.FindFilesByTagsAnd({"manual", "a/b"}).size(), 1);
+  ASSERT_TRUE(store.SetFileTags("a", {}));
+  ASSERT_TRUE(store.GetFileTags("a").empty());
+  ASSERT_EQ(store.FindFilesByTagsOr({"a/b"}).size(), 1);
+  ASSERT_TRUE(store.SetMarkdownTags("b", {"Topic"}, {}, 2));
+  ASSERT_TRUE(store.DeleteFile("a"));
+  ASSERT_FALSE(store.GetTag("topic").has_value());
+  ASSERT_TRUE(store.GetTag("Topic").has_value());
+  ASSERT_TRUE(store.DeleteFolder("folder"));
+  ASSERT_FALSE(store.GetTag("Topic").has_value());
+  ASSERT_TRUE(store.GetTag("a/b").has_value());
+  ASSERT_TRUE(store.InvalidateMarkdownTags("a"));
+  ASSERT_TRUE(store.ReadMarkdownTags(snapshot));
+  ASSERT_TRUE(snapshot.empty());
+  return 0;
+}
+
+int test_markdown_tag_invalidation() {
+  SqliteMetadataStore store;
+  ASSERT_TRUE(store.Open(":memory:"));
+  ASSERT_TRUE(store.CreateFolder({"root", "", ".", 1, 1, "{}"}));
+  ASSERT_TRUE(store.CreateFolder({"sub", "root", "sub", 1, 1, "{}"}));
+  ASSERT_TRUE(store.CreateFile({"note", "root", "a.md", 1, 1, "{}", {}, {}}));
+  std::vector<StoreTagFile> page;
+  const auto pending = [&](const std::string &path) {
+    return store.ReadTagFiles(true, 0, 10, page) && page.size() == 1 && page[0].path == path &&
+           !page[0].mtime.has_value();
+  };
+  ASSERT_TRUE(store.SetMarkdownTags("note", {"old"}, {}, 1));
+  ASSERT_TRUE(store.InvalidateMarkdownTags("note"));
+  ASSERT_TRUE(pending("a.md"));
+  ASSERT_TRUE(store.SetMarkdownTags("note", {"old"}, {}, 1));
+  ASSERT_TRUE(store.UpdateFile("note", "a.md", 1, R"({"encrypted":false})"));
+  ASSERT_TRUE(pending("a.md"));
+  ASSERT_FALSE(page[0].encrypted);
+  ASSERT_TRUE(store.SetMarkdownTags("note", {"old"}, {}, 1));
+  ASSERT_TRUE(store.UpdateFile("note", "b.md", 1, R"({"encrypted":false})"));
+  ASSERT_TRUE(pending("b.md"));
+  ASSERT_TRUE(store.SetMarkdownTags("note", {"old"}, {}, 1));
+  ASSERT_TRUE(store.MoveFile("note", "sub"));
+  ASSERT_TRUE(pending("sub/b.md"));
+  ASSERT_TRUE(store.SetMarkdownTags("note", {"old"}, {}, 1));
+  ASSERT_TRUE(store.UpdateFolder("sub", "renamed", 2, "{}"));
+  ASSERT_TRUE(pending("renamed/b.md"));
+  ASSERT_EQ(store.FindFilesByTagsOr({"old"}).size(), 1);
+  return 0;
+}
+
+int test_markdown_tag_encryption_conversion() {
+  setup_test_db();
+  SqliteMetadataStore store;
+  ASSERT_TRUE(store.Open(test_db_path));
+  ASSERT_TRUE(store.CreateFolder({"root", "", ".", 1, 1, "{}"}));
+  ASSERT_TRUE(store.CreateFile({"note", "root", "a.md", 1, 1, "{}", {"manual"}, {}}));
+  ASSERT_TRUE(store.SetMarkdownTags("note", {"secret", "manual"}, {"private"}, 2));
+  ASSERT_TRUE(store.BeginTransaction());
+  ASSERT_TRUE(store.UpdateFile("note", "a.md", 2, R"({"encrypted":true})"));
+  ASSERT_TRUE(store.CommitTransaction());
+  // Compaction cannot remove plaintext if any live references remain.
+  ASSERT_FALSE(store.GetTag("secret").has_value());
+  ASSERT_FALSE(store.GetTag("private").has_value());
+  ASSERT_TRUE(store.GetFileTags("note") == std::vector<std::string>{"manual"});
+  std::unordered_map<std::string, StoreMarkdownTags> snapshot;
+  ASSERT_TRUE(store.ReadMarkdownTags(snapshot));
+  ASSERT_TRUE(snapshot.at("note").encrypted && snapshot.at("note").tags.empty());
+  ASSERT_TRUE(store.PurgeDeletedContent());
+  ASSERT_TRUE(store.UpdateFile("note", "a.md", 3, "{}"));
+  ASSERT_TRUE(store.ReadMarkdownTags(snapshot));
+  ASSERT_TRUE(snapshot.at("note").tags.empty());
+  ASSERT_TRUE(store.SetMarkdownTags("note", {"second"}, {}, 3));
+  ASSERT_TRUE(store.UpdateFile("note", "a.VNE", 4, "{}"));
+  ASSERT_FALSE(store.GetTag("second").has_value());
+  ASSERT_FALSE(store.SetMarkdownTags("note", {"stale"}, {}, 3));
+  std::vector<StoreTagFile> page;
+  ASSERT_TRUE(store.ReadTagFiles(true, 0, 1, page));
+  ASSERT_TRUE(page.size() == 1 && page[0].encrypted);
+  ASSERT_TRUE(store.SetMarkdownTags("note", {}, {}, 4));
+  ASSERT_TRUE(store.ReadTagFiles(true, 0, 1, page));
+  ASSERT_TRUE(page.empty());
+  store.Close();
+  cleanup_test_db();
+  return 0;
+}
+
 int test_metadata_store_find_files_by_tags() {
   std::cout << "  Running test_metadata_store_find_files_by_tags..." << std::endl;
 
@@ -1133,6 +1261,9 @@ int main() {
 
   // Tag tests
   RUN_TEST(test_metadata_store_file_tags);
+  RUN_TEST(test_markdown_tag_snapshot);
+  RUN_TEST(test_markdown_tag_invalidation);
+  RUN_TEST(test_markdown_tag_encryption_conversion);
   RUN_TEST(test_metadata_store_find_files_by_tags);
   RUN_TEST(test_metadata_store_tag_definitions);
 

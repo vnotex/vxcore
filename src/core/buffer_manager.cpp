@@ -43,6 +43,12 @@ bool IsLinkedMarkdown(const Buffer &buffer, const FileTypesConfig &types) {
   const auto *type = types.GetBySuffix(suffix);
   return type && type == types.GetByName("Markdown");
 }
+
+void InvalidateTags(const Buffer &buffer) {
+  if (auto *notebook = buffer.GetNotebook(); notebook && buffer.GetProvider()) {
+    notebook->InvalidateMarkdownTags(buffer.GetProvider()->GetFileId());
+  }
+}
 }  // namespace
 
 static std::optional<StoreFileRecord> TrySyncAndGetFile(Notebook *notebook, MetadataStore *store,
@@ -492,9 +498,10 @@ VxCoreError BufferManager::CompleteSave(const std::string &id, BufferSaveSnapsho
   if (!buffer) return VXCORE_ERR_BUFFER_NOT_FOUND;
   const auto error = buffer->CompleteSave(snapshot);
   bool installed = false, body_durable = false, metadata_durable = false;
-  if (error == VXCORE_OK &&
-      snapshot.GetStatus(installed, body_durable, metadata_durable) == VXCORE_OK && body_durable &&
-      metadata_durable) {
+  const bool durable =
+      snapshot.GetStatus(installed, body_durable, metadata_durable) == VXCORE_OK && body_durable;
+  if (durable) InvalidateTags(*buffer);
+  if (error == VXCORE_OK && durable && metadata_durable) {
     if (installed && !buffer->IsModified()) buffer->DiscardBackup();
     EmitEvent(events::kFileSaved,
               {{kJsonKeyNotebookId, buffer->GetNotebookId()}, {"path", buffer->GetFilePath()}});
@@ -539,6 +546,7 @@ VxCoreError BufferManager::SaveBuffer(const std::string &id) {
   // Emit file.saved for sync + plugin subscribers (skip external/non-notebook buffers).
   const std::string nb_id = buffer->GetNotebookId();
   if (!nb_id.empty()) {
+    InvalidateTags(*buffer);
     EmitEvent(events::kFileSaved,
               {{kJsonKeyNotebookId, nb_id}, {"path", buffer->GetFilePath()}});
   }
@@ -571,6 +579,11 @@ VxCoreError BufferManager::ReloadBuffer(const std::string &id) {
   }
   if (error != VXCORE_OK) {
     return error;
+  }
+  if (buffer->GetNotebook() && !buffer->IsEncrypted()) {
+    InvalidateTags(*buffer);
+    EmitEvent(events::kFileReloaded,
+              {{kJsonKeyNotebookId, buffer->GetNotebookId()}, {"path", buffer->GetFilePath()}});
   }
 
   return VXCORE_OK;

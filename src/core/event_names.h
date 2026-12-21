@@ -6,6 +6,7 @@ namespace events {
 
 constexpr const char *kFileCreated = "file.created";
 constexpr const char *kFileSaved = "file.saved";
+constexpr const char *kFileReloaded = "file.reloaded";
 constexpr const char *kFileDeleted = "file.deleted";
 constexpr const char *kFileMoved = "file.moved";
 constexpr const char *kFolderCreated = "folder.created";

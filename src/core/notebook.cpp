@@ -4,19 +4,27 @@
 #include <vxcore/vxcore_types.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <new>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
+#include "bundled_folder_manager.h"
+#include "content_processor/markdown_handler.h"
 #include "db/sqlite_metadata_store.h"
 #include "event_manager.h"
 #include "event_names.h"
+#include "filetype_config.h"
 #include "folder_manager.h"
 #include "metadata_store.h"
 #include "sync/sync_json_keys.h"
 #include "utils/file_utils.h"
 #include "utils/logger.h"
+#include "utils/string_utils.h"
 #include "utils/utils.h"
+#include "vxcore_config.h"
 
 namespace vxcore {
 
@@ -290,7 +298,7 @@ Notebook::Notebook(const std::string &local_data_folder, const std::string &root
                    NotebookType type)
     : local_data_folder_(local_data_folder), root_folder_(root_folder), type_(type) {}
 
-Notebook::~Notebook() = default;
+Notebook::~Notebook() { FlushTagInvalidations(); }
 
 void Notebook::EnsureId() {
   if (config_.id.empty()) {
@@ -327,7 +335,7 @@ VxCoreError Notebook::InitMetadataStore() {
   return VXCORE_OK;
 }
 
-VxCoreError Notebook::SyncTagsToMetadataStore() {
+VxCoreError Notebook::SyncTagsToMetadataStore(bool force) {
   if (!metadata_store_ || !metadata_store_->IsOpen()) {
     return VXCORE_ERR_INVALID_STATE;
   }
@@ -344,7 +352,7 @@ VxCoreError Notebook::SyncTagsToMetadataStore() {
   }
 
   // 2. Check if sync needed
-  if (config_.tags_modified_utc > 0 && config_.tags_modified_utc <= tags_synced_utc) {
+  if (!force && config_.tags_modified_utc > 0 && config_.tags_modified_utc <= tags_synced_utc) {
     VXCORE_LOG_DEBUG("Tags already synced: config=%lld, db=%lld", config_.tags_modified_utc,
                      tags_synced_utc);
     return VXCORE_OK;  // No sync needed
@@ -354,8 +362,11 @@ VxCoreError Notebook::SyncTagsToMetadataStore() {
   // an old sync timestamp proves the cache is empty. Retire legacy positive stamps
   // once, so they cannot mask older definitions subsequently restored from disk.
   const bool unversioned_empty = config_.tags_modified_utc == 0 && config_.tags.empty();
-  if (unversioned_empty && tags_synced_utc == 0 && metadata_store_->ListTags().empty()) {
-    return VXCORE_OK;
+  if (unversioned_empty && tags_synced_utc == 0) {
+    const auto tags = metadata_store_->ListTags();
+    if (std::none_of(tags.begin(), tags.end(), [](const auto &tag) { return tag.is_explicit; })) {
+      return VXCORE_OK;
+    }
   }
 
   VXCORE_LOG_INFO("Syncing tags to MetadataStore: config=%lld, db=%lld", config_.tags_modified_utc,
@@ -424,12 +435,12 @@ VxCoreError Notebook::SyncTagsToMetadataStore() {
   if (success) {
     auto db_tags = metadata_store_->ListTags();
     for (const auto &db_tag : db_tags) {
-      // Delete each orphan subtree at its root. The store cascades child and file-tag
-      // removals, so a failed delete is always an error, regardless of listing order.
-      if (tag_depth.find(db_tag.name) == tag_depth.end() &&
+      // Only file metadata owns assignments. A delayed definition sync must not
+      // discard legacy assignments already republished from a folder's vx.json.
+      if (db_tag.is_explicit && tag_depth.find(db_tag.name) == tag_depth.end() &&
           (db_tag.parent_name.empty() || tag_depth.count(db_tag.parent_name))) {
         VXCORE_LOG_INFO("Deleting orphan tag: %s", db_tag.name.c_str());
-        if (!metadata_store_->DeleteTag(db_tag.name)) {
+        if (!metadata_store_->DeleteTag(db_tag.name, /*keep_assignments=*/true)) {
           VXCORE_LOG_ERROR("Failed to delete orphan tag: %s", db_tag.name.c_str());
           success = false;
           break;
@@ -523,6 +534,7 @@ void Notebook::Close() {
 
   // Close MetadataStore first to release DB file lock
   if (metadata_store_) {
+    FlushTagInvalidations();
     metadata_store_->Close();
     metadata_store_.reset();
   }
@@ -739,6 +751,273 @@ std::string Notebook::GetCleanRelativePath(const std::string &path) const {
 
 std::string Notebook::GetAbsolutePath(const std::string &relative_path) const {
   return ConcatenatePaths(root_folder_, relative_path);
+}
+
+namespace {
+// Only the on-disk snapshot is indexed. A zero stamp denotes a non-Markdown or
+// unavailable body; it must never be interpreted as a valid Markdown cache hit.
+class MarkdownTagReader {
+ public:
+  MarkdownTagReader(const Notebook &notebook, const FileTypesConfig &types)
+      : notebook_(notebook), types_(types), markdown_(types.GetByName("Markdown")) {}
+
+  bool Changed(const std::string &path, bool encrypted, std::optional<int64_t> cached) {
+    stamp = 0;
+    unavailable = false;
+    const auto dot = path.rfind('.');
+    if (!encrypted && markdown_ && dot != std::string::npos) {
+      const auto suffix = path.substr(dot + 1);
+      if (types_.GetBySuffix(suffix) == markdown_ && ToLowerString(suffix) != "vne") {
+        const auto absolute = notebook_.GetAbsolutePath(path);
+        file_ = PathFromUtf8(absolute);
+        std::error_code error;
+        if (std::filesystem::is_regular_file(file_, error) && !IsReparsePoint(absolute, true) &&
+            IsPathWithin(notebook_.GetRootFolder(), absolute, false)) {
+          const auto modified = std::filesystem::last_write_time(file_, error);
+          if (!error) stamp = modified.time_since_epoch().count();
+          unavailable = bool(error);
+        } else {
+          unavailable = bool(error);
+        }
+      }
+    }
+    return cached != stamp;
+  }
+
+  VxCoreError Read(const std::vector<std::string> &encodings, MarkdownTags &tags) const {
+    if (!stamp) return VXCORE_OK;
+    std::string body;
+    const auto error = ReadFile(file_, body);
+    if (error != VXCORE_OK) return error;
+    if (body.size() >= 8 && (std::memcmp(body.data(), "VNOTEE1\0", 8) == 0 ||
+                             std::memcmp(body.data(), "VNEKEY1\0", 8) == 0))
+      return VXCORE_OK;
+    std::string utf8;
+    if (DecodeText(body, encodings, utf8) && utf8.find('\0') == std::string::npos) {
+      tags = MarkdownHandler().DiscoverTags(utf8);
+    }
+    return VXCORE_OK;
+  }
+
+  int64_t stamp = 0;
+  bool unavailable = false;
+
+ private:
+  const Notebook &notebook_;
+  const FileTypesConfig &types_;
+  const FileTypeEntry *markdown_;
+  std::filesystem::path file_;
+};
+}  // namespace
+
+// Workers never touch the database. Persist outstanding invalidations on the
+// owner before teardown even when nobody opened the Tags explorer this session.
+void Notebook::FlushTagInvalidations() {
+  if (!metadata_store_ || tag_index_.dirty.empty()) return;
+  for (const auto &id : tag_index_.dirty) {
+    if (!metadata_store_->InvalidateMarkdownTags(id)) {
+      VXCORE_LOG_WARN("Unable to invalidate cached Markdown tags at shutdown");
+    }
+  }
+}
+
+void Notebook::InvalidateMarkdownTags(std::string file_id) {
+  if (file_id.empty() || type_ != NotebookType::Bundled) return;
+  std::lock_guard<std::mutex> lock(tag_index_.mutex);
+  tag_index_.dirty.insert(std::move(file_id));
+}
+
+void Notebook::ResetTagIndex() {
+  tag_index_.cursor = 0;
+  tag_index_.cold = true;
+  tag_index_.folders = {{".", ""}};
+  tag_index_.ordinary.clear();
+  tag_index_.unavailable.clear();
+  tag_index_.encodings.clear();
+  tag_index_.retry.clear();
+}
+
+VxCoreError Notebook::RefreshMarkdownTags(const VxCoreConfig &config, bool *pending) {
+  if (pending) *pending = false;
+  if (type_ != NotebookType::Bundled) return VXCORE_OK;
+  if (IsEncryptionRecoveryRequired()) return VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED;
+  if (!metadata_store_ || !folder_manager_) return VXCORE_ERR_INVALID_STATE;
+  auto *folders = static_cast<BundledFolderManager *>(folder_manager_.get());
+  const auto &types = config.file_types;
+  auto &state = tag_index_;
+  const auto *markdown = types.GetByName("Markdown");
+  if (markdown ? state.suffixes != markdown->suffixes : !state.suffixes.empty()) {
+    state.suffixes = markdown ? markdown->suffixes : std::vector<std::string>();
+    ResetTagIndex();
+  }
+  static const SearchConfig defaults;
+  const auto &encodings =
+      config.search.encodings.empty() ? defaults.encodings : config.search.encodings;
+  if (state.encodings != encodings) {
+    const auto policy = nlohmann::json(encodings).dump();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (metadata_store_->GetNotebookMetadata("tag_encodings") != policy) {
+      // Invalidate before publishing the new policy, including across interrupted scans.
+      if (!metadata_store_->BeginTransaction()) return VXCORE_ERR_DATABASE;
+      if (!metadata_store_->InvalidateAllMarkdownTags() ||
+          !metadata_store_->SetNotebookMetadata("tag_encodings", policy) ||
+          !metadata_store_->CommitTransaction()) {
+        metadata_store_->RollbackTransaction();
+        return VXCORE_ERR_DATABASE;
+      }
+      ResetTagIndex();
+    }
+    state.encodings = encodings;
+  }
+
+  // Yield between folders and files in interactive callers. Never retain SQL
+  // statements, transactions or borrowed file records across an event-loop turn.
+  using Clock = std::chrono::steady_clock;
+  const auto deadline = Clock::now() + std::chrono::milliseconds(8);
+  auto yield = [&]() {
+    if (!pending || Clock::now() < deadline) return false;
+    *pending = true;
+    return true;
+  };
+  while (!state.folders.empty()) {
+    auto &[path, parent_id] = state.folders.back();
+    std::unique_ptr<FolderConfig> folder;
+    const auto error = folders->PrepareTagFolder(path, parent_id, folder);
+    if (error == VXCORE_ERR_DATABASE) return error;
+    auto current = std::move(state.folders.back());
+    state.folders.pop_back();
+    if (error != VXCORE_OK) {
+      state.unavailable.push_back(std::move(current));
+    } else {
+      // SQLite timestamps may be newer than restored JSON. Only authorize names
+      // and identities from the current folder, never from the cache alone.
+      for (const auto &file : folder->files) {
+        if (file.CheckProtectionMetadata() == VXCORE_OK && IsSingleName(file.name)) {
+          state.ordinary.emplace(file.id, current.first == "."
+                                              ? file.name
+                                              : ConcatenatePaths(current.first, file.name));
+        }
+      }
+      for (const auto &name : folder->folders) {
+        if (IsSingleName(name) && name != "." && name != "..") {
+          state.folders.emplace_back(
+              current.first == "." ? name : ConcatenatePaths(current.first, name), folder->id);
+        }
+      }
+    }
+    if (yield()) return VXCORE_OK;
+  }
+  for (;;) {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.dirty.empty()) break;
+    const auto it = state.dirty.begin();
+    if (!metadata_store_->InvalidateMarkdownTags(*it)) return VXCORE_ERR_DATABASE;
+    state.ordinary.erase(*it);
+    state.dirty.erase(it);
+    if (yield()) return VXCORE_OK;
+  }
+  MarkdownTagReader reader(*this, types);
+  std::vector<StoreTagFile> files;
+  constexpr size_t batch = 64;
+  for (;;) {
+    if (!metadata_store_->ReadTagFiles(!state.cold, state.cursor, batch, files))
+      return VXCORE_ERR_DATABASE;
+    for (const auto &file : files) {
+      bool blocked = file.encrypted;
+      if (!blocked) {
+        const auto it = state.ordinary.find(file.id);
+        if (it == state.ordinary.end() || it->second != file.path) {
+          FileRecord record;
+          const auto error = folders->ReadFileRecordDirect(file.path, record);
+          if (error != VXCORE_OK) state.retry.insert(file.id);
+          blocked = error != VXCORE_OK || record.id != file.id ||
+                    record.CheckProtectionMetadata() != VXCORE_OK;
+        }
+      }
+      if (reader.Changed(file.path, blocked, file.mtime)) {
+        MarkdownTags tags;
+        if (reader.Read(encodings, tags) != VXCORE_OK) {
+          // Never let an unreadable body hide other notes or retain stale results.
+          reader.stamp = 0;
+          state.retry.insert(file.id);
+        }
+        if (!metadata_store_->SetMarkdownTags(file.id, tags.inline_tags, tags.front_matter,
+                                              reader.stamp))
+          return VXCORE_ERR_DATABASE;
+      }
+      if (reader.unavailable) state.retry.insert(file.id);
+      if (state.cold) state.cursor = file.row_id;
+      if (yield()) return VXCORE_OK;
+    }
+    if (files.size() == batch) continue;
+    if (!state.cold) {
+      state.ordinary.clear();
+      state.folders.swap(state.unavailable);
+      std::lock_guard<std::mutex> lock(state.mutex);
+      state.dirty.merge(state.retry);
+      state.retry.clear();
+      return VXCORE_OK;
+    }
+    // Changes queued behind the cold cursor must also be consumed.
+    state.cold = false;
+    state.cursor = 0;
+  }
+}
+
+bool Notebook::ReadMarkdownTagSnapshot(const std::vector<std::string> &encodings,
+                                       std::unordered_map<std::string, StoreMarkdownTags> &out) {
+  if (IsEncryptionRecoveryRequired()) return false;
+  std::lock_guard<std::mutex> lock(tag_index_.mutex);
+  if (!metadata_store_->ReadMarkdownTags(out)) return false;
+  if (metadata_store_->GetNotebookMetadata("tag_encodings") != nlohmann::json(encodings).dump()) {
+    for (auto &entry : out) entry.second.mtime.reset();
+  }
+  for (const auto &id : tag_index_.dirty) {
+    const auto it = out.find(id);
+    if (it != out.end()) it->second.mtime.reset();
+  }
+  return true;
+}
+
+void Notebook::AppendMarkdownTags(const FileTypesConfig &types,
+                                  const std::vector<std::string> &encodings,
+                                  const std::string &path, const StoreMarkdownTags *cached,
+                                  std::vector<std::string> &tags) const {
+  if (cached && cached->encrypted) return;
+  const auto append = [&tags](const auto &names) {
+    for (const auto &name : names) {
+      if (std::find(tags.begin(), tags.end(), name) == tags.end()) tags.push_back(name);
+    }
+  };
+  MarkdownTagReader reader(*this, types);
+  if (!reader.Changed(path, false, cached ? cached->mtime : std::nullopt)) {
+    append(cached->tags);
+  } else {
+    MarkdownTags parsed;
+    if (reader.Read(encodings, parsed) != VXCORE_OK) return;
+    append(parsed.inline_tags);
+    append(parsed.front_matter);
+  }
+}
+
+std::vector<TagNode> Notebook::IndexedTags() const {
+  auto tags = GetTags();
+  if (!metadata_store_ || type_ != NotebookType::Bundled) return tags;
+  std::unordered_set<std::string> seen;
+  for (const auto &tag : tags) seen.insert(tag.name);
+  for (const auto &tag : metadata_store_->ListTags()) {
+    if (tag.is_explicit) continue;
+    // Implicit paths are identities, not globally unique leaf names. Parents
+    // exist for navigation only and do not gain an association or a count.
+    auto name = tag.name;
+    while (!name.empty() && seen.insert(name).second) {
+      const auto slash = name.rfind('/');
+      auto parent = slash == std::string::npos ? std::string() : name.substr(0, slash);
+      tags.emplace_back(name, parent);
+      name = std::move(parent);
+    }
+  }
+  return tags;
 }
 
 VxCoreError Notebook::FindFilesByTags(const std::vector<std::string> &tags, bool use_and,

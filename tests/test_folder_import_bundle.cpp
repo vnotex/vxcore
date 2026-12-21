@@ -512,6 +512,13 @@ int test_attach_into_nested_destination() {
   char *nb_id = make_notebook(ctx, nb);
   ASSERT_NOT_NULL(nb_id);
   ASSERT_TRUE(make_folder(ctx, nb_id, "Projects"));
+  char *sibling = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, nb_id, "Projects", "prior.md", &sibling), VXCORE_OK);
+  vxcore_string_free(sibling);
+  write_file(nb + "/Projects/prior.md", "#prior");
+  ASSERT_EQ(vxcore_notebook_close(ctx, nb_id), VXCORE_OK);
+  vxcore_string_free(nb_id);
+  ASSERT_EQ(vxcore_notebook_open(ctx, nb.c_str(), &nb_id), VXCORE_OK);
 
   const StagedBundle bundle = stage_bundle(nb, "tok2", "Alpha", "nested");
 
@@ -520,6 +527,11 @@ int test_attach_into_nested_destination() {
                                           &folder_id),
             VXCORE_OK);
   vxcore_string_free(folder_id);
+  ASSERT_EQ(vxcore_node_update_metadata(ctx, nb_id, "Projects", R"({"color":"blue"})"), VXCORE_OK);
+  char *matches = nullptr;
+  ASSERT_EQ(vxcore_tag_find_files(ctx, nb_id, R"(["prior"])", "AND", &matches), VXCORE_OK);
+  ASSERT_EQ(nlohmann::json::parse(matches).at("matchCount").get<int>(), 1);
+  vxcore_string_free(matches);
 
   ASSERT_TRUE(path_exists(nb + "/Projects/Alpha/note.md"));
   ASSERT_TRUE(path_exists(folder_config_path(nb, "Projects/Alpha")));

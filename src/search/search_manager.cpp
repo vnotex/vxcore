@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <deque>
 #include <mutex>
+#include <stdexcept>
+#include <unordered_map>
 
 #include "core/filetype_config.h"
 #include "core/folder_manager.h"
+#include "core/metadata_store.h"
 #include "core/notebook.h"
 #include "utils/logger.h"
 #include "utils/string_utils.h"
@@ -47,6 +50,9 @@ VxCoreError SearchManager::SearchFiles(const std::string &query_json,
     }
 
     auto query = SearchFilesQuery::FromJson(notebook_, nlohmann::json::parse(query_json));
+    if ((!query.scope.tags.empty() || !query.scope.exclude_tags.empty()) &&
+        notebook_->IsEncryptionRecoveryRequired())
+      return VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED;
     VXCORE_LOG_DEBUG(
         "SearchManager::SearchFiles: includeFiles=%d includeFolders=%d matchTarget=%d "
         "maxResults=%d",
@@ -135,6 +141,9 @@ VxCoreError SearchManager::SearchContent(const std::string &query_json,
                                          ManagedContentSearchResult &out_result) {
   try {
     auto query = SearchContentQuery::FromJson(notebook_, nlohmann::json::parse(query_json));
+    if ((!query.scope.tags.empty() || !query.scope.exclude_tags.empty()) &&
+        notebook_->IsEncryptionRecoveryRequired())
+      return VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED;
     size_t encrypted_skipped = 0;
     std::unordered_set<std::string> encrypted_marked_paths;
     notebook_->GetFolderManager()->GetEncryptedMarkedPaths(encrypted_marked_paths);
@@ -191,6 +200,9 @@ VxCoreError SearchManager::SearchContentStreaming(const std::string &query_json,
                                                   const SearchContentBatchFn &on_batch) {
   try {
     auto query = SearchContentQuery::FromJson(notebook_, nlohmann::json::parse(query_json));
+    if ((!query.scope.tags.empty() || !query.scope.exclude_tags.empty()) &&
+        notebook_->IsEncryptionRecoveryRequired())
+      return VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED;
     size_t encrypted_skipped = 0;
     std::unordered_set<std::string> encrypted_marked_paths;
     notebook_->GetFolderManager()->GetEncryptedMarkedPaths(encrypted_marked_paths);
@@ -261,7 +273,10 @@ VxCoreError SearchManager::SearchByTags(const std::string &query_json,
                                         FileSearchResult &out_result) {
   try {
     auto query = SearchByTagsQuery::FromJson(notebook_, nlohmann::json::parse(query_json));
-    auto filtered_files = FetchFilesToSearch(query.scope, input_files_json, false);
+    if (notebook_->IsEncryptionRecoveryRequired()) return VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED;
+    auto filtered_files =
+        FetchFilesToSearch(query.scope, input_files_json, false, nullptr,
+                           notebook_->GetType() == NotebookType::Bundled, nullptr, true);
 
     auto matched_files = GetMatchedFilesByTags(std::move(filtered_files), query.tags,
                                                query.tag_operator, query.max_results);
@@ -768,7 +783,7 @@ void SearchManager::FilterDefaultContentFileTypes(std::vector<SearchFileInfo> &f
 std::vector<SearchFileInfo> SearchManager::FetchFilesToSearch(
     const SearchScope &scope, const std::string &input_files_json, bool include_folders,
     size_t *encrypted_skipped, bool lightweight_listing,
-    const std::unordered_set<std::string> *encrypted_marked_paths) {
+    const std::unordered_set<std::string> *encrypted_marked_paths, bool tag_search) {
   SearchInputFiles input_files;
   if (!input_files_json.empty()) {
     auto input_json = nlohmann::json::parse(input_files_json);
@@ -781,6 +796,22 @@ std::vector<SearchFileInfo> SearchManager::FetchFilesToSearch(
   }
   auto all_files = GetAllFiles(scope, &input_files, include_folders, encrypted_skipped,
                                lightweight_listing, encrypted_marked_paths);
+  if (file_types_ && notebook_->GetType() == NotebookType::Bundled && !all_files.empty() &&
+      (tag_search || !scope.tags.empty() || !scope.exclude_tags.empty())) {
+    // One read-only snapshot. Search may run on a worker while the explorer
+    // hasn't opened yet; parse stale candidates without publishing from here.
+    std::unordered_map<std::string, StoreMarkdownTags> cached;
+    if (!notebook_->ReadMarkdownTagSnapshot(search_backend_.Encodings(), cached)) {
+      throw std::runtime_error("Cannot read Markdown tag index");
+    }
+    for (auto &file : all_files) {
+      if (IsCancelled()) break;
+      if (file.is_folder || file.protected_body) continue;
+      const auto it = cached.find(file.id);
+      notebook_->AppendMarkdownTags(*file_types_, search_backend_.Encodings(), file.path,
+                                    it == cached.end() ? nullptr : &it->second, file.tags);
+    }
+  }
   VXCORE_LOG_DEBUG("SearchManager::FetchFilesToSearch: all_files=%zu before tag/date filter",
                    all_files.size());
   auto result = FilterFilesByTagsAndDate(std::move(all_files), scope);

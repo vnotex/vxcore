@@ -369,6 +369,13 @@ VXCORE_API VxCoreError vxcore_search_content_streaming_typed(
 // remain JSON; empty AND/OR inputs produce no matches on supported notebooks.
 VXCORE_API VxCoreError vxcore_tag_list_typed(VxCoreContextHandle context, const char *notebook_id,
                                              VxCoreTagList **out_result);
+// Explorer projection: configured tags first, then read-only Markdown paths and
+// their navigation parents. If incremental is nonzero, OK with a null result
+// means the owner should continue the refresh on a later event-loop turn.
+VXCORE_API VxCoreError vxcore_tag_list_indexed_typed(VxCoreContextHandle context,
+                                                     const char *notebook_id, uint8_t incremental,
+                                                     size_t *out_explicit_count,
+                                                     VxCoreTagList **out_result);
 VXCORE_API VxCoreError vxcore_tag_find_files_typed(VxCoreContextHandle context,
                                                    const char *notebook_id, const char *tags_json,
                                                    const char *op,

@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "api/api_utils.h"
+#include "core/config_manager.h"
 #include "core/context.h"
 #include "core/metadata_store.h"
 #include "core/notebook_manager.h"
@@ -49,6 +50,10 @@ VxCoreError FindFilesByTags(vxcore::VxCoreContext &ctx, vxcore::Notebook &notebo
     return VXCORE_ERR_INVALID_PARAM;
   }
 
+  if (!tags.empty()) {
+    const auto refresh = notebook.RefreshMarkdownTags(ctx.config_manager->GetConfig());
+    if (refresh != VXCORE_OK) return refresh;
+  }
   const auto error = notebook.FindFilesByTags(tags, use_and, results);
   if (error != VXCORE_OK) {
     ctx.last_error = "Failed to find files by tags";
@@ -365,6 +370,8 @@ VXCORE_API VxCoreError vxcore_tag_count_files_by_tag(VxCoreContextHandle context
       return VXCORE_ERR_NOT_FOUND;
     }
 
+    const auto refresh = notebook->RefreshMarkdownTags(ctx->config_manager->GetConfig());
+    if (refresh != VXCORE_OK) return refresh;
     std::vector<std::pair<std::string, int>> counts;
     VxCoreError err = notebook->CountFilesByTag(counts);
     if (err != VXCORE_OK) {
@@ -412,6 +419,36 @@ VXCORE_API VxCoreError vxcore_tag_list_typed(VxCoreContextHandle context, const 
     return VXCORE_ERR_OUT_OF_MEMORY;
   } catch (...) {
     SetTagError(*ctx, "Unknown error listing tags");
+    return VXCORE_ERR_UNKNOWN;
+  }
+}
+
+VXCORE_API VxCoreError vxcore_tag_list_indexed_typed(VxCoreContextHandle context,
+                                                     const char *notebook_id, uint8_t incremental,
+                                                     size_t *out_explicit_count,
+                                                     VxCoreTagList **out_result) {
+  if (out_result) *out_result = nullptr;
+  if (out_explicit_count) *out_explicit_count = 0;
+  if (!context || !notebook_id || !out_result || !out_explicit_count) {
+    return VXCORE_ERR_NULL_POINTER;
+  }
+  auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
+  try {
+    auto *notebook = ctx->notebook_manager->GetNotebook(notebook_id);
+    if (!notebook) return VXCORE_ERR_NOT_FOUND;
+    bool pending = false;
+    const auto error = notebook->RefreshMarkdownTags(ctx->config_manager->GetConfig(),
+                                                     incremental ? &pending : nullptr);
+    if (error != VXCORE_OK || pending) return error;
+    auto result = std::make_unique<VxCoreTagList>(notebook->IndexedTags());
+    *out_explicit_count = notebook->GetTags().size();
+    *out_result = result.release();
+    return VXCORE_OK;
+  } catch (const std::bad_alloc &) {
+    SetTagError(*ctx, "Out of memory listing indexed tags");
+    return VXCORE_ERR_OUT_OF_MEMORY;
+  } catch (...) {
+    SetTagError(*ctx, "Failed to list indexed tags");
     return VXCORE_ERR_UNKNOWN;
   }
 }
@@ -466,6 +503,8 @@ VXCORE_API VxCoreError vxcore_tag_count_files_by_tag_typed(VxCoreContextHandle c
       ctx->last_error = "Notebook not found";
       return VXCORE_ERR_NOT_FOUND;
     }
+    const auto refresh = notebook->RefreshMarkdownTags(ctx->config_manager->GetConfig());
+    if (refresh != VXCORE_OK) return refresh;
     std::vector<std::pair<std::string, int>> counts;
     const auto error = notebook->CountFilesByTag(counts);
     if (error != VXCORE_OK) {

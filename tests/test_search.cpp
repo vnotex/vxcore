@@ -564,6 +564,18 @@ int test_search_by_tags_single_tag() {
   err = vxcore_file_tag(ctx, notebook_id, "file3.md", "todo");
   ASSERT_EQ(err, VXCORE_OK);
 
+  write_file(get_test_path("test_search_tags_single") + "/file3.md",
+             "---\ntags: [reading]\n---\n#ideas/new #ideas/new\n");
+  char *combined = nullptr;
+  ASSERT_EQ(vxcore_search_by_tags(ctx, notebook_id,
+                                  R"({"tags":["todo","reading","ideas/new"],"operator":"AND"})",
+                                  nullptr, &combined),
+            VXCORE_OK);
+  const auto combined_result = nlohmann::json::parse(combined);
+  vxcore_string_free(combined);
+  ASSERT_EQ(combined_result.at("matchCount").get<int>(), 1);
+  ASSERT_EQ(combined_result.at("matches")[0].at("tags").size(), 3u);
+
   const char *query_json = R"({
     "tags": ["important"],
     "operator": "AND",
@@ -2242,8 +2254,20 @@ int test_content_search_encoding_config() {
   write_file(root + "/utf8.md", std::string(u8"你好 UTF-8\n"));
   std::string gb18030;
   gb18030.append("\xC4\xE3\xBA\xC3", 4);  // 你好
-  gb18030.append(" GB18030\n");
+  gb18030.append(" GB18030 #legacy\n");
   write_file(root + "/gb18030.md", gb18030);
+  const auto verify_tag = [&](int expected) {
+    char *matches = nullptr;
+    ASSERT_EQ(vxcore_search_by_tags(ctx, notebook_id, R"({"tags":["legacy"]})", nullptr, &matches),
+              VXCORE_OK);
+    ASSERT_EQ(nlohmann::json::parse(matches).at("matchCount").get<int>(), expected);
+    vxcore_string_free(matches);
+    ASSERT_EQ(vxcore_tag_find_files(ctx, notebook_id, R"(["legacy"])", "AND", &matches), VXCORE_OK);
+    ASSERT_EQ(nlohmann::json::parse(matches).at("matchCount").get<int>(), expected);
+    vxcore_string_free(matches);
+    return 0;
+  };
+  ASSERT_EQ(verify_tag(1), 0);
 
   const char *query = R"({
     "pattern": "你好",
@@ -2262,6 +2286,7 @@ int test_content_search_encoding_config() {
 
   ASSERT_EQ(vxcore_context_update_config(ctx, "{\"search\":{\"encodings\":[\"UTF-8\"]}}"),
             VXCORE_OK);
+  ASSERT_EQ(verify_tag(0), 0);
   results = nullptr;
   ASSERT_EQ(vxcore_search_content(ctx, notebook_id, query, nullptr, &results), VXCORE_OK);
   ASSERT_NOT_NULL(results);
@@ -2273,6 +2298,7 @@ int test_content_search_encoding_config() {
   ASSERT_EQ(
       vxcore_context_update_config(ctx, "{\"search\":{\"encodings\":[\"UTF-8\",\"GB18030\"]}}"),
       VXCORE_OK);
+  ASSERT_EQ(verify_tag(1), 0);
   vxcore_string_free(notebook_id);
   vxcore_context_destroy(ctx);
   cleanup_test_dir(root);
