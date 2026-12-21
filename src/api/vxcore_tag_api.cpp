@@ -147,6 +147,18 @@ struct VxCoreTagCounts {
   VxCoreTagCountsView view_{};
 };
 
+struct VxCoreTagSources {
+  std::vector<vxcore::StoreTagSources> rows;
+  std::vector<VxCoreTagSourceEntryView> entries;
+  VxCoreTagSourcesView view{};
+};
+
+VXCORE_API const VxCoreTagSourcesView *vxcore_tag_sources_view(const VxCoreTagSources *result) {
+  return result ? &result->view : nullptr;
+}
+
+VXCORE_API void vxcore_tag_sources_free(VxCoreTagSources *result) { delete result; }
+
 VXCORE_API const VxCoreTagListView *vxcore_tag_list_view(const VxCoreTagList *result) {
   return result ? &result->view_ : nullptr;
 }
@@ -190,6 +202,28 @@ VXCORE_API VxCoreError vxcore_tag_create(VxCoreContextHandle context, const char
     return VXCORE_OK;
   } catch (...) {
     ctx->last_error = "Unknown error creating tag";
+    return VXCORE_ERR_UNKNOWN;
+  }
+}
+
+VXCORE_API VxCoreError vxcore_tag_create_many(VxCoreContextHandle context, const char *notebook_id,
+                                              const char *tags_json) {
+  if (!context || !notebook_id || !tags_json) return VXCORE_ERR_NULL_POINTER;
+  auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
+  try {
+    auto *notebook = ctx->notebook_manager->GetNotebook(notebook_id);
+    if (!notebook) return VXCORE_ERR_NOT_FOUND;
+    const auto tags = nlohmann::json::parse(tags_json, nullptr, false);
+    if (tags.is_discarded()) return VXCORE_ERR_JSON_PARSE;
+    if (!tags.is_array()) return VXCORE_ERR_INVALID_PARAM;
+    for (const auto &name : tags) {
+      if (!name.is_string()) return VXCORE_ERR_INVALID_PARAM;
+    }
+    return notebook->CreateTags(tags.get<std::vector<std::string>>());
+  } catch (const std::bad_alloc &) {
+    return VXCORE_ERR_OUT_OF_MEMORY;
+  } catch (...) {
+    SetTagError(*ctx, "Failed to create tags");
     return VXCORE_ERR_UNKNOWN;
   }
 }
@@ -449,6 +483,45 @@ VXCORE_API VxCoreError vxcore_tag_list_indexed_typed(VxCoreContextHandle context
     return VXCORE_ERR_OUT_OF_MEMORY;
   } catch (...) {
     SetTagError(*ctx, "Failed to list indexed tags");
+    return VXCORE_ERR_UNKNOWN;
+  }
+}
+
+VXCORE_API VxCoreError vxcore_tag_sources_typed(VxCoreContextHandle context,
+                                                const char *notebook_id, const char *file_ids_json,
+                                                VxCoreTagSources **out_result) {
+  if (out_result) *out_result = nullptr;
+  if (!context || !notebook_id || !file_ids_json || !out_result) return VXCORE_ERR_NULL_POINTER;
+  auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
+  try {
+    auto *notebook = ctx->notebook_manager->GetNotebook(notebook_id);
+    if (!notebook) return VXCORE_ERR_NOT_FOUND;
+    if (notebook->GetType() != vxcore::NotebookType::Bundled) return VXCORE_ERR_UNSUPPORTED;
+    bool pending = false;
+    const auto error = notebook->RefreshMarkdownTags(ctx->config_manager->GetConfig(), &pending);
+    if (error != VXCORE_OK || pending) return error;
+    const auto ids = nlohmann::json::parse(file_ids_json, nullptr, false);
+    if (ids.is_discarded()) return VXCORE_ERR_JSON_PARSE;
+    if (!ids.is_array()) return VXCORE_ERR_INVALID_PARAM;
+    for (const auto &id : ids) {
+      if (!id.is_string()) return VXCORE_ERR_INVALID_PARAM;
+    }
+    auto result = std::make_unique<VxCoreTagSources>();
+    if (!notebook->GetMetadataStore()->ReadTagSources(file_ids_json, result->rows))
+      return VXCORE_ERR_DATABASE;
+    result->entries.reserve(result->rows.size());
+    for (const auto &row : result->rows) {
+      result->entries.push_back({Utf8View(row.name), row.inline_count, row.yaml_count,
+                                 row.markdown_count, row.manual_overlap});
+    }
+    result->view = {result->entries.data(), result->entries.size()};
+    *out_result = result.release();
+    return VXCORE_OK;
+  } catch (const std::bad_alloc &) {
+    SetTagError(*ctx, "Out of memory listing tag sources");
+    return VXCORE_ERR_OUT_OF_MEMORY;
+  } catch (...) {
+    SetTagError(*ctx, "Failed to list tag sources");
     return VXCORE_ERR_UNKNOWN;
   }
 }

@@ -826,6 +826,42 @@ bool SqliteMetadataStore::ReadMarkdownTags(
   return IsOpen() && file_db_->ReadMarkdownTags(out);
 }
 
+bool SqliteMetadataStore::ReadTagSources(const char *file_ids_json,
+                                         std::vector<StoreTagSources> &out) {
+  out.clear();
+  if (!IsOpen()) return false;
+  // One row per (file, tag) makes COUNT(*) the union. Restrict the aggregation
+  // to selected UUIDs and include other discovered names as suggestions only.
+  constexpr auto sql = R"(
+    WITH selected AS (
+      SELECT tag_id, sum((sources & 2) != 0) AS inline_count,
+             sum((sources & 4) != 0) AS yaml_count, count(*) AS markdown_count,
+             sum(sources & 1) AS manual_overlap
+      FROM file_tags WHERE (sources & 6) != 0 AND file_id IN (
+        SELECT f.id FROM json_each(?1) ids JOIN files f ON f.uuid = ids.value
+      ) GROUP BY tag_id
+    )
+    SELECT t.name, s.inline_count, s.yaml_count, s.markdown_count, s.manual_overlap
+    FROM tags t LEFT JOIN selected s ON s.tag_id = t.id
+    WHERE s.tag_id IS NOT NULL OR (NOT t.is_explicit AND EXISTS (
+      SELECT 1 FROM file_tags WHERE tag_id = t.id AND (sources & 6) != 0
+    )) ORDER BY t.name
+  )";
+  sqlite3_stmt *raw = nullptr;
+  if (sqlite3_prepare_v2(db_manager_->GetHandle(), sql, -1, &raw, nullptr) != SQLITE_OK)
+    return false;
+  std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(raw, sqlite3_finalize);
+  if (sqlite3_bind_text(raw, 1, file_ids_json, -1, SQLITE_STATIC) != SQLITE_OK) return false;
+  int rc;
+  while ((rc = sqlite3_step(raw)) == SQLITE_ROW) {
+    out.push_back({reinterpret_cast<const char *>(sqlite3_column_text(raw, 0)),
+                   sqlite3_column_int64(raw, 1), sqlite3_column_int64(raw, 2),
+                   sqlite3_column_int64(raw, 3), sqlite3_column_int64(raw, 4)});
+  }
+  if (rc != SQLITE_DONE) out.clear();
+  return rc == SQLITE_DONE;
+}
+
 // --- File-Attachment Operations ---
 
 bool SqliteMetadataStore::SetFileAttachments(const std::string &file_id,

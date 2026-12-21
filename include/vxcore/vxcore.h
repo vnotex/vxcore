@@ -983,6 +983,11 @@ VXCORE_API VxCoreError vxcore_filetype_set(VxCoreContextHandle context, const ch
 VXCORE_API VxCoreError vxcore_tag_create(VxCoreContextHandle context, const char *notebook_id,
                                          const char *tag_name);
 
+// Create all exact root names in a nonempty JSON string array in one config write.
+// Reject empty names, embedded NULs, duplicates and already configured names.
+VXCORE_API VxCoreError vxcore_tag_create_many(VxCoreContextHandle context, const char *notebook_id,
+                                              const char *tags_json);
+
 VXCORE_API VxCoreError vxcore_tag_create_path(VxCoreContextHandle context, const char *notebook_id,
                                               const char *tag_path);
 

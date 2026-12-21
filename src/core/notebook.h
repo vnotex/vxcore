@@ -190,6 +190,7 @@ class Notebook {
   VxCoreError EnsureEncryption(NotebookEncryption *&out_encryption);
 
   virtual VxCoreError CreateTag(const std::string &tag_name, const std::string &parent_tag = "");
+  VxCoreError CreateTags(const std::vector<std::string> &names, const std::string &parent = "");
   virtual VxCoreError CreateTagPath(const std::string &tag_path);
   virtual VxCoreError DeleteTag(const std::string &tag_name);
   virtual VxCoreError MoveTag(const std::string &tag_name, const std::string &parent_tag);

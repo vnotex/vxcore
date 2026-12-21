@@ -63,6 +63,14 @@ struct StoreMarkdownTags {
   std::vector<std::string> tags;
 };
 
+struct StoreTagSources {
+  std::string name;
+  int64_t inline_count;
+  int64_t yaml_count;
+  int64_t markdown_count;  // Union, not the sum of the two counts.
+  int64_t manual_overlap;
+};
+
 // Tag query result
 struct StoreTagQueryResult {
   std::string file_id;
@@ -247,6 +255,7 @@ class MetadataStore {
                             std::vector<StoreTagFile> &out) = 0;
   // One read-only snapshot, including files with no discoveries, keyed by file UUID.
   virtual bool ReadMarkdownTags(std::unordered_map<std::string, StoreMarkdownTags> &out) = 0;
+  virtual bool ReadTagSources(const char *file_ids_json, std::vector<StoreTagSources> &out) = 0;
 
   // --- File-Attachment Operations ---
 

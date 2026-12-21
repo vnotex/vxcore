@@ -112,12 +112,26 @@ typedef struct {
   size_t tag_count;
 } VxCoreTagCountsView;
 
+typedef struct {
+  VxCoreUtf8View name;
+  int64_t inline_count;
+  int64_t yaml_count;
+  int64_t markdown_count;
+  int64_t manual_overlap;
+} VxCoreTagSourceEntryView;
+
+typedef struct {
+  const VxCoreTagSourceEntryView *tags;
+  size_t tag_count;
+} VxCoreTagSourcesView;
+
 typedef struct VxCoreFolderListing VxCoreFolderListing;
 typedef struct VxCoreFileSearchResult VxCoreFileSearchResult;
 typedef struct VxCoreContentSearchResult VxCoreContentSearchResult;
 typedef struct VxCoreTagList VxCoreTagList;
 typedef struct VxCoreTagFileResult VxCoreTagFileResult;
 typedef struct VxCoreTagCounts VxCoreTagCounts;
+typedef struct VxCoreTagSources VxCoreTagSources;
 
 typedef enum {
   VXCORE_NOTE_LINK_UNIQUE = 0,
@@ -307,6 +321,8 @@ VXCORE_API const VxCoreTagFileResultView *vxcore_tag_file_result_view(
 VXCORE_API void vxcore_tag_file_result_free(VxCoreTagFileResult *result);
 VXCORE_API const VxCoreTagCountsView *vxcore_tag_counts_view(const VxCoreTagCounts *result);
 VXCORE_API void vxcore_tag_counts_free(VxCoreTagCounts *result);
+VXCORE_API const VxCoreTagSourcesView *vxcore_tag_sources_view(const VxCoreTagSources *result);
+VXCORE_API void vxcore_tag_sources_free(VxCoreTagSources *result);
 
 // Same inputs, ordering, and reported errors as the corresponding JSON C APIs.
 // Folder arrays preserve native order. Missing bundled children remain present;
@@ -376,6 +392,14 @@ VXCORE_API VxCoreError vxcore_tag_list_indexed_typed(VxCoreContextHandle context
                                                      const char *notebook_id, uint8_t incremental,
                                                      size_t *out_explicit_count,
                                                      VxCoreTagList **out_result);
+// Supplement the configured tag picker for a JSON array of selected file UUIDs.
+// Counts refer to selected notes; markdown_count is the inline/YAML union and
+// manual_overlap counts notes also assigned manually. Zero-count discoveries
+// are suggestions, never synthetic parents. OK with a null result means yield
+// and retry on the owner thread, as in incremental indexed listing above.
+VXCORE_API VxCoreError vxcore_tag_sources_typed(VxCoreContextHandle context,
+                                                const char *notebook_id, const char *file_ids_json,
+                                                VxCoreTagSources **out_result);
 VXCORE_API VxCoreError vxcore_tag_find_files_typed(VxCoreContextHandle context,
                                                    const char *notebook_id, const char *tags_json,
                                                    const char *op,

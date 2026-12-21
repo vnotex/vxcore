@@ -1032,6 +1032,90 @@ int test_migrate_unconfigured_assignment() {
   return migrate_unconfigured_assignment(true);
 }
 
+int test_tag_picker_sources() {
+  const auto root = get_test_path("tag_picker_sources");
+  cleanup_test_dir(root);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Picker"})",
+                                   VXCORE_NOTEBOOK_BUNDLED, &id),
+            VXCORE_OK);
+  nlohmann::json ids = nlohmann::json::array();
+  for (const auto *name : {"a.md", "b.md", "other.md"}) {
+    char *file = nullptr;
+    ASSERT_EQ(vxcore_file_create(ctx, id, "", name, &file), VXCORE_OK);
+    ids.push_back(file);
+    vxcore_string_free(file);
+  }
+  ASSERT_EQ(vxcore_tag_create(ctx, id, "both"), VXCORE_OK);
+  ASSERT_EQ(vxcore_file_tag(ctx, id, "a.md", "both"), VXCORE_OK);
+  write_file(root + "/a.md", "---\ntags: [both]\n---\n#both #both\n");
+  write_file(root + "/b.md", "#both\n");
+  write_file(root + "/other.md", "#project/topic\n");
+  const auto selected = nlohmann::json::array({ids[0], ids[1], ids[0]}).dump();
+  VxCoreTagSources *owner = nullptr;
+  for (int i = 0; !owner && i < 16; ++i) {
+    ASSERT_EQ(vxcore_tag_sources_typed(ctx, id, selected.c_str(), &owner), VXCORE_OK);
+  }
+  ASSERT_NOT_NULL(owner);
+  auto *bad = owner;
+  ASSERT_EQ(vxcore_tag_sources_typed(ctx, id, "[1]", &bad), VXCORE_ERR_INVALID_PARAM);
+  ASSERT_NULL(bad);
+  vxcore_string_free(id);
+  vxcore_context_destroy(ctx);
+  const auto *view = vxcore_tag_sources_view(owner);
+  ASSERT_EQ(view->tag_count, 2u);
+  ASSERT_EQ(tag_query_text(view->tags[0].name), "both");
+  ASSERT_EQ(view->tags[0].inline_count, 2);
+  ASSERT_EQ(view->tags[0].yaml_count, 1);
+  ASSERT_EQ(view->tags[0].markdown_count, 2);
+  ASSERT_EQ(view->tags[0].manual_overlap, 1);
+  ASSERT_EQ(tag_query_text(view->tags[1].name), "project/topic");
+  ASSERT_EQ(view->tags[1].markdown_count, 0);
+  vxcore_tag_sources_free(owner);
+  cleanup_test_dir(root);
+  return 0;
+}
+
+int test_tag_creation_retry() {
+  const auto root = get_test_path("tag_creation_retry");
+  cleanup_test_dir(root);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Retry"})",
+                                   VXCORE_NOTEBOOK_BUNDLED, &id),
+            VXCORE_OK);
+  const auto path = utf8_to_fs_path(root) / "vx_notebook" / "config.json";
+  const auto backup = path.parent_path() / "backup.json";
+  const auto *names = R"(["topic","project/item"])";
+  ASSERT_EQ(vxcore_tag_create_many(ctx, id, R"(["topic","topic\u0000other"])"),
+            VXCORE_ERR_INVALID_PARAM);
+  ASSERT_EQ(vxcore_tag_create_many(ctx, id, R"(["topic","topic"])"), VXCORE_ERR_ALREADY_EXISTS);
+  std::filesystem::rename(path, backup);
+  ASSERT_EQ(vxcore_tag_create_many(ctx, id, names), VXCORE_ERR_IO);
+  ASSERT_EQ(vxcore_tag_create(ctx, id, "single"), VXCORE_ERR_IO);
+  std::filesystem::rename(backup, path);
+  char *json = nullptr;
+  ASSERT_EQ(vxcore_tag_list(ctx, id, &json), VXCORE_OK);
+  ASSERT(nlohmann::json::parse(json).empty());
+  vxcore_string_free(json);
+  ASSERT_EQ(vxcore_tag_create_many(ctx, id, names), VXCORE_OK);
+  ASSERT_EQ(vxcore_notebook_close(ctx, id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_notebook_open(ctx, root.c_str(), &id), VXCORE_OK);
+  ASSERT_EQ(vxcore_tag_list(ctx, id, &json), VXCORE_OK);
+  const auto tags = nlohmann::json::parse(json);
+  ASSERT_EQ(tags.size(), 2u);
+  ASSERT(tags[0].at("name") == "topic" && tags[1].at("name") == "project/item");
+  vxcore_string_free(json);
+  vxcore_string_free(id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
+  return 0;
+}
+
 int main() {
   vxcore_set_test_mode(1);
   vxcore_clear_test_directory();
@@ -1053,6 +1137,8 @@ int main() {
   RUN_TEST(test_markdown_tag_refresh_boundaries);
   RUN_TEST(test_partial_folder_tag_publication);
   RUN_TEST(test_migrate_unconfigured_assignment);
+  RUN_TEST(test_tag_picker_sources);
+  RUN_TEST(test_tag_creation_retry);
 
   // Raw notebook tests
   std::cout << "\n=== Raw Notebook Tests ===" << std::endl;

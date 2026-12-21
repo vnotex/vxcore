@@ -8,6 +8,7 @@
 #include <cstring>
 #include <new>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -554,35 +555,29 @@ TagNode *Notebook::FindTag(const std::string &tag_name) {
 }
 
 VxCoreError Notebook::CreateTag(const std::string &tag_name, const std::string &parent_tag) {
-  if (CheckWritable() != VXCORE_OK) {
-    return CheckWritable();
+  return CreateTags({tag_name}, parent_tag);
+}
+
+VxCoreError Notebook::CreateTags(const std::vector<std::string> &names, const std::string &parent) {
+  if (const auto error = CheckWritable(); error != VXCORE_OK) return error;
+  if (type_ != NotebookType::Bundled) return VXCORE_ERR_UNSUPPORTED;
+  if (names.empty()) return VXCORE_ERR_INVALID_PARAM;
+  if (!parent.empty() && !FindTag(parent)) return VXCORE_ERR_NOT_FOUND;
+
+  std::unordered_set<std::string_view> unique;
+  for (const auto &name : names) {
+    if (name.empty() || name.find('\0') != std::string::npos) return VXCORE_ERR_INVALID_PARAM;
+    if (FindTag(name) || (names.size() > 1 && !unique.insert(name).second)) {
+      return VXCORE_ERR_ALREADY_EXISTS;
+    }
   }
 
-  if (tag_name.empty()) {
-    return VXCORE_ERR_INVALID_PARAM;
-  }
-
-  if (FindTag(tag_name)) {
-    return VXCORE_ERR_ALREADY_EXISTS;
-  }
-
-  if (!parent_tag.empty() && !FindTag(parent_tag)) {
-    return VXCORE_ERR_NOT_FOUND;
-  }
-
-  config_.tags.emplace_back(tag_name, parent_tag);
-  config_.tags_modified_utc = GetCurrentTimestampMillis();
-
-  auto err = UpdateConfig(config_);
-  if (err != VXCORE_OK) {
-    VXCORE_LOG_ERROR(
-        "Failed to update notebook config after creating tag: notebook_id=%s, tag_name=%s, "
-        "error=%d",
-        config_.id.c_str(), tag_name.c_str(), err);
-    return err;
-  }
-
-  return VXCORE_OK;
+  // Publish only after the config write succeeds; callers may retry the entire selection.
+  auto candidate = config_;
+  candidate.tags.reserve(candidate.tags.size() + names.size());
+  for (const auto &name : names) candidate.tags.emplace_back(name, parent);
+  candidate.tags_modified_utc = GetCurrentTimestampMillis();
+  return UpdateConfig(candidate);
 }
 
 VxCoreError Notebook::CreateTagPath(const std::string &tag_path) {

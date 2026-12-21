@@ -96,6 +96,7 @@ class SqliteMetadataStore : public MetadataStore {
   bool ReadTagFiles(bool pending_only, int64_t after_row, size_t limit,
                     std::vector<StoreTagFile> &out) override;
   bool ReadMarkdownTags(std::unordered_map<std::string, StoreMarkdownTags> &out) override;
+  bool ReadTagSources(const char *file_ids_json, std::vector<StoreTagSources> &out) override;
 
   // --- File-Attachment Operations ---
   bool SetFileAttachments(const std::string &file_id,
