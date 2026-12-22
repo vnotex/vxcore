@@ -3,6 +3,7 @@
 #include <vxcore/notebook_json_keys.h>
 
 #include <fstream>
+#include <utility>
 
 #include "platform/path_provider.h"
 #include "utils/file_utils.h"
@@ -101,8 +102,11 @@ VxCoreError ConfigManager::LoadConfigs(bool headless) {
       if (!records->is_array()) return VXCORE_ERR_JSON_PARSE;
       for (const auto &entry : *records) {
         const auto type = entry.find(kJsonKeyType);
-        if (type == entry.end() || (*type != "raw" && *type != "bundled")) continue;
-        session_config_.notebooks.push_back(NotebookRecord::FromJson(entry));
+        auto record = NotebookRecord::FromJson(entry);
+        // Unknown registrations cannot be opened, but their root still belongs to
+        // another notebook. Retain it until discovery has established boundaries.
+        if (type == entry.end() || (*type != "raw" && *type != "bundled")) record.id.clear();
+        session_config_.notebooks.push_back(std::move(record));
       }
     }
   } else {

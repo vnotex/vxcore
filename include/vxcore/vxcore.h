@@ -40,14 +40,46 @@ VXCORE_API VxCoreError vxcore_context_set_notebook_admission(VxCoreContextHandle
                                                              void *userdata);
 VXCORE_API VxCoreError vxcore_context_finish_startup(VxCoreContextHandle context);
 
-// Alternative finish for saved notebook reads and search only. No desktop
-// restoration, session/config writes, activity tracking or journal recovery.
+// Alternative finish for saved notebook reads and search. Initially read-only.
+// No desktop restoration, session/config writes, activity tracking or journal recovery.
 // NULL + 0 selects all registrations. A non-NULL array restricts discovery to
 // those exact registered IDs (zero selects none); borrowed only during startup.
 // Unavailable, ambiguous or stale registrations are not opened or repaired.
 VXCORE_API VxCoreError vxcore_context_finish_headless_startup(VxCoreContextHandle context,
                                                               const char *const *notebook_ids,
                                                               size_t count);
+
+// Optional DAV destination spelling policy for offline sync. Install the same
+// policy on the ready CLI and desktop contexts before any writes or registration.
+// The function must outlive the context and be safe on owner and worker threads.
+// All arguments are borrowed for this call only. Pass the canonical UTF-8 URL to
+// set_url synchronously, or omit the call for an invalid URL. No credentials or
+// Git remotes are supplied. This never changes notebook or transport settings.
+typedef void (*VxCoreDavUrlNormalizer)(const char *backend, const char *url,
+                                       void (*set_url)(const char *, void *), void *data);
+VXCORE_API VxCoreError vxcore_context_set_dav_url_normalizer(VxCoreContextHandle context,
+                                                             VxCoreDavUrlNormalizer normalize);
+
+// Requires headless startup with root admission and continued exclusive profile/root
+// ownership. Authorizes only this notebook-relative file operation: create (empty
+// source), replace/append (empty target), or rename (both). Prepare before hooks;
+// serialize operations through completion. Never restores or discards backups.
+VXCORE_API VxCoreError vxcore_notebook_prepare_offline_write(VxCoreContextHandle context,
+                                                             const char *notebook_id,
+                                                             const char *source,
+                                                             const char *target);
+
+// Owner thread, serialized with notebook and sync registration changes. Capture
+// before sync; OK + NULL means none. Free a returned generation with vxcore_string_free.
+// A failed or cancelled write may intentionally leave a harmless pending generation.
+VXCORE_API VxCoreError vxcore_notebook_get_pending_offline_sync(VxCoreContextHandle context,
+                                                                const char *notebook_id,
+                                                                char **out_generation);
+// Desktop only. Acknowledge only after full success (including apply/refresh) on
+// the same registered route. A stale generation cannot clear a newer intent.
+VXCORE_API VxCoreError vxcore_notebook_ack_offline_sync(VxCoreContextHandle context,
+                                                        const char *notebook_id,
+                                                        const char *generation);
 
 VXCORE_API void vxcore_context_destroy(VxCoreContextHandle context);
 

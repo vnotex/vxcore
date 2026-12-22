@@ -322,7 +322,7 @@ VxCoreError BundledFolderManager::LoadFolderConfig(const std::string &folder_pat
   std::string config_path = GetConfigPath(folder_path);
   fs::path config_file_path = PathFromUtf8(config_path);
   if (notebook_->IsHeadless() &&
-      (PathFromUtf8(folder_path).has_root_path() ||
+      (!notebook_->IsHeadlessPathVisible(folder_path) ||
        CheckReparsePoint(config_path, FileAccess::kPrivate) != ReparseState::kNo)) {
     return VXCORE_ERR_NOT_FOUND;
   }
@@ -355,6 +355,17 @@ VxCoreError BundledFolderManager::LoadFolderConfig(const std::string &folder_pat
       for (const auto &record : out_config->files) {
         if (!valid(record.name)) return VXCORE_ERR_INVALID_PARAM;
       }
+      // This is a private in-memory discovery view. A mutation must always
+      // edit the complete authoritative JSON, never serialize this projection.
+      const auto hidden = [&](const std::string &name) {
+        return !notebook_->IsHeadlessPathVisible(ConcatenatePaths(folder_path, name));
+      };
+      auto &folders = out_config->folders;
+      folders.erase(std::remove_if(folders.begin(), folders.end(), hidden), folders.end());
+      auto &files = out_config->files;
+      files.erase(std::remove_if(files.begin(), files.end(),
+                                 [&](const FileRecord &record) { return hidden(record.name); }),
+                  files.end());
     }
     return VXCORE_OK;
   } catch (const std::exception &) {
@@ -1180,66 +1191,10 @@ VxCoreError BundledFolderManager::CopyFolder(const std::string &src_path,
 VxCoreError BundledFolderManager::CreateFile(const std::string &folder_path,
                                              const std::string &file_name,
                                              std::string &out_file_id) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
-    return notebook_->CheckWritable();
-  }
-  VXCORE_LOG_INFO("Creating file");
-
-  const auto clean_folder_path = GetCleanRelativePath(folder_path);
-
-  std::string content_path = GetContentPath(clean_folder_path);
-  fs::path file_path = PathFromUtf8(content_path) / PathFromUtf8(file_name);
-
-  if (fs::exists(file_path)) {
-    VXCORE_LOG_WARN("CreateFile: file already exists");
-    return VXCORE_ERR_ALREADY_EXISTS;
-  }
-
-  FolderConfig *config = nullptr;
-  VxCoreError error = GetFolderConfig(clean_folder_path, &config);
-  if (error != VXCORE_OK) {
-    VXCORE_LOG_ERROR("CreateFile: failed to get folder config: error=%d", error);
-    return error;
-  }
-
-  if (FindFileRecord(*config, file_name)) {
-    VXCORE_LOG_WARN("CreateFile: file already exists in config");
-    return VXCORE_ERR_ALREADY_EXISTS;
-  }
-
-  try {
-    std::ofstream(file_path).close();
-    VXCORE_LOG_DEBUG("Created file");
-  } catch (const std::exception &) {
-    VXCORE_LOG_ERROR("Failed to create file");
-    return VXCORE_ERR_IO;
-  }
-
-  const auto ts = GetCurrentTimestampMillis();
-  config->files.emplace_back(file_name);
-  config->files.back().created_utc = ts;
-  config->files.back().modified_utc = ts;
-  config->modified_utc = ts;
-
-  error = SaveFolderConfig(clean_folder_path, *config);
-  if (error != VXCORE_OK) {
-    return error;
-  }
-
-  out_file_id = config->files.back().id;
-
-  // Write-through to MetadataStore
-  if (auto *store = notebook_->GetMetadataStore()) {
-    StoreFileRecord file_record = ToStoreFileRecord(config->files.back(), config->id);
-    if (!store->CreateFile(file_record)) {
-      VXCORE_LOG_WARN("Failed to create file in MetadataStore: id=%s", out_file_id.c_str());
-    }
-  }
-
-  auto file_rel_path = ConcatenatePaths(clean_folder_path, file_name);
-  EmitEvent(events::kFileCreated,
-            {{kJsonKeyNotebookId, notebook_->GetId()}, {"path", file_rel_path}});
-  return VXCORE_OK;
+  out_file_id.clear();
+  const auto folder = GetCleanRelativePath(folder_path);
+  if (folder.empty()) return VXCORE_ERR_INVALID_PARAM;
+  return ChangeFile(CanonicalizeMoveDirPath(folder), {}, file_name, &out_file_id);
 }
 
 VxCoreError BundledFolderManager::DeleteFile(const std::string &file_path) {
@@ -1573,95 +1528,9 @@ VxCoreError BundledFolderManager::GetFileMetadata(const std::string &file_path,
 
 VxCoreError BundledFolderManager::RenameFile(const std::string &file_path,
                                              const std::string &new_name) {
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
-    return notebook_->CheckWritable();
-  }
-  const auto clean_file_path = GetCleanRelativePath(file_path);
-
-  const auto [folder_path, old_name] = SplitPath(clean_file_path);
-  VXCORE_LOG_INFO("Renaming file");
-
-  FolderConfig *config = nullptr;
-  VxCoreError error = GetFolderConfig(folder_path, &config);
-  if (error != VXCORE_OK) {
-    return error;
-  }
-
-  FileRecord *file = FindFileRecord(*config, old_name);
-  if (!file) {
-    return VXCORE_ERR_NOT_FOUND;
-  }
-  const auto protection = file->CheckProtectionMetadata();
-  if (protection != VXCORE_OK) {
-    if (protection != VXCORE_ERR_ENCRYPTION_LOCKED) return protection;
-    auto renamed = *file;
-    renamed.name = new_name;
-    if (renamed.CheckProtectionMetadata() != VXCORE_ERR_ENCRYPTION_LOCKED) {
-      return VXCORE_ERR_ENCRYPTION_FORMAT;
-    }
-  }
-
-  FileRecord *existing_file = FindFileRecord(*config, new_name);
-  if (existing_file) {
-    return VXCORE_ERR_ALREADY_EXISTS;
-  }
-
-  const std::string content_path = GetContentPath(folder_path);
-  fs::path old_file_path = PathFromUtf8(content_path) / PathFromUtf8(old_name);
-  fs::path new_file_path = PathFromUtf8(content_path) / PathFromUtf8(new_name);
-
-  if (!fs::exists(old_file_path)) {
-    bool is_folder = false;
-    VxCoreError recheck = ReloadAndCheckIndexed(clean_file_path, &is_folder);
-    if (recheck != VXCORE_OK) {
-      return recheck;
-    }
-    if (is_folder) {
-      return VXCORE_ERR_NOT_FOUND;
-    }
-    if (!fs::exists(old_file_path)) {
-      return VXCORE_ERR_NODE_NOT_EXISTS;
-    }
-    // Content reappeared during reload; refresh pointers invalidated by ReloadAndCheckIndexed.
-    error = GetFolderConfig(folder_path, &config);
-    if (error != VXCORE_OK) {
-      return error;
-    }
-    file = FindFileRecord(*config, old_name);
-    if (!file) {
-      return VXCORE_ERR_NOT_FOUND;
-    }
-    if (FindFileRecord(*config, new_name)) {
-      return VXCORE_ERR_ALREADY_EXISTS;
-    }
-  }
-
-  error = RenameNodePath(old_file_path, new_file_path);
-  if (error != VXCORE_OK) {
-    return error;
-  }
-
-  file->name = new_name;
-  file->modified_utc = GetCurrentTimestampMillis();
-  config->modified_utc = file->modified_utc;
-
-  error = SaveFolderConfig(folder_path, *config);
-  if (error != VXCORE_OK) {
-    return error;
-  }
-
-  // Write-through to MetadataStore
-  if (auto *store = notebook_->GetMetadataStore()) {
-    if (!store->UpdateFile(file->id, file->name, file->modified_utc, file->metadata.dump())) {
-      VXCORE_LOG_WARN("Failed to update file in MetadataStore: id=%s", file->id.c_str());
-    }
-  }
-
-  VXCORE_LOG_INFO("RenameFile successful: id=%s", file->id.c_str());
-  EmitEvent(events::kFileMoved, {{kJsonKeyNotebookId, notebook_->GetId()},
-                                 {"oldPath", clean_file_path},
-                                 {"newPath", ConcatenatePaths(folder_path, new_name)}});
-  return VXCORE_OK;
+  const auto [folder, old_name] = SplitPath(GetCleanRelativePath(file_path));
+  if (old_name.empty()) return VXCORE_ERR_INVALID_PARAM;
+  return ChangeFile(folder, old_name, new_name, nullptr);
 }
 
 VxCoreError BundledFolderManager::MoveFile(const std::string &src_file_path,
@@ -2271,11 +2140,12 @@ VxCoreError BundledFolderManager::GetFileRecordForSearch(const std::string &file
 
 VxCoreError BundledFolderManager::PrepareTagFolder(const std::string &path,
                                                    const std::string &parent_id,
-                                                   std::unique_ptr<FolderConfig> &config) {
+                                                   std::unique_ptr<FolderConfig> &config,
+                                                   bool force_sync) {
   const auto error = LoadFolderConfig(path, config);
   if (error != VXCORE_OK) return error;
-  return SyncFolderToStore(path, *config, parent_id, false, false) ? VXCORE_OK
-                                                                   : VXCORE_ERR_DATABASE;
+  return SyncFolderToStore(path, *config, parent_id, force_sync, false) ? VXCORE_OK
+                                                                        : VXCORE_ERR_DATABASE;
 }
 
 void BundledFolderManager::ClearCache() { config_cache_.clear(); }
@@ -2905,6 +2775,100 @@ VxCoreError ImportCleanup(const fs::path &directory, const FileIdentity &identit
 
 }  // namespace
 
+VxCoreError BundledFolderManager::ChangeFile(const std::string &folder, const std::string &old_name,
+                                             const std::string &name, std::string *out_id) {
+  auto error = CheckFileChange(folder, old_name, name);
+  if (error != VXCORE_OK) return error;
+
+  // Edit the authoritative JSON, including unknown fields, rather than
+  // serializing a potentially stale cached folder over another writer's data.
+  FolderConfigChange change;
+  change.path = PathFromUtf8(GetConfigPath(folder));
+  error = ImportSafePath(PathFromUtf8(notebook_->GetRootFolder()), change.path);
+  if (error != VXCORE_OK) return error;
+  error = ImportReadBytes(change.path, change.before, static_cast<size_t>(-1));
+  if (error != VXCORE_OK) return error;
+  FolderConfig disk;
+  nlohmann::json json;
+  error = ImportParseConfig(change.before, disk, &json, &change.path);
+  if (error != VXCORE_OK) return error;
+  if (!AffectedConfigsHaveUniqueIds({&disk})) return VXCORE_ERR_INVALID_STATE;
+  const auto key = NormalizePathForComparison(name);
+  for (const auto &child : disk.folders) {
+    if (NormalizePathForComparison(child) == key) return VXCORE_ERR_ALREADY_EXISTS;
+  }
+  for (const auto &child : disk.files) {
+    if (child.name != old_name && NormalizePathForComparison(child.name) == key)
+      return VXCORE_ERR_ALREADY_EXISTS;
+  }
+
+  FolderConfig *cached = nullptr;
+  error = GetFolderConfig(folder, &cached);
+  if (error != VXCORE_OK) return error;
+  if (cached->id != disk.id) return VXCORE_ERR_FILE_CHANGED_OUTSIDE;
+  const bool create = old_name.empty();
+  FileRecord *file = nullptr;
+  if (create) {
+    file = &disk.files.emplace_back(name);
+    json[kJsonKeyFiles].push_back(file->ToJson());
+  } else {
+    file = FindFileRecord(disk, old_name);
+    if (!file) {
+      InvalidateCache(folder);
+      return VXCORE_ERR_NOT_FOUND;
+    }
+    const auto *previous = FindFileRecord(*cached, old_name);
+    if (!previous || previous->id != file->id) return VXCORE_ERR_FILE_CHANGED_OUTSIDE;
+    const auto protection = file->CheckProtectionMetadata();
+    if (protection != VXCORE_OK && protection != VXCORE_ERR_ENCRYPTION_LOCKED) return protection;
+    file->name = name;
+    if (protection == VXCORE_ERR_ENCRYPTION_LOCKED && file->CheckProtectionMetadata() != protection)
+      return VXCORE_ERR_ENCRYPTION_FORMAT;
+    std::error_code ec;
+    const auto source = PathFromUtf8(GetContentPath(folder)) / PathFromUtf8(old_name);
+    const auto status = fs::symlink_status(source, ec);
+    if (ec == std::errc::no_such_file_or_directory || status.type() == fs::file_type::not_found)
+      return VXCORE_ERR_NODE_NOT_EXISTS;
+    if (ec || !fs::is_regular_file(status)) return VXCORE_ERR_IO;
+    file->modified_utc = GetCurrentTimestampMillis();
+    auto &entry = json[kJsonKeyFiles][static_cast<size_t>(file - disk.files.data())];
+    entry[kJsonKeyName] = name;
+    entry[kJsonKeyModifiedUtc] = file->modified_utc;
+  }
+  disk.modified_utc = file->modified_utc;
+  json[kJsonKeyModifiedUtc] = disk.modified_utc;
+  change.after = json.dump(2);
+  auto record = ToStoreFileRecord(*file, disk.id);
+  error = CommitFileChange(folder, old_name, record, &change);
+  if (error != VXCORE_OK) {
+    InvalidateCache(folder);
+    return error;
+  }
+  if (notebook_->IsHeadless()) {
+    // The disk snapshot also contains entries outside this registration.
+    InvalidateCache(folder);
+  } else {
+    *cached = std::move(disk);
+  }
+  if (out_id) *out_id = std::move(record.id);
+  try {
+    const auto target = ConcatenatePaths(folder, name);
+    EmitEvent(events::kFolderConfigChanged,
+              {{kJsonKeyNotebookId, notebook_->GetId()}, {"path", folder}});
+    if (create) {
+      EmitEvent(events::kFileCreated, {{kJsonKeyNotebookId, notebook_->GetId()}, {"path", target}});
+    } else {
+      EmitEvent(events::kFileMoved, {{kJsonKeyNotebookId, notebook_->GetId()},
+                                     {"oldPath", ConcatenatePaths(folder, old_name)},
+                                     {"newPath", target}});
+    }
+  } catch (const std::exception &) {
+    // A failing event listener cannot turn a durable mutation into a clean rejection.
+    return VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
+  }
+  return VXCORE_OK;
+}
+
 VxCoreError BundledFolderManager::SaveFolderConfigAtomic(const std::string &folder_path,
                                                          const FolderConfig &config,
                                                          bool emit_event) {
@@ -3193,6 +3157,7 @@ VxCoreError BundledFolderManager::CompleteNoteLinkSave(const std::string &path) 
 VxCoreError BundledFolderManager::DetectNodeTypeDirect(const std::string &path,
                                                        NodeType &out_type) const {
   const auto clean = GetCleanRelativePath(path);
+  if (!notebook_->IsHeadlessPathVisible(clean)) return VXCORE_ERR_NOT_FOUND;
   if (clean.empty() || clean == ".") {
     out_type = NodeType::Folder;
     return VXCORE_OK;
@@ -3237,6 +3202,7 @@ VxCoreError BundledFolderManager::ReadFileRecordDirect(const std::string &file_p
   if (out_parent_id) out_parent_id->clear();
   const auto clean = GetCleanRelativePath(file_path);
   if (clean.empty() || clean == ".") return VXCORE_ERR_INVALID_PARAM;
+  if (!notebook_->IsHeadlessPathVisible(clean)) return VXCORE_ERR_NOT_FOUND;
   const auto [folder_path, file_name] = SplitPath(clean);
   const auto config_path = PathFromUtf8(GetConfigPath(folder_path));
   std::error_code ec;
@@ -4967,6 +4933,9 @@ VxCoreError BundledFolderManager::ListExternalNodes(const std::string &folder_pa
   try {
     for (const auto &entry : fs::directory_iterator(content_fs_path)) {
       std::string entry_name = PathToUtf8(entry.path().filename());
+      if (notebook_->IsHeadless() &&
+          !notebook_->IsHeadlessPathVisible(ConcatenatePaths(clean_path, entry_name)))
+        continue;
 
       // Skip hidden files/folders (starting with '.')
       if (entry_name.empty() || entry_name[0] == '.') {

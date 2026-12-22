@@ -259,6 +259,10 @@ class SyncManager {
   // Wave 14: introduced to fix the GUI-vs-worker op_mutex_ race that produced
   // persistent VXCORE_ERR_SYNC_IN_PROGRESS on every Sync Now click.
   VXCORE_API bool IsRegistered(const std::string &notebook_id) const;
+  // The read-through config cache can be invalidated and repopulated from a
+  // changed notebook. Only the backend's published route can acknowledge a sync.
+  bool RegisteredRouteMatches(const std::string &notebook_id, const std::string &backend,
+                              const std::string &destination) const;
 
   // Consumed by the C wrapper on the operation thread; key is notebook ID or clone target.
   std::string TakeLastError(const std::string &operation_key);
@@ -364,6 +368,7 @@ class SyncManager {
   // until publication or rollback so a prepared handle cannot overlap it.
   std::unordered_set<std::string> registrations_;
   std::unordered_map<std::string, std::unique_ptr<ISyncBackend>> backends_;
+  std::unordered_map<std::string, std::pair<std::string, std::string>> registered_routes_;
   std::unordered_map<std::string, std::string> last_errors_;
   std::unordered_map<std::string, SyncState> states_;
   struct DeferredApplyState {

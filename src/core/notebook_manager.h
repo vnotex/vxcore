@@ -9,7 +9,7 @@
 
 #include "note_links.h"
 #include "notebook.h"
-#include "vxcore/vxcore_types.h"
+#include "vxcore/vxcore.h"
 
 namespace vxcore {
 
@@ -27,6 +27,13 @@ class NotebookManager {
 
   VxCoreError LoadOpenNotebooks(const char *const *notebook_ids, size_t count);
   VxCoreError AdmitNotebook(const std::string &root_folder) const;
+  VxCoreError SetDavUrlNormalizer(VxCoreDavUrlNormalizer normalize) {
+    if (!dav_url_normalizer_) dav_url_normalizer_ = normalize;
+    return dav_url_normalizer_ == normalize ? VXCORE_OK : VXCORE_ERR_INVALID_STATE;
+  }
+  VxCoreDavUrlNormalizer DavUrlNormalizer() const { return dav_url_normalizer_; }
+  VxCoreError PrepareOfflineWrite(const std::string &notebook_id, std::string source,
+                                  std::string target);
 
   VxCoreError CreateNotebook(const std::string &root_folder, NotebookType type,
                              const std::string &config_json, std::string &out_notebook_id);
@@ -150,6 +157,7 @@ class NotebookManager {
   ConfigManager *config_manager_ = nullptr;
   VxCoreNotebookAdmission admission_;
   void *admission_userdata_;
+  VxCoreDavUrlNormalizer dav_url_normalizer_ = nullptr;
   EventManager *event_manager_ = nullptr;
   // Atomic shared_ptr access is used only by encryption entry points. The sparse
   // session owns setup tombstones and protected owners, not ordinary notebooks.

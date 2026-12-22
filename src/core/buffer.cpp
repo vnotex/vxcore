@@ -48,6 +48,37 @@ VxCoreError ProtectedBufferOperation(Function &&function) {
   }
 }
 
+// A short-lived writer has no editor or recovery buffer left after exit. Never
+// truncate the saved note. Desktop providers retain their in-place link semantics.
+VxCoreError SaveOffline(const Notebook &notebook, const std::string &relative,
+                        const std::string &full_path, const std::vector<uint8_t> &bytes,
+                        const EncryptedNote::Fingerprint &expected) {
+  const auto path = PathFromUtf8(full_path);
+  FileIdentity original, current;
+  auto error = GetFileIdentity(path, original, FileAccess::kPrivate);
+  if (error != VXCORE_OK) return error;
+  AtomicFileWriter writer(path, FileAccess::kPrivate);
+  error = writer.Open(AtomicFileWriter::Staging::Note);
+  if (error != VXCORE_OK) return error;
+  error = writer.Write(bytes.data(), bytes.size());
+  if (error != VXCORE_OK) return error;
+  VXCORE_LOG_DEBUG("Staged offline note content");
+  // The queue verified that the loaded raw bytes matched the caller's
+  // validator. Recheck that same baseline after staging, including on retries:
+  // an in-place editor can change the bytes without changing file identity.
+  return writer.Commit([&]() -> VxCoreError {
+    const auto check = notebook.CheckFileWrite(relative, {});
+    if (check != VXCORE_OK) return check;
+    EncryptedNote::Fingerprint actual;
+    const auto read = EncryptedNote::FingerprintObject(path, actual);
+    if (read != VXCORE_OK) return read;
+    if (actual != expected || GetFileIdentity(path, current, FileAccess::kPrivate) != VXCORE_OK ||
+        !original.SameObject(current) || current.links != 1)
+      return VXCORE_ERR_FILE_CHANGED_OUTSIDE;
+    return VXCORE_OK;
+  });
+}
+
 // Collapse CRLF and lone CR to a single LF so two byte streams that differ only
 // in line-ending convention compare equal. Used by the external-change detector
 // to tolerate line-ending-only rewrites from external editors. (VNote's git sync
@@ -544,7 +575,7 @@ VxCoreError Buffer::LoadContent(const std::string &full_path) {
     state_ = VXCORE_BUFFER_NORMAL;
     modified_ = false;
     content_loaded_ = true;
-    if (notebook_ && notebook_->GetType() == NotebookType::Bundled) {
+    if (notebook_ && (notebook_->IsHeadless() || notebook_->GetType() == NotebookType::Bundled)) {
       step.Next(ReadStage::Hash);
       crypto_hash_sha256(saved_body_hash_.data(), content_.data(), content_.size());
       has_saved_body_hash_ = true;
@@ -572,8 +603,9 @@ VxCoreError Buffer::SaveContent(const std::string &full_path) {
   if (is_virtual_) {
     return VXCORE_OK;
   }
-  if (notebook_ && notebook_->CheckWritable() != VXCORE_OK) {
-    return notebook_->CheckWritable();
+  if (notebook_) {
+    const auto error = notebook_->CheckFileWrite(file_path_, {});
+    if (error != VXCORE_OK) return error;
   }
 
   if (is_encrypted_) {
@@ -601,10 +633,15 @@ VxCoreError Buffer::SaveContent(const std::string &full_path) {
   }
 
   try {
-    const auto error = provider_ ? provider_->SaveContent(full_path, content_)
-                                 : SaveBufferFileContent(full_path, content_);
+    const bool offline = notebook_ && notebook_->IsHeadless();
+    if (offline && !has_saved_body_hash_) return VXCORE_ERR_INVALID_STATE;
+    const auto error =
+        offline     ? SaveOffline(*notebook_, file_path_, full_path, content_, saved_body_hash_)
+        : provider_ ? provider_->SaveContent(full_path, content_)
+                    : SaveBufferFileContent(full_path, content_);
     if (error != VXCORE_OK) {
-      state_ = VXCORE_BUFFER_SAVE_FAILED;
+      state_ = offline && error == VXCORE_ERR_FILE_CHANGED_OUTSIDE ? VXCORE_BUFFER_FILE_CHANGED
+                                                                   : VXCORE_BUFFER_SAVE_FAILED;
       return error;
     }
     auto ftime = std::filesystem::last_write_time(PathFromUtf8(full_path));
@@ -613,7 +650,7 @@ VxCoreError Buffer::SaveContent(const std::string &full_path) {
 
     state_ = VXCORE_BUFFER_NORMAL;
     modified_ = false;
-    if (notebook_ && notebook_->GetType() == NotebookType::Bundled) {
+    if (offline || (notebook_ && notebook_->GetType() == NotebookType::Bundled)) {
       crypto_hash_sha256(saved_body_hash_.data(), content_.data(), content_.size());
       has_saved_body_hash_ = true;
     }

@@ -68,6 +68,10 @@ typedef enum {
   // An incomplete/conflicting note-body/link-metadata transaction needs guarded recovery.
   VXCORE_ERR_NOTE_LINK_RECOVERY_REQUIRED = 37,
   VXCORE_ERR_BUSY = 38,
+  // A create/rename published a file and could not establish a clean rollback.
+  VXCORE_ERR_MUTATION_RECOVERY_REQUIRED = 39,
+  // An offline intent needs recovery. This call left no published note change.
+  VXCORE_ERR_INTENT_RECOVERY_REQUIRED = 40,
   VXCORE_ERR_UNKNOWN = 999
 } VxCoreError;
 

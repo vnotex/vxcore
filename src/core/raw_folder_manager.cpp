@@ -54,6 +54,19 @@ bool IsIgnoredRawEntryName(const std::string &name, const std::vector<std::strin
   return !ignored.empty() && MatchesPatterns(name, ignored);
 }
 
+bool IsIgnoredRawDestination(const Notebook &notebook, const std::string &folder,
+                             const std::string &name) {
+  const auto &ignored = notebook.GetConfig().ignored;
+  if (IsIgnoredRawEntryName(name, ignored) || MatchesPatternCaseInsensitive(name, "*.vswp"))
+    return true;
+  if (folder != ".") {
+    for (const auto &part : SplitPathComponents(folder)) {
+      if (IsIgnoredRawEntryName(part, ignored)) return true;
+    }
+  }
+  return false;
+}
+
 #ifdef _WIN32
 std::wstring Utf8ToWideLocal(const std::string &utf8) {
   if (utf8.empty()) {
@@ -144,10 +157,7 @@ VxCoreError RawFolderManager::EnsureFolderAncestorChain(const std::string &folde
   if (clean_path.empty() || clean_path == ".") {
     return VXCORE_OK;
   }
-  if (notebook_->IsHeadless() && (PathFromUtf8(clean_path).has_root_path() ||
-                                  CheckReparsePoint(notebook_->GetAbsolutePath(clean_path),
-                                                    FileAccess::kPrivate) != ReparseState::kNo))
-    return VXCORE_ERR_NOT_FOUND;
+  if (!notebook_->IsHeadlessPathVisible(clean_path)) return VXCORE_ERR_NOT_FOUND;
 
   auto *store = notebook_->GetMetadataStore();
   if (!store) {
@@ -160,12 +170,6 @@ VxCoreError RawFolderManager::EnsureFolderAncestorChain(const std::string &folde
   std::string current_path;
 
   for (const auto &component : components) {
-    // A previously indexed UUID can address a descendant without listing the
-    // ignored parent first. Apply the same visibility rule on direct reads.
-    if (notebook_->IsHeadless() &&
-        IsIgnoredRawEntryName(component, notebook_->GetConfig().ignored)) {
-      return VXCORE_ERR_NOT_FOUND;
-    }
     current_path = current_path.empty() ? component : ConcatenatePaths(current_path, component);
 
     // Look for existing folder by scanning parent's children
@@ -214,6 +218,7 @@ VxCoreError RawFolderManager::SyncFolderFromFilesystem(const std::string &folder
                                                        bool populate_fs_times) {
   out_contents.files.clear();
   out_contents.folders.clear();
+  if (OfflineChangePending()) return VXCORE_ERR_INTENT_RECOVERY_REQUIRED;
 
   auto *store = notebook_->GetMetadataStore();
   if (!store) {
@@ -281,15 +286,13 @@ VxCoreError RawFolderManager::SyncFolderFromFilesystem(const std::string &folder
   try {
     for (const auto &entry : fs::directory_iterator(abs_fs_path)) {
       std::string entry_name = PathToUtf8(entry.path().filename());
-      if (notebook_->IsHeadless()) {
-        const auto link = CheckReparsePoint(PathToUtf8(entry.path()));
-        if (link == ReparseState::kError) return VXCORE_ERR_IO;
-        if (link == ReparseState::kYes) {
-          // Skip redirects without deleting previously recorded identities.
-          if (db_file_map.count(entry_name)) ignored_existing_files.insert(entry_name);
-          if (db_folder_map.count(entry_name)) ignored_existing_folders.insert(entry_name);
-          continue;
-        }
+      if (notebook_->IsHeadless() &&
+          !notebook_->IsHeadlessPathVisible(ConcatenatePaths(clean_path, entry_name))) {
+        // A denied or aliased entry is not stale. Keep its UUID and subtree
+        // for the desktop, without indexing or descending into it here.
+        if (db_file_map.count(entry_name)) ignored_existing_files.insert(entry_name);
+        if (db_folder_map.count(entry_name)) ignored_existing_folders.insert(entry_name);
+        continue;
       }
 
       // Hidden and ignored entries still exist. They are not stale DB rows:
@@ -576,6 +579,9 @@ VxCoreError RawFolderManager::GetFolderConfig(const std::string &folder_path,
       is_root ? root_folder_id_ : FindFolderIdByPath(store, root_folder_id_, clean_path);
   auto db_subfolders = store->ListFolders(folder_id_for_children);
   for (const auto &sf : db_subfolders) {
+    if (notebook_->IsHeadless() &&
+        !notebook_->IsHeadlessPathVisible(ConcatenatePaths(clean_path, sf.name)))
+      continue;
     config.folders.push_back(sf.name);
   }
 
@@ -1138,67 +1144,25 @@ VxCoreError RawFolderManager::CopyFolder(const std::string &src_path,
 
 VxCoreError RawFolderManager::CreateFile(const std::string &folder_path,
                                          const std::string &file_name, std::string &out_file_id) {
-  if (notebook_->IsReadOnly()) {
-    return VXCORE_ERR_READ_ONLY;
-  }
+  out_file_id.clear();
+  auto folder = GetCleanRelativePath(folder_path);
+  if (!folder.empty() && folder.back() == '/') folder.pop_back();
+  auto error = CheckFileChange(folder, {}, file_name);
+  if (error != VXCORE_OK) return error;
+  if (IsIgnoredRawDestination(*notebook_, folder, file_name)) return VXCORE_ERR_UNSUPPORTED;
+  error = EnsureFolderAncestorChain(folder);
+  if (error != VXCORE_OK) return error;
+
+  StoreFileRecord file;
+  file.folder_id = FindFolderIdByPath(notebook_->GetMetadataStore(), root_folder_id_, folder);
+  file.id = GenerateUUID();
+  file.name = file_name;
+  file.created_utc = file.modified_utc = GetCurrentTimestampMillis();
+  file.metadata = "{}";
   SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
-  VxCoreError err = InitRootFolder();
-  if (err != VXCORE_OK) {
-    return err;
-  }
-
-  const auto clean_folder = GetCleanRelativePath(folder_path);
-  const bool is_root = clean_folder.empty() || clean_folder == ".";
-  const std::string folder_abs = is_root
-                                     ? notebook_->GetRootFolder()
-                                     : ConcatenatePaths(notebook_->GetRootFolder(), clean_folder);
-  const std::string file_abs = ConcatenatePaths(folder_abs, file_name);
-  auto fs_file = PathFromUtf8(file_abs);
-
-  if (fs::exists(fs_file)) {
-    VXCORE_LOG_WARN("CreateFile: file already exists");
-    return VXCORE_ERR_ALREADY_EXISTS;
-  }
-
-  // Filesystem first
-  try {
-    std::ofstream(fs_file).close();
-    VXCORE_LOG_DEBUG("Created file");
-  } catch (const std::exception &) {
-    VXCORE_LOG_ERROR("Failed to create file");
-    return VXCORE_ERR_IO;
-  }
-
-  // DB second
-  auto *store = notebook_->GetMetadataStore();
-  if (store) {
-    err = EnsureFolderAncestorChain(clean_folder);
-    if (err != VXCORE_OK) {
-      VXCORE_LOG_WARN("CreateFile: failed to ensure ancestor chain: error=%d", err);
-    } else {
-      std::string folder_id = FindFolderIdByPath(store, root_folder_id_, clean_folder);
-      if (!folder_id.empty()) {
-        auto now = GetCurrentTimestampMillis();
-        out_file_id = GenerateUUID();
-        StoreFileRecord record;
-        record.id = out_file_id;
-        record.folder_id = folder_id;
-        record.name = file_name;
-        record.created_utc = now;
-        record.modified_utc = now;
-        record.metadata = "{}";
-        if (!store->CreateFile(record)) {
-          VXCORE_LOG_WARN("Failed to create file in MetadataStore: id=%s", out_file_id.c_str());
-        }
-      }
-    }
-  }
-
-  if (out_file_id.empty()) {
-    out_file_id = GenerateUUID();
-  }
-
-  return VXCORE_OK;
+  error = CommitFileChange(folder, {}, file);
+  if (error == VXCORE_OK) out_file_id = std::move(file.id);
+  return error;
 }
 
 VxCoreError RawFolderManager::DeleteFile(const std::string &file_path) {
@@ -1400,6 +1364,7 @@ VxCoreError RawFolderManager::GetFileMetadata(const std::string &file_path,
   }
 
   const auto clean_path = GetCleanRelativePath(file_path);
+  if (!notebook_->IsHeadlessPathVisible(clean_path)) return VXCORE_ERR_NOT_FOUND;
   const auto [folder_path, file_name] = SplitPath(clean_path);
 
   // Ensure ancestor chain + sync to discover the file in DB
@@ -1437,56 +1402,21 @@ VxCoreError RawFolderManager::GetFileMetadata(const std::string &file_path,
 
 VxCoreError RawFolderManager::RenameFile(const std::string &file_path,
                                          const std::string &new_name) {
-  if (notebook_->IsReadOnly()) {
-    return VXCORE_ERR_READ_ONLY;
-  }
-  SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
-  VxCoreError err = InitRootFolder();
-  if (err != VXCORE_OK) {
-    return err;
-  }
-
   const auto clean_path = GetCleanRelativePath(file_path);
-  const auto [folder_path, old_name] = SplitPath(clean_path);
-  VXCORE_LOG_INFO("Renaming file");
-
-  const bool is_root = folder_path.empty() || folder_path == ".";
-  const std::string folder_abs = is_root
-                                     ? notebook_->GetRootFolder()
-                                     : ConcatenatePaths(notebook_->GetRootFolder(), folder_path);
-  const std::string old_abs = ConcatenatePaths(folder_abs, old_name);
-  const std::string new_abs = ConcatenatePaths(folder_abs, new_name);
-  auto fs_old = PathFromUtf8(old_abs);
-  auto fs_new = PathFromUtf8(new_abs);
-
-  if (!fs::exists(fs_old)) {
-    return VXCORE_ERR_NOT_FOUND;
-  }
-
-  err = RenameNodePath(fs_old, fs_new);
-  if (err != VXCORE_OK) {
-    return err;
-  }
-
-  // DB second — UUID preserved
-  auto *store = notebook_->GetMetadataStore();
-  if (store) {
-    std::string file_id = FindFileIdByPath(store, root_folder_id_, clean_path);
-    if (!file_id.empty()) {
-      // Preserve existing node metadata (e.g. Mark colors) and the DB timestamp
-      // fallback; only the name changes. Raw reads timestamps from the filesystem,
-      // so rename must not bump modified.
-      auto existing = store->GetFile(file_id);
-      const std::string metadata = existing ? existing->metadata : std::string("{}");
-      const int64_t modified = existing ? existing->modified_utc : GetCurrentTimestampMillis();
-      if (!store->UpdateFile(file_id, new_name, modified, metadata)) {
-        VXCORE_LOG_WARN("Failed to update file in MetadataStore: id=%s", file_id.c_str());
-      }
-    }
-  }
-
-  VXCORE_LOG_INFO("RenameFile successful");
-  return VXCORE_OK;
+  const auto [folder, old_name] = SplitPath(clean_path);
+  if (old_name.empty()) return VXCORE_ERR_INVALID_PARAM;
+  auto error = CheckFileChange(folder, old_name, new_name);
+  if (error != VXCORE_OK) return error;
+  if (IsIgnoredRawDestination(*notebook_, folder, new_name)) return VXCORE_ERR_UNSUPPORTED;
+  error = EnsureFolderAncestorChain(folder);
+  if (error != VXCORE_OK) return error;
+  auto file = notebook_->GetMetadataStore()->GetFileByPath(clean_path);
+  if (!file) return VXCORE_ERR_NOT_FOUND;
+  // The raw database is authoritative for identity and metadata. A rename
+  // must leave its timestamp fallback, annotations and associations intact.
+  file->name = new_name;
+  SearchCacheGuard invalidate_guard{[this]() { InvalidateSearchCache(); }};
+  return CommitFileChange(folder, old_name, *file);
 }
 
 VxCoreError RawFolderManager::MoveFile(const std::string &file_path,
@@ -2238,7 +2168,9 @@ VxCoreError RawFolderManager::ListFolderContents(const std::string &folder_path,
   // stale)
   const std::vector<std::string> ignored = notebook_->GetConfig().ignored;
   for (const auto &sf : db_folders) {
-    if (IsIgnoredRawEntryName(sf.name, ignored)) {
+    if (IsIgnoredRawEntryName(sf.name, ignored) ||
+        (notebook_->IsHeadless() &&
+         !notebook_->IsHeadlessPathVisible(ConcatenatePaths(clean_path, sf.name)))) {
       continue;
     }
     if (!include_folders_info) {
@@ -2279,6 +2211,7 @@ VxCoreError RawFolderManager::ListFolderContentsForSearch(
   }
 
   const auto clean_path = GetCleanRelativePath(folder_path);
+  if (!notebook_->IsHeadlessPathVisible(clean_path)) return VXCORE_ERR_NOT_FOUND;
   const bool is_root = clean_path.empty() || clean_path == ".";
   const std::string cache_key = is_root ? "." : clean_path;
   const std::string abs_path_str = is_root
@@ -2467,6 +2400,9 @@ VxCoreError RawFolderManager::ListFolderContentsForSearch(
     if (is_cancelled && is_cancelled()) {
       return VXCORE_ERR_CANCELLED;
     }
+    if (notebook_->IsHeadless() &&
+        !notebook_->IsHeadlessPathVisible(ConcatenatePaths(clean_path, file_name)))
+      continue;
     FileRecord fr;
     fr.name = std::move(file_name);
     fr.metadata = nlohmann::json::object();
@@ -2482,6 +2418,9 @@ VxCoreError RawFolderManager::ListFolderContentsForSearch(
     if (is_cancelled && is_cancelled()) {
       return VXCORE_ERR_CANCELLED;
     }
+    if (notebook_->IsHeadless() &&
+        !notebook_->IsHeadlessPathVisible(ConcatenatePaths(clean_path, folder_name)))
+      continue;
     if (!include_folders_info || !populate_timestamps) {
       out_contents.folders.emplace_back(std::move(folder_name));
     } else {
@@ -2500,7 +2439,7 @@ VxCoreError RawFolderManager::GetFileRecordForSearch(const std::string &file_pat
                                                      bool populate_timestamps,
                                                      FileRecord &out_record) {
   const auto clean_path = GetCleanRelativePath(file_path);
-  if (clean_path.empty() || clean_path == ".") {
+  if (clean_path.empty() || clean_path == "." || !notebook_->IsHeadlessPathVisible(clean_path)) {
     return VXCORE_ERR_NOT_FOUND;
   }
   const std::string abs_path = ConcatenatePaths(notebook_->GetRootFolder(), clean_path);

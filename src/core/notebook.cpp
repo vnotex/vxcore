@@ -3,6 +3,10 @@
 #include <vxcore/notebook_json_keys.h>
 #include <vxcore/vxcore_types.h>
 
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -533,6 +537,138 @@ int64_t Notebook::GetLastSyncUtc() const {
 void Notebook::SetReadOnly(bool read_only) noexcept { read_only_ = read_only; }
 
 bool Notebook::IsReadOnly() const noexcept { return headless_ || read_only_; }
+
+std::string Notebook::HeadlessPathKey(const std::string &path) {
+#ifdef __APPLE__
+  // Default macOS volumes accept case and normalization aliases in both
+  // physical registration boundaries and notebook-relative names.
+  const auto text = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8 *>(path.data()),
+                                            path.size(), kCFStringEncodingUTF8, false);
+  if (!text) throw std::invalid_argument("Invalid notebook path");
+  const auto key = CFStringCreateMutableCopy(nullptr, 0, text);
+  CFRelease(text);
+  if (!key) throw std::bad_alloc();
+  CFStringNormalize(key, kCFStringNormalizationFormD);
+  CFStringFold(key, kCFCompareCaseInsensitive, nullptr);
+  const auto length = CFStringGetLength(key);
+  std::string result(CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8), '\0');
+  CFIndex used = 0;
+  const auto count =
+      CFStringGetBytes(key, CFRangeMake(0, length), kCFStringEncodingUTF8, 0, false,
+                       reinterpret_cast<UInt8 *>(result.data()), result.size(), &used);
+  CFRelease(key);
+  if (count != length) throw std::invalid_argument("Invalid notebook path");
+  result.resize(used);
+  return result;
+#else
+  return NormalizePathForComparison(path);
+#endif
+}
+
+bool Notebook::IsHeadlessControlPath(const std::filesystem::path &path) {
+  for (const auto &part : path) {
+    if (ToLowerString(PathToUtf8(part)) == "vx_notebook") return true;
+  }
+  return false;
+}
+
+bool Notebook::IsHeadlessAlias(const std::filesystem::path &existing) {
+#ifdef _WIN32
+  // An 8.3 spelling can miss both the registry and vx_notebook comparisons.
+  // Only resolve a spelling after no-follow validation; a literal '~' in a
+  // notebook name is not by itself an alias.
+  if (existing.native().find(L'~') != std::wstring::npos) {
+    std::error_code ec;
+    const auto actual = std::filesystem::canonical(existing, ec);
+    return ec || HeadlessPathKey(CleanFsPath(actual)) != HeadlessPathKey(CleanFsPath(existing));
+  }
+#else
+  (void)existing;
+#endif
+  return false;
+}
+
+VxCoreError Notebook::CheckHeadlessPath(const std::string &name,
+                                        const std::filesystem::path &relative) const {
+  if (relative.has_root_path() || name.find_first_of(":\\\0", 0, 3) != std::string::npos)
+    return VXCORE_ERR_INVALID_PARAM;
+  if (IsHeadlessControlPath(relative)) return VXCORE_ERR_UNSUPPORTED;
+  for (const auto &part : relative) {
+    const auto &text = part.native();
+    if (text.empty() || text.front() == '.' || text.back() == '.' || text.back() == ' ')
+      return VXCORE_ERR_INVALID_PARAM;
+    if (type_ == NotebookType::Raw && MatchesPatterns(PathToUtf8(part), config_.ignored))
+      return VXCORE_ERR_UNSUPPORTED;
+  }
+  if (!nested_roots_.empty()) {
+    const auto key = HeadlessPathKey(name);
+    for (const auto &root : nested_roots_) {
+      if (key.compare(0, root.size(), root) == 0 &&
+          (key.size() == root.size() || key[root.size()] == '/'))
+        return VXCORE_ERR_NOT_FOUND;
+    }
+  }
+  return VXCORE_OK;
+}
+
+bool Notebook::IsHeadlessPathVisible(const std::string &relative_path, bool *is_folder) const {
+  if (!headless_) return true;
+  const bool root = relative_path.empty() || relative_path == ".";
+  auto path = PathFromUtf8(root_folder_);
+  if (!root) {
+    const auto relative = PathFromUtf8(relative_path);
+    if (CheckHeadlessPath(relative_path, relative) != VXCORE_OK) return false;
+    path /= relative;
+  }
+  FileIdentity identity;
+  if (GetFileIdentity(path, identity, FileAccess::kPrivate) != VXCORE_OK ||
+      (!identity.directory && identity.links != 1) || IsHeadlessAlias(path))
+    return false;
+  if (is_folder) *is_folder = identity.directory;
+  return true;
+}
+
+VxCoreError Notebook::ValidateOfflineFiles(const std::string &source,
+                                           const std::string &target) const {
+  if (read_only_) return VXCORE_ERR_READ_ONLY;
+  if (encryption_recovery_required_) return VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED;
+  if (IsSyncApplyInProgress()) return VXCORE_ERR_SYNC_IN_PROGRESS;
+  if (source.empty() && target.empty()) return VXCORE_ERR_INVALID_PARAM;
+  const auto root = PathFromUtf8(root_folder_);
+  for (const auto *name : {&source, &target}) {
+    if (name->empty()) continue;
+    const auto relative = PathFromUtf8(*name);
+    const auto check = CheckHeadlessPath(*name, relative);
+    if (check != VXCORE_OK) return check;
+    if (CleanFsPath(relative) != *name) return VXCORE_ERR_INVALID_PARAM;
+    const auto suffix = ToLowerString(PathToUtf8(relative.extension()));
+    if (suffix == ".vswp" || suffix == ".vne") return VXCORE_ERR_UNSUPPORTED;
+    const auto path = root / relative;
+    const auto parent = path.parent_path();
+    if (!private_io::IsDirectory(parent) || IsHeadlessAlias(parent)) return VXCORE_ERR_NOT_FOUND;
+    if (private_io::Exists(root / PathFromUtf8(*name + ".vswp"))) return VXCORE_ERR_BUSY;
+    if (name == &source) {
+      FileIdentity identity;
+      const auto error = GetFileIdentity(path, identity, FileAccess::kPrivate);
+      if (error != VXCORE_OK) return error;
+      if (identity.directory || identity.links != 1 || IsHeadlessAlias(path))
+        return VXCORE_ERR_UNSUPPORTED;
+    } else if (private_io::Exists(path) &&
+               NormalizePathForComparison(source) != NormalizePathForComparison(target)) {
+      return VXCORE_ERR_ALREADY_EXISTS;
+    }
+  }
+  if (!source.empty() && !target.empty() && SplitPath(source).first != SplitPath(target).first)
+    return VXCORE_ERR_INVALID_PARAM;
+  return VXCORE_OK;
+}
+
+VxCoreError Notebook::CheckFileWrite(const std::string &source, const std::string &target) const {
+  if (!headless_) return CheckWritable();
+  if (source != offline_source_ || target != offline_target_) return VXCORE_ERR_READ_ONLY;
+  // Hooks run after authorization. Recheck physical paths and backup interlocks.
+  return ValidateOfflineFiles(source, target);
+}
 
 void Notebook::SetTrusted(bool trusted) noexcept { trusted_ = trusted; }
 

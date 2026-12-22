@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "vxcore/vxcore_types.h"
+#include "vxcore/vxcore.h"
 
 namespace vxcore {
 
@@ -72,6 +72,10 @@ struct SyncCloneLimits {
   uint64_t max_depth = 0;
   uint64_t max_path_bytes = 0;
 };
+
+// Destination identity only; does not authorize a provider or endpoint.
+std::string SyncRouteIdentity(const std::string &backend, const std::string &remote_url,
+                              VxCoreDavUrlNormalizer normalize);
 
 struct SyncConfig {
   // NOTE (F3.3): the legacy `enabled` flag was removed. Registration in

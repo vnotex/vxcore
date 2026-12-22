@@ -115,7 +115,7 @@ class BundledFolderManager : public FolderManager {
                                      FileRecord &out_record) override;
   // Owner-only: publish one folder, leaving its children for the next index step.
   VxCoreError PrepareTagFolder(const std::string &path, const std::string &parent_id,
-                               std::unique_ptr<FolderConfig> &config);
+                               std::unique_ptr<FolderConfig> &config, bool force_sync = false);
 
   VxCoreError SetChildrenOrder(const std::string &folder_path,
                                const std::string &ordered_json) override;
@@ -228,6 +228,8 @@ class BundledFolderManager : public FolderManager {
                                      bool allow_missing_config);
 
  private:
+  VxCoreError ChangeFile(const std::string &folder, const std::string &old_name,
+                         const std::string &name, std::string *out_id);
   VxCoreError RecycleProtectedNode(const std::string &path, bool folder);
   VxCoreError MoveProtectedFile(const std::string &path, const std::string &destination_folder);
   VxCoreError CommitProtectedRelocation(nlohmann::json &journal);

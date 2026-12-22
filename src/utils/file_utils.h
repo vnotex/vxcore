@@ -206,18 +206,33 @@ class AtomicFileWriter final {
   AtomicFileWriter(const AtomicFileWriter &) = delete;
   AtomicFileWriter &operator=(const AtomicFileWriter &) = delete;
 
-  VxCoreError Open();
+  // A killed process may leave its sibling behind. Note staging must stay
+  // outside notebook discovery and synchronization even in that case.
+  enum class Staging { Default, Note };
+  VxCoreError Open(Staging staging = Staging::Default);
+  // Private writers capture the open sibling's identity before publication.
+  // A durable intent can thus identify even a newly created, still-empty file.
+  const FileIdentity &StagedIdentity() const { return temp_identity_; }
+  const std::filesystem::path &StagedPath() const { return temp_path_; }
   VxCoreError Write(const void *data, size_t size);
-  VxCoreError Commit();
+  // Runs after flushing the staged bytes, immediately before each rename attempt.
+  VxCoreError Commit(const std::function<VxCoreError()> &before_replace = {});
   // Publishes only to an absent destination. A post-publication directory-flush
   // error retains the complete destination for reconciliation, including on destruction.
-  VxCoreError CommitNoReplace();
+  // If requested, return the open file's identity only once published, even if
+  // the subsequent flush fails. An empty identity means nothing was published.
+  VxCoreError CommitNoReplace(FileIdentity *published = nullptr);
 
  private:
   std::filesystem::path path_;
   std::filesystem::path temp_path_;
   FileAccess access_ = FileAccess::kDefault;
   FileIdentity temp_identity_;
+#ifndef _WIN32
+  // Only for replacement of existing user notes, never private control data.
+  int note_mode_ = -1;
+  uint64_t note_uid_ = 0, note_gid_ = 0;
+#endif
   std::FILE *file_ = nullptr;
   VxCoreError error_ = VXCORE_OK;
   bool opened_ = false;

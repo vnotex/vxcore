@@ -158,6 +158,9 @@ class Notebook {
   bool IsReadOnly() const noexcept;
   bool ReadOnlyFlag() const noexcept { return read_only_; }
   bool IsHeadless() const noexcept { return headless_; }
+  // Desktop paths are unchanged. Offline, only ordinary existing entries within
+  // this registration are visible, even when a caller already knows a node ID.
+  bool IsHeadlessPathVisible(const std::string &relative_path, bool *is_folder = nullptr) const;
 
   // Consumer-assigned per-device trust, persisted only in NotebookRecord.
   bool IsTrusted() const noexcept;
@@ -173,6 +176,8 @@ class Notebook {
     if (IsReadOnly()) return VXCORE_ERR_READ_ONLY;
     return IsSyncApplyInProgress() ? VXCORE_ERR_SYNC_IN_PROGRESS : VXCORE_OK;
   }
+  // Headless admission never lifts the general write interlock, even for backups.
+  VxCoreError CheckFileWrite(const std::string &source, const std::string &target) const;
   bool IsEncryptionRecoveryRequired() const noexcept { return encryption_recovery_required_; }
   void SetEncryptionRecoveryRequired(bool required) noexcept {
     encryption_recovery_required_ = required;
@@ -262,6 +267,15 @@ class Notebook {
   static const char *kConfigFileName;
 
  private:
+  static std::string HeadlessPathKey(const std::string &path);
+  static bool IsHeadlessControlPath(const std::filesystem::path &path);
+  static bool IsHeadlessAlias(const std::filesystem::path &existing);
+  VxCoreError CheckHeadlessPath(const std::string &name,
+                                const std::filesystem::path &relative) const;
+  std::vector<std::string> nested_roots_;  // Relative comparison keys; never serialized.
+  VxCoreError ValidateOfflineFiles(const std::string &source, const std::string &target) const;
+  std::string offline_source_, offline_target_;
+
   void FlushTagInvalidations();
   struct TagIndex {
     std::mutex mutex;

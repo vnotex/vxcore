@@ -140,6 +140,7 @@ VxCoreError ReadEncryptionCandidate(Notebook &notebook, const char *file_path,
   for (const auto &part : relative) {
     if (part == ".." || part == ".") return VXCORE_ERR_INVALID_PARAM;
   }
+  if (!notebook.IsHeadlessPathVisible(candidate.relative_path)) return VXCORE_ERR_NOT_FOUND;
   candidate.absolute_path = PathFromUtf8(notebook.GetAbsolutePath(candidate.relative_path));
   if (!IsPathWithin(notebook.GetRootFolder(), PathToUtf8(candidate.absolute_path), false)) {
     return VXCORE_ERR_ENCRYPTION_FORMAT;
@@ -929,30 +930,102 @@ VxCoreError NotebookManager::AdmitNotebook(const std::string &root_folder) const
   return ReserveRoot(root_folder);
 }
 
+VxCoreError NotebookManager::PrepareOfflineWrite(const std::string &notebook_id, std::string source,
+                                                 std::string target) {
+  if (!config_manager_->IsHeadless() || !admission_) return VXCORE_ERR_INVALID_STATE;
+  auto *notebook = GetNotebook(notebook_id);
+  if (!notebook) return VXCORE_ERR_NOT_FOUND;
+  notebook->offline_source_.clear();
+  notebook->offline_target_.clear();
+  const auto error = notebook->ValidateOfflineFiles(source, target);
+  if (error != VXCORE_OK) return error;
+  if (notebook->GetType() == NotebookType::Bundled) {
+    const auto pending = static_cast<BundledNotebook *>(notebook)->RecordOfflineWrite(
+        target.empty() ? source : target, dav_url_normalizer_);
+    if (pending != VXCORE_OK) return pending;
+  }
+  notebook->offline_source_ = std::move(source);
+  notebook->offline_target_ = std::move(target);
+  return VXCORE_OK;
+}
+
 VxCoreError NotebookManager::LoadHeadlessNotebooks(const char *const *notebook_ids, size_t count) {
   auto &records = config_manager_->GetSessionConfig().notebooks;
+  if (notebook_ids && count == 0) {
+    records.clear();
+    return VXCORE_OK;
+  }
   std::unordered_set<std::string_view> allowed;
   for (size_t i = 0; i < count; ++i) allowed.emplace(notebook_ids[i]);
 
-  // An ID or root with two bindings cannot safely inherit either registration's
-  // permissions. Count the entire registry without probing any ungranted path.
-  std::unordered_map<std::string, size_t> ids, roots;
-  for (const auto &record : records) {
+  // Count both spellings before filtering grants. Only resolve directory
+  // boundaries here; never open a notebook, read its config or acquire a
+  // reservation on the strength of an alias.
+  const auto root_key = [](const fs::path &path) {
+    auto key = Notebook::HeadlessPathKey(CleanFsPath(path));
+    if (!key.empty() && key.back() == '/') key.pop_back();
+    return key;
+  };
+  std::unordered_map<std::string, size_t> ids;
+  std::map<std::string, size_t, std::less<>> roots;
+  const auto index_root = [&](NotebookRecord &record) {
+    if (record.root_folder.find('\0') != std::string::npos) return false;
+    const auto root = PathFromUtf8(record.root_folder);
+    if (!root.is_absolute()) return false;
     ++ids[NormalizePathForComparison(record.id)];
-    ++roots[NormalizePathForComparison(CleanPath(record.root_folder))];
+    const auto key = root_key(root);
+    ++roots[key];
+    std::error_code ec;
+    const auto physical = fs::canonical(root, ec);
+    if (ec) {
+      // A missing desktop registration still reserves its name. Distinguish
+      // ordinary absence from a dangling link or an unreadable ancestor.
+      if (ec != std::errc::no_such_file_or_directory || private_io::Exists(root)) return false;
+      record.id.clear();
+      return true;
+    }
+    if (!private_io::IsDirectory(physical)) return false;
+    if (physical == root) return true;
+    auto boundary = root_key(physical);
+    if (boundary != key) {
+      ++roots[std::move(boundary)];
+      record.id.clear();  // Boundary only, never a new grant to the resolved path.
+    }
+    return true;
+  };
+  try {
+    for (auto &record : records) {
+      if (index_root(record)) continue;
+      records.clear();
+      return VXCORE_OK;
+    }
+  } catch (const fs::filesystem_error &) {
+    // An unresolved alias could point into any otherwise eligible notebook.
+    records.clear();
+    return VXCORE_OK;
   }
   const auto excluded = [&](const NotebookRecord &record) {
     if (notebook_ids && !allowed.count(record.id)) return true;
     if (!IsSingleName(record.id) || record.id == "." || record.id == ".." ||
         record.id.find_first_of(":\0", 0, 2) != std::string::npos ||
-        record.root_folder.find('\0') != std::string::npos ||
-        ids.at(NormalizePathForComparison(record.id)) != 1 ||
-        roots.at(NormalizePathForComparison(CleanPath(record.root_folder))) != 1)
+        ids.at(NormalizePathForComparison(record.id)) != 1)
       return true;
     try {
       // Reject relative, traversing, aliased and non-directory registrations.
       const auto root = PathFromUtf8(record.root_folder);
-      return root == root.root_path() || !private_io::IsDirectory(root);
+      const auto key = root_key(root);
+      if (roots.at(key) != 1 || root == root.root_path() || Notebook::IsHeadlessControlPath(root))
+        return true;
+      if (record.type == NotebookType::Bundled) {
+        // Even an ordinary sibling save can update the bundled metadata tree.
+        const auto control =
+            key + '/' + Notebook::HeadlessPathKey(BundledNotebook::kMetadataFolderName);
+        if (roots.count(control)) return true;
+        const auto prefix = control + '/';
+        const auto it = roots.lower_bound(prefix);
+        if (it != roots.end() && it->first.compare(0, prefix.size(), prefix) == 0) return true;
+      }
+      return !private_io::IsDirectory(root);
     } catch (const fs::filesystem_error &) {
       return true;
     }
@@ -975,7 +1048,23 @@ VxCoreError NotebookManager::LoadHeadlessNotebooks(const char *const *notebook_i
     } catch (const fs::filesystem_error &) {
       return true;
     }
-    notebook->SetReadOnly(record.read_only);
+    // Never inherit the ancestor's grant, even when the child was unavailable
+    // or filtered out. Conversely the child's own grant cannot authorize a
+    // mutation in an ancestor's (possibly synced or read-only) tree.
+    const auto key = root_key(PathFromUtf8(record.root_folder));
+    bool nested = false;
+    for (auto pos = key.rfind('/'); pos != std::string::npos; pos = key.rfind('/', pos - 1)) {
+      if (roots.count(std::string_view(key).substr(0, pos))) {
+        nested = true;
+        break;
+      }
+      if (pos == 0) break;
+    }
+    const auto prefix = key + '/';
+    for (auto it = roots.lower_bound(prefix);
+         it != roots.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
+      notebook->nested_roots_.push_back(it->first.substr(prefix.size()));
+    notebook->SetReadOnly(record.read_only || nested);
     notebook->SetTrusted(record.trusted);
     notebooks_.emplace(record.id, std::move(notebook));
     return false;
@@ -1611,18 +1700,19 @@ VxCoreError NotebookManager::ResolvePathToNotebook(const std::string &absolute_p
     auto root_path = PathFromUtf8(root_folder);
 
     // Check if absolute_path starts with root_folder.
-    auto [root_end, path_pos] = std::mismatch(root_path.begin(), root_path.end(), abs_path.begin());
+    auto [root_end, path_pos] =
+        std::mismatch(root_path.begin(), root_path.end(), abs_path.begin(), abs_path.end());
 
     if (root_end == root_path.end()) {
-      // Path is within this notebook.
-      out_notebook_id = pair.first;
-
       // Compute relative path.
       std::filesystem::path relative;
       for (; path_pos != abs_path.end(); ++path_pos) {
         relative /= *path_pos;
       }
-      out_relative_path = CleanFsPath(relative);
+      auto candidate = CleanFsPath(relative);
+      if (!pair.second->IsHeadlessPathVisible(candidate)) continue;
+      out_notebook_id = pair.first;
+      out_relative_path = std::move(candidate);
 
       VXCORE_LOG_DEBUG("Resolved path %s to notebook %s, relative path %s", clean_path.c_str(),
                        out_notebook_id.c_str(), out_relative_path.c_str());
@@ -1636,6 +1726,10 @@ VxCoreError NotebookManager::ResolvePathToNotebook(const std::string &absolute_p
 
 namespace {
 bool NoteLinkNodeExists(const Notebook &notebook, const NoteLinkNode &node) {
+  if (notebook.IsHeadless()) {
+    bool folder = false;
+    return notebook.IsHeadlessPathVisible(node.path, &folder) && folder == node.is_folder;
+  }
   auto path = PathFromUtf8(notebook.GetRootFolder());
   FileIdentity identity;
   if (GetFileIdentity(path, identity) != VXCORE_OK || !identity.directory) return false;
@@ -1870,6 +1964,13 @@ VxCoreError NotebookManager::CollectNodeInventory(std::vector<NoteLinkNode> &out
     if (error != VXCORE_OK) {
       out_nodes.clear();
       return error;
+    }
+    if (notebook->IsHeadless()) {
+      nodes.erase(std::remove_if(nodes.begin(), nodes.end(),
+                                 [&](const NoteLinkNode &node) {
+                                   return !NoteLinkNodeExists(*notebook, node);
+                                 }),
+                  nodes.end());
     }
     for (auto &node : nodes) {
       if (node.is_folder) continue;

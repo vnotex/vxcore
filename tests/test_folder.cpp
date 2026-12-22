@@ -1,5 +1,8 @@
+#include <sqlite3.h>
+
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -10,13 +13,18 @@
 #include <string_view>
 
 #ifdef _WIN32
+#include <process.h>
 #include <windows.h>
+#else
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 #include "test_reparse_utils.h"
 #include "test_utils.h"
 #include "utils/file_utils.h"
 #include "vxcore/vxcore.h"
+#include "vxcore/vxcore_log.h"
 
 namespace {
 
@@ -454,6 +462,514 @@ int test_file_create_duplicate() {
   vxcore_context_destroy(ctx);
   cleanup_test_dir(get_test_path("test_file_dup_nb"));
   std::cout << "  âœ“ test_file_create_duplicate passed" << std::endl;
+  return 0;
+}
+
+int test_exclusive_note_publication() {
+  namespace fs = std::filesystem;
+  for (const auto type : {VXCORE_NOTEBOOK_BUNDLED, VXCORE_NOTEBOOK_RAW}) {
+    const auto root =
+        get_test_path(type == VXCORE_NOTEBOOK_RAW ? "exclusive_raw" : "exclusive_book");
+    cleanup_test_dir(root);
+    VxCoreContextHandle ctx = nullptr;
+    ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+    char *book = nullptr;
+    ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Exclusive"})", type, &book),
+              VXCORE_OK);
+    char *id = nullptr;
+    ASSERT_EQ(vxcore_file_create(ctx, book, ".", "source.md", &id), VXCORE_OK);
+    ASSERT(WriteTestFile(root + "/source.md", "source bytes"));
+    ASSERT(WriteTestFile(root + "/taken.md", "unindexed bytes"));
+    char *rejected = nullptr;
+    ASSERT_EQ(vxcore_file_create(ctx, book, ".", "taken.md", &rejected), VXCORE_ERR_ALREADY_EXISTS);
+    ASSERT_NULL(rejected);
+    ASSERT_EQ(vxcore_node_rename(ctx, book, "source.md", "taken.md"), VXCORE_ERR_ALREADY_EXISTS);
+    ASSERT_EQ(ReadTestFile(root + "/taken.md"), "unindexed bytes");
+
+    // A dangling link is an occupied name, not authority to create its referent.
+    const auto link = root + "/dangling.md";
+    const auto absent = root + "/absent.md";
+    ASSERT(vxcore_test::create_junction(absent, link));
+    ASSERT_NE(vxcore_file_create(ctx, book, ".", "dangling.md", &rejected), VXCORE_OK);
+    ASSERT_NULL(rejected);
+    ASSERT_NE(vxcore_node_rename(ctx, book, "source.md", "dangling.md"), VXCORE_OK);
+    ASSERT(fs::exists(fs::symlink_status(utf8_to_fs_path(link))));
+    ASSERT_FALSE(path_exists(absent));
+    vxcore_test::remove_reparse_dir(link);
+
+    // Keep the indexed parent but remove its physical directory. Stream-open
+    // failure must not create a phantom metadata record or publish a UUID.
+    char *parent = nullptr;
+    ASSERT_EQ(vxcore_folder_create(ctx, book, ".", "gone", &parent), VXCORE_OK);
+    vxcore_string_free(parent);
+    ASSERT(fs::remove(utf8_to_fs_path(root + "/gone")));
+    ASSERT_NE(vxcore_file_create(ctx, book, "gone", "failed.md", &rejected), VXCORE_OK);
+    ASSERT_NULL(rejected);
+    ASSERT_FALSE(path_exists(root + "/gone/failed.md"));
+    ASSERT(fs::create_directory(utf8_to_fs_path(root + "/gone")));
+    char *info = nullptr;
+    ASSERT_EQ(vxcore_node_get_config(ctx, book, "gone/failed.md", &info), VXCORE_ERR_NOT_FOUND);
+    ASSERT_NULL(info);
+    ASSERT_EQ(ReadTestFile(root + "/source.md"), "source bytes");
+    char *path = nullptr;
+    ASSERT_EQ(vxcore_node_get_path_by_id(ctx, book, id, &path), VXCORE_OK);
+    ASSERT_EQ(std::string(path), "source.md");
+    vxcore_string_free(path);
+    vxcore_string_free(id);
+    vxcore_string_free(book);
+    vxcore_context_destroy(ctx);
+    cleanup_test_dir(root);
+  }
+  return 0;
+}
+
+int test_note_identity_commit_rollback() {
+  for (const auto type : {VXCORE_NOTEBOOK_BUNDLED, VXCORE_NOTEBOOK_RAW}) {
+    const auto root = get_test_path(type == VXCORE_NOTEBOOK_RAW ? "rollback_raw" : "rollback_book");
+    cleanup_test_dir(root);
+    VxCoreContextHandle ctx = nullptr;
+    ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+    char *book = nullptr;
+    ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Rollback"})", type, &book),
+              VXCORE_OK);
+    char *id = nullptr;
+    ASSERT_EQ(vxcore_file_create(ctx, book, ".", "original.md", &id), VXCORE_OK);
+    ASSERT(WriteTestFile(root + "/original.md", "original bytes"));
+    ASSERT_EQ(vxcore_node_update_metadata(ctx, book, "original.md", R"({"mark":"keep"})"),
+              VXCORE_OK);
+    const auto config = root + "/vx_notebook/contents/vx.json";
+    const auto before = type == VXCORE_NOTEBOOK_BUNDLED ? ReadTestFile(config) : std::string();
+    char *local = nullptr;
+    ASSERT_EQ(vxcore_context_get_data_path(ctx, VXCORE_DATA_LOCAL, &local), VXCORE_OK);
+    const auto db_path = std::string(local) + "/notebooks/" + book + "/metadata.db";
+    vxcore_string_free(local);
+    sqlite3 *db = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(db_path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+    // The statement succeeds. Only COMMIT fails, after physical publication.
+    ASSERT_EQ(sqlite3_exec(db, R"(
+      CREATE TABLE reject_commit(id INTEGER REFERENCES files(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TRIGGER reject_create AFTER INSERT ON files WHEN NEW.name='blocked.md'
+        BEGIN INSERT INTO reject_commit VALUES(-1); END;
+      CREATE TRIGGER reject_rename AFTER UPDATE OF name ON files WHEN NEW.name='blocked.md'
+        BEGIN INSERT INTO reject_commit VALUES(-1); END;
+    )",
+                           nullptr, nullptr, nullptr),
+              SQLITE_OK);
+    char *rejected = nullptr;
+    ASSERT_EQ(vxcore_file_create(ctx, book, ".", "blocked.md", &rejected), VXCORE_ERR_DATABASE);
+    ASSERT_NULL(rejected);
+    ASSERT_FALSE(path_exists(root + "/blocked.md"));
+    ASSERT_EQ(vxcore_node_rename(ctx, book, "original.md", "blocked.md"), VXCORE_ERR_DATABASE);
+    ASSERT_FALSE(path_exists(root + "/blocked.md"));
+    ASSERT_EQ(ReadTestFile(root + "/original.md"), "original bytes");
+    if (type == VXCORE_NOTEBOOK_BUNDLED) ASSERT_EQ(ReadTestFile(config), before);
+    char *path = nullptr;
+    ASSERT_EQ(vxcore_node_get_path_by_id(ctx, book, id, &path), VXCORE_OK);
+    ASSERT_EQ(std::string(path), "original.md");
+    vxcore_string_free(path);
+    ASSERT_EQ(sqlite3_exec(db, "DROP TRIGGER reject_create; DROP TRIGGER reject_rename;", nullptr,
+                           nullptr, nullptr),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+    ASSERT_EQ(vxcore_node_rename(ctx, book, "original.md", "blocked.md"), VXCORE_OK);
+    char *info = nullptr;
+    ASSERT_EQ(vxcore_node_get_config(ctx, book, "blocked.md", &info), VXCORE_OK);
+    const auto record = nlohmann::json::parse(info);
+    ASSERT_EQ(record["id"], std::string(id));
+    ASSERT_EQ(record["metadata"]["mark"], "keep");
+    vxcore_string_free(info);
+    vxcore_string_free(id);
+    vxcore_string_free(book);
+    vxcore_context_destroy(ctx);
+    cleanup_test_dir(root);
+  }
+  return 0;
+}
+
+namespace {
+namespace fs = std::filesystem;
+
+struct ChangeContext {
+  VxCoreContextHandle handle = nullptr;
+  ~ChangeContext() { vxcore_context_destroy(handle); }
+
+  int StartHeadless(const char *book) {
+    ASSERT_EQ(vxcore_context_begin_startup(&handle), VXCORE_OK);
+    ASSERT_EQ(vxcore_context_set_notebook_admission(
+                  handle, [](const char *, void *) { return 1; }, nullptr),
+              VXCORE_OK);
+    ASSERT_EQ(vxcore_context_finish_headless_startup(handle, &book, 1), VXCORE_OK);
+    return 0;
+  }
+};
+
+// Exit synchronously inside the publication callback, bypassing every rollback,
+// destructor and orderly SQLite close. The parent reopens the real test profile.
+constexpr int kInterrupted = 86;
+int InterruptChange(const char *book, std::string_view cut) {
+  ChangeContext local;
+  ASSERT_EQ(local.StartHeadless(book), 0);
+  const bool create = cut == "create";
+  ASSERT_EQ(vxcore_notebook_prepare_offline_write(local.handle, book, create ? "" : "notes/old.md",
+                                                  "notes/new.md"),
+            VXCORE_OK);
+  std::string_view stop = cut == "comments" ? "Offline change: metadata committed"
+                                            : "Offline change: content published";
+  ASSERT_EQ(vxcore_log_set_level(VXCORE_LOG_LEVEL_DEBUG), VXCORE_OK);
+  const auto interrupt = [](VxCoreLogLevel, const char *, int, const char *message, void *data) {
+    if (message != *static_cast<const std::string_view *>(data)) return;
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), kInterrupted);
+#else
+    std::_Exit(kInterrupted);
+#endif
+  };
+  ASSERT_EQ(vxcore_log_set_handler(interrupt, &stop), VXCORE_OK);
+  char *id = nullptr;
+  if (create) {
+    vxcore_file_create(local.handle, book, "notes", "new.md", &id);
+    vxcore_string_free(id);
+  } else {
+    vxcore_node_rename(local.handle, book, "notes/old.md", "new.md");
+  }
+  vxcore_log_set_handler(nullptr, nullptr);
+  return 1;  // The requested publication point was never reached.
+}
+
+int RunInterruptedChange(const std::string &book, const char *cut) {
+  char *binary = nullptr;
+  vxcore_get_execution_file_path(&binary);
+  ASSERT_NOT_NULL(binary);
+  const auto program = utf8_to_fs_path(binary);
+  vxcore_string_free(binary);
+#ifdef _WIN32
+  ASSERT_EQ(_wspawnl(_P_WAIT, program.c_str(), L"test_folder", L"--interrupt",
+                     utf8_to_fs_path(book).c_str(), utf8_to_fs_path(cut).c_str(), nullptr),
+            kInterrupted);
+#else
+  const auto child = fork();
+  ASSERT(child >= 0);
+  if (child == 0) {
+    execl(program.c_str(), "test_folder", "--interrupt", book.c_str(), cut,
+          static_cast<char *>(nullptr));
+    std::_Exit(1);
+  }
+  int status = 0;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  ASSERT(WIFEXITED(status));
+  ASSERT_EQ(WEXITSTATUS(status), kInterrupted);
+#endif
+  return 0;
+}
+
+int InterruptedChange(VxCoreNotebookType type, const char *cut) {
+  const bool raw = type == VXCORE_NOTEBOOK_RAW;
+  const bool create = std::string_view(cut) == "create";
+  const auto root = get_test_path(raw ? "offline_change_raw" : "offline_change_bundled");
+  const auto source = root + "/notes/old.md", target = root + "/notes/new.md";
+  const auto comments = source + ".comments.json", moved = target + ".comments.json";
+  const auto index = root + "/vx_notebook/contents/notes/vx.json";
+  const std::string body = create ? "" : "saved note";
+  const std::string annotations = R"({"comments":[{"text":"keep me"}]})";
+  cleanup_test_dir(root);
+  vxcore_clear_test_directory();
+  std::string book, id, comment_id, before;
+  fs::path stores;
+  char *text = nullptr;
+  {
+    ChangeContext desktop;
+    ASSERT_EQ(vxcore_context_create(nullptr, &desktop.handle), VXCORE_OK);
+    auto ctx = desktop.handle;
+    ASSERT_EQ(vxcore_context_get_data_path(ctx, VXCORE_DATA_LOCAL, &text), VXCORE_OK);
+    stores = utf8_to_fs_path(text) / "notebooks";
+    vxcore_string_free(text);
+    ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Restart"})", type, &text),
+              VXCORE_OK);
+    book = text;
+    vxcore_string_free(text);
+    ASSERT_EQ(vxcore_folder_create(ctx, book.c_str(), ".", "notes", &text), VXCORE_OK);
+    vxcore_string_free(text);
+    if (!create) {
+      ASSERT_EQ(vxcore_file_create(ctx, book.c_str(), "notes", "old.md", &text), VXCORE_OK);
+      id = text;
+      vxcore_string_free(text);
+      ASSERT(WriteTestFile(source, body));
+      ASSERT_EQ(
+          vxcore_node_update_metadata(ctx, book.c_str(), "notes/old.md", R"({"mark":"keep"})"),
+          VXCORE_OK);
+      if (raw) {
+        ASSERT_EQ(vxcore_file_create(ctx, book.c_str(), "notes", "old.md.comments.json", &text),
+                  VXCORE_OK);
+        comment_id = text;
+        vxcore_string_free(text);
+        ASSERT(WriteTestFile(comments, annotations));
+      }
+    }
+    if (!raw) {
+      auto config = nlohmann::json::parse(ReadTestFile(index));
+      config["future"] = "retain";
+      before = config.dump();
+      ASSERT(WriteTestFile(index, before));
+    }
+    ASSERT_EQ(vxcore_prepare_shutdown(ctx), VXCORE_OK);
+  }
+  ASSERT_EQ(RunInterruptedChange(book, cut), 0);
+  ASSERT(path_exists(target));
+  ASSERT_FALSE(path_exists(source));
+  ASSERT_EQ(ReadTestFile(target), body);
+  if (!raw) ASSERT_EQ(ReadTestFile(index), before);
+  if (raw && !create) {
+    ASSERT_EQ(ReadTestFile(comments), annotations);
+    ASSERT_FALSE(path_exists(moved));
+  }
+  std::string intent;
+  for (const auto &entry : fs::directory_iterator(stores)) {
+    if (entry.path().extension() == ".txn") intent = fs_path_to_utf8(entry.path());
+  }
+  ASSERT_FALSE(intent.empty());
+  const auto bytes = ReadTestFile(intent);
+  if (create) id = nlohmann::json::parse(bytes).at("id").get<std::string>();
+  ASSERT_FALSE(id.empty());
+  const auto unavailable = [&](bool headless) {
+    ChangeContext restart;
+    if (headless) {
+      ASSERT_EQ(restart.StartHeadless(book.c_str()), 0);
+    } else {
+      ASSERT_EQ(vxcore_context_create(nullptr, &restart.handle), VXCORE_OK);
+    }
+    char *listing = nullptr;
+    ASSERT_NE(vxcore_folder_list_children(restart.handle, book.c_str(), "notes", &listing),
+              VXCORE_OK);
+    vxcore_string_free(listing);
+    ASSERT_EQ(ReadTestFile(intent), bytes);
+    return 0;
+  };
+  ASSERT_EQ(unavailable(true), 0);
+
+  // An unrelated file with the same bytes (including an empty create) is not
+  // ours. Nor may a sidecar collision or independent index edit be overwritten.
+  const auto saved = utf8_to_fs_path(root + "/held");
+  fs::rename(utf8_to_fs_path(target), saved);
+  ASSERT(WriteTestFile(target, body));
+  ASSERT_EQ(unavailable(false), 0);
+  ASSERT(path_exists(target));
+  ASSERT_EQ(ReadTestFile(target), body);
+  ASSERT(fs::remove(utf8_to_fs_path(target)));
+  fs::rename(saved, utf8_to_fs_path(target));
+  if (raw && !create) {
+    ASSERT(WriteTestFile(moved, "unrelated"));
+    ASSERT_EQ(unavailable(false), 0);
+    ASSERT_EQ(ReadTestFile(moved), "unrelated");
+    ASSERT_EQ(ReadTestFile(comments), annotations);
+    ASSERT(fs::remove(utf8_to_fs_path(moved)));
+  } else if (!raw) {
+    ASSERT(WriteTestFile(index, "{}"));
+    ASSERT_EQ(unavailable(false), 0);
+    ASSERT_EQ(ReadTestFile(index), "{}");
+    ASSERT(WriteTestFile(index, before));
+  }
+
+  for (bool headless : {false, true}) {
+    ChangeContext restart;
+    if (headless) {
+      ASSERT_EQ(restart.StartHeadless(book.c_str()), 0);
+    } else {
+      ASSERT_EQ(vxcore_context_create(nullptr, &restart.handle), VXCORE_OK);
+    }
+    auto ctx = restart.handle;
+    ASSERT_FALSE(path_exists(intent));
+    ASSERT_EQ(vxcore_node_get_path_by_id(ctx, book.c_str(), id.c_str(), &text), VXCORE_OK);
+    ASSERT_EQ(std::string(text), "notes/new.md");
+    vxcore_string_free(text);
+    ASSERT_EQ(vxcore_node_get_config(ctx, book.c_str(), "notes/new.md", &text), VXCORE_OK);
+    const auto record = nlohmann::json::parse(text);
+    vxcore_string_free(text);
+    ASSERT_EQ(record.at("id"), id);
+    if (!create) ASSERT_EQ(record.at("metadata").at("mark"), "keep");
+    ASSERT_EQ(ReadTestFile(target), body);
+    ASSERT_FALSE(path_exists(source));
+    if (raw && !create) {
+      ASSERT_FALSE(path_exists(comments));
+      ASSERT_EQ(ReadTestFile(moved), annotations);
+      if (!headless) {
+        ASSERT_EQ(vxcore_node_get_path_by_id(ctx, book.c_str(), comment_id.c_str(), &text),
+                  VXCORE_OK);
+        ASSERT_EQ(std::string(text), "notes/new.md.comments.json");
+        vxcore_string_free(text);
+      }
+    }
+    if (!raw) ASSERT_EQ(nlohmann::json::parse(ReadTestFile(index)).at("future"), "retain");
+  }
+  cleanup_test_dir(root);
+  vxcore_clear_test_directory();
+  return 0;
+}
+
+// A second link makes the installed journal unsafe to use or clear. Exercise both
+// refusal before publishing a note and failed cleanup after undoing publication.
+int UncommittedOfflineChange(bool rollback) {
+  vxcore_clear_test_directory();
+  const auto root = get_test_path("offline_intent");
+  cleanup_test_dir(root);
+  std::string book;
+  fs::path stores;
+  char *text = nullptr;
+  {
+    ChangeContext desktop;
+    ASSERT_EQ(vxcore_context_create(nullptr, &desktop.handle), VXCORE_OK);
+    ASSERT_EQ(vxcore_context_get_data_path(desktop.handle, VXCORE_DATA_LOCAL, &text), VXCORE_OK);
+    stores = utf8_to_fs_path(text) / "notebooks";
+    vxcore_string_free(text);
+    ASSERT_EQ(vxcore_notebook_create(desktop.handle, root.c_str(), R"({"name":"Intent"})",
+                                     VXCORE_NOTEBOOK_RAW, &text),
+              VXCORE_OK);
+    book = text;
+    vxcore_string_free(text);
+    ASSERT_EQ(vxcore_prepare_shutdown(desktop.handle), VXCORE_OK);
+  }
+  struct Cut {
+    const fs::path &stores;
+    std::string_view point;
+    fs::path journal;
+  } cut{stores,
+        rollback ? "Offline change: content published" : "Offline change: intent published",
+        {}};
+  {
+    ChangeContext local;
+    ASSERT_EQ(local.StartHeadless(book.c_str()), 0);
+    ASSERT_EQ(vxcore_notebook_prepare_offline_write(local.handle, book.c_str(), "", "new.md"),
+              VXCORE_OK);
+    if (rollback) {
+      // A deferred constraint leaves the note installed until the metadata COMMIT fails.
+      sqlite3 *db = nullptr;
+      const auto path = fs_path_to_utf8(stores / book / "metadata.db");
+      ASSERT_EQ(sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+      ASSERT_EQ(sqlite3_exec(db, R"(
+        CREATE TABLE reject_commit(id INTEGER REFERENCES files(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER reject_create AFTER INSERT ON files WHEN NEW.name='new.md'
+          BEGIN INSERT INTO reject_commit VALUES(-1); END;
+      )",
+                             nullptr, nullptr, nullptr),
+                SQLITE_OK);
+      ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+    }
+    const auto link = [](VxCoreLogLevel, const char *, int, const char *message, void *data) {
+      auto &cut = *static_cast<Cut *>(data);
+      if (cut.point != message) return;
+      for (const auto &entry : fs::directory_iterator(cut.stores)) {
+        if (entry.path().extension() != ".txn") continue;
+        std::error_code ec;
+        fs::create_hard_link(entry.path(), cut.stores / "held", ec);
+        if (!ec) cut.journal = entry.path();
+        return;
+      }
+    };
+    ASSERT_EQ(vxcore_log_set_level(VXCORE_LOG_LEVEL_DEBUG), VXCORE_OK);
+    ASSERT_EQ(vxcore_log_set_handler(link, &cut), VXCORE_OK);
+    const auto result = vxcore_file_create(local.handle, book.c_str(), ".", "new.md", &text);
+    vxcore_log_set_handler(nullptr, nullptr);
+    vxcore_log_set_level(VXCORE_LOG_LEVEL_INFO);
+    ASSERT_FALSE(cut.journal.empty());
+    ASSERT_EQ(result, VXCORE_ERR_INTENT_RECOVERY_REQUIRED);
+    ASSERT_NULL(text);
+    ASSERT_FALSE(path_exists(root + "/new.md"));
+    ASSERT_EQ(vxcore_file_create(local.handle, book.c_str(), ".", "new.md", &text),
+              VXCORE_ERR_INTENT_RECOVERY_REQUIRED);
+  }
+  ASSERT(fs::equivalent(cut.journal, stores / "held"));
+  ASSERT(fs::remove(stores / "held"));
+  {
+    ChangeContext desktop;
+    ASSERT_EQ(vxcore_context_create(nullptr, &desktop.handle), VXCORE_OK);
+    ASSERT_FALSE(fs::exists(cut.journal));
+    ASSERT_FALSE(path_exists(root + "/new.md"));
+    ASSERT_EQ(vxcore_node_get_config(desktop.handle, book.c_str(), "new.md", &text),
+              VXCORE_ERR_NOT_FOUND);
+  }
+  cleanup_test_dir(root);
+  vxcore_clear_test_directory();
+  return 0;
+}
+
+int test_interrupted_offline_change() {
+  // Both processes inherit this dedicated profile. Never clear another native
+  // test's registration while checking several successive failed reopens.
+  const auto temp = fs::canonical(fs::temp_directory_path());
+#ifdef _WIN32
+  const auto isolated = temp / ("vxcore-change-" + std::to_string(GetCurrentProcessId()));
+  const auto *tmp = _wgetenv(L"TMP");
+  const std::wstring original = tmp ? tmp : L"";
+  ASSERT(fs::create_directory(isolated));
+  ASSERT_EQ(_wputenv_s(L"TMP", isolated.c_str()), 0);
+#else
+  const auto isolated = temp / ("vxcore-change-" + std::to_string(getpid()));
+  const auto *tmp = std::getenv("TMPDIR");
+  const std::string original = tmp ? tmp : "";
+  ASSERT(fs::create_directory(isolated));
+  ASSERT_EQ(setenv("TMPDIR", isolated.c_str(), 1), 0);
+#endif
+  ASSERT(fs::equivalent(fs::temp_directory_path(), isolated));
+  for (const auto type : {VXCORE_NOTEBOOK_BUNDLED, VXCORE_NOTEBOOK_RAW}) {
+    ASSERT_EQ(InterruptedChange(type, "create"), 0);
+    ASSERT_EQ(InterruptedChange(type, "rename"), 0);
+  }
+  ASSERT_EQ(InterruptedChange(VXCORE_NOTEBOOK_RAW, "comments"), 0);
+  ASSERT_EQ(UncommittedOfflineChange(false), 0);
+  ASSERT_EQ(UncommittedOfflineChange(true), 0);
+#ifdef _WIN32
+  ASSERT_EQ(_wputenv_s(L"TMP", original.c_str()), 0);
+#else
+  ASSERT_EQ(tmp ? setenv("TMPDIR", original.c_str(), 1) : unsetenv("TMPDIR"), 0);
+#endif
+  fs::remove_all(isolated);
+  return 0;
+}
+}  // namespace
+
+int test_bundled_file_change_reloads_authoritative_config() {
+  const auto root = get_test_path("change_bundled_config");
+  cleanup_test_dir(root);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  char *book = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Config"})",
+                                   VXCORE_NOTEBOOK_BUNDLED, &book),
+            VXCORE_OK);
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, book, ".", "first.md", &id), VXCORE_OK);
+  ASSERT(WriteTestFile(root + "/first.md", "keep"));
+  const auto path = root + "/vx_notebook/contents/vx.json";
+  auto config = nlohmann::json::parse(ReadTestFile(path));
+
+  // Cached metadata is valid, but it must not authorize overwriting a broken
+  // disk index or publishing content that cannot acquire a durable identity.
+  ASSERT(WriteTestFile(path, "{"));
+  char *second = nullptr;
+  ASSERT_NE(vxcore_file_create(ctx, book, ".", "second.md", &second), VXCORE_OK);
+  ASSERT_NULL(second);
+  ASSERT_NE(vxcore_node_rename(ctx, book, "first.md", "renamed.md"), VXCORE_OK);
+  ASSERT_EQ(ReadTestFile(path), "{");
+  ASSERT_EQ(ReadTestFile(root + "/first.md"), "keep");
+  ASSERT_FALSE(path_exists(root + "/second.md"));
+  ASSERT_FALSE(path_exists(root + "/renamed.md"));
+
+  config["future"] = 42;
+  config["files"][0]["future"] = "preserve";
+  ASSERT(WriteTestFile(path, config.dump()));
+  ASSERT_EQ(vxcore_file_create(ctx, book, ".", "second.md", &second), VXCORE_OK);
+  ASSERT_EQ(vxcore_node_rename(ctx, book, "first.md", "renamed.md"), VXCORE_OK);
+  const auto after = nlohmann::json::parse(ReadTestFile(path));
+  ASSERT_EQ(after.at("future"), 42);
+  ASSERT_EQ(after["files"][0]["future"], "preserve");
+  ASSERT_EQ(after["files"][0]["id"], std::string(id));
+  ASSERT_EQ(after["files"][0]["name"], "renamed.md");
+  ASSERT_EQ(after["files"][1]["id"], std::string(second));
+  ASSERT_EQ(ReadTestFile(root + "/renamed.md"), "keep");
+  vxcore_string_free(second);
+  vxcore_string_free(id);
+  vxcore_string_free(book);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
   return 0;
 }
 
@@ -11951,10 +12467,15 @@ int test_phantom_folder_list_trailing_separator_and_dot() {
   return 0;
 }
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc == 4 && std::string_view(argv[1]) == "--interrupt") {
+    vxcore_set_test_mode(1);
+    return InterruptChange(argv[2], argv[3]);
+  }
   std::cout << "Running folder tests..." << std::endl;
 
   vxcore_set_test_mode(1);
+  RUN_TEST(test_interrupted_offline_change);
   vxcore_clear_test_directory();
 
   RUN_TEST(test_typed_folder_snapshot_lifetime_and_metadata);
@@ -11967,6 +12488,9 @@ int main() {
   RUN_TEST(test_folder_delete);
   RUN_TEST(test_folder_create_duplicate);
   RUN_TEST(test_file_create_duplicate);
+  RUN_TEST(test_exclusive_note_publication);
+  RUN_TEST(test_note_identity_commit_rollback);
+  RUN_TEST(test_bundled_file_change_reloads_authoritative_config);
   RUN_TEST(test_folder_invalid_params);
   RUN_TEST(test_file_invalid_params);
   RUN_TEST(test_folder_not_found);

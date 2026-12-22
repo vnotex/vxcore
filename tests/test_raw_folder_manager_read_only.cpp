@@ -4,7 +4,7 @@
 // per-device read-only flag set via vxcore_notebook_set_read_only.
 //
 // Mirrors test_bundled_folder_manager_read_only (T9, test_folder.cpp) but
-// targets raw notebooks. Three subtests:
+// targets raw notebooks. Four subtests:
 //
 //   1. Standard mutators (CreateFolder, CreateFile, DeleteFolder,
 //      RenameFolder, MoveFolder, CopyFolder, UpdateFolderMetadata,
@@ -23,6 +23,8 @@
 //   3. Happy path — after flipping read-only back to false, every standard
 //      mutator from subtest 1 succeeds again on the same writable raw
 //      notebook. Confirms the guards do not leak any persistent state.
+//
+//   4. A writable notebook must not publish notes at ignored destinations.
 //
 // Raw notebooks can only be created via vxcore_notebook_create(...,
 // VXCORE_NOTEBOOK_RAW, ...); there is no public "open raw notebook" path
@@ -381,6 +383,41 @@ int test_raw_mutators_succeed_when_writable() {
   return 0;
 }
 
+int test_raw_invisible_destinations_rejected() {
+  const auto root = get_test_path("raw_invisible_destinations");
+  cleanup_test_dir(root);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  char *book = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(),
+                                   R"({"name":"Visibility","ignored":["private-*.md","hidden"]})",
+                                   VXCORE_NOTEBOOK_RAW, &book),
+            VXCORE_OK);
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, book, ".", "visible.md", &id), VXCORE_OK);
+  write_text_file(root + "/visible.md", "keep me");
+  create_directory(root + "/hidden");
+  const auto before = snapshot_dir(root);
+  char *rejected = nullptr;
+  for (const auto *name : {".dot.md", "private-note.md", "backup.vswp", "backup.VSWP"}) {
+    ASSERT_EQ(vxcore_file_create(ctx, book, ".", name, &rejected), VXCORE_ERR_UNSUPPORTED);
+    ASSERT_NULL(rejected);
+    ASSERT_EQ(vxcore_node_rename(ctx, book, "visible.md", name), VXCORE_ERR_UNSUPPORTED);
+  }
+  ASSERT_EQ(vxcore_file_create(ctx, book, "hidden", "note.md", &rejected), VXCORE_ERR_UNSUPPORTED);
+  ASSERT_NULL(rejected);
+  ASSERT_EQ(snapshot_dir(root), before);
+  char *path = nullptr;
+  ASSERT_EQ(vxcore_node_get_path_by_id(ctx, book, id, &path), VXCORE_OK);
+  ASSERT_EQ(std::string(path), "visible.md");
+  vxcore_string_free(path);
+  vxcore_string_free(id);
+  vxcore_string_free(book);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
+  return 0;
+}
+
 int main() {
   std::cout << "Running RawFolderManager read-only tests..." << std::endl;
 
@@ -390,6 +427,7 @@ int main() {
   RUN_TEST(test_raw_mutators_rejected_when_read_only);
   RUN_TEST(test_raw_unsupported_mutators_become_read_only);
   RUN_TEST(test_raw_mutators_succeed_when_writable);
+  RUN_TEST(test_raw_invisible_destinations_rejected);
 
   std::cout << "\xE2\x9C\x93 All RawFolderManager read-only tests passed" << std::endl;
   return 0;

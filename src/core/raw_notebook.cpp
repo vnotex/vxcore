@@ -168,6 +168,9 @@ VxCoreError RawNotebook::Open(const std::string &local_data_folder, const std::s
                      root_folder.c_str(), id.c_str(), err);
     return err;
   }
+  err = notebook->GetFolderManager()->RecoverOfflineChange();
+  if (err != VXCORE_OK) return err;
+
   // Desktop recovery files can contain unsaved editor text. Exclude them from
   // headless reconciliation and search without changing the persisted policy.
   if (headless) notebook->config_.ignored.emplace_back("*.vswp");

@@ -1323,6 +1323,12 @@ AtomicFileWriter::~AtomicFileWriter() {
       // A replaced/unverifiable object is not owned cleanup authority.
     }
   } else if (owns_temp_) {
+    if (temp_identity_.device != 0) {
+      FileIdentity current;
+      if (GetFileIdentity(temp_path_, current) != VXCORE_OK ||
+          !temp_identity_.SameObject(current) || current.links != 1)
+        return;
+    }
 #ifdef _WIN32
     _wremove(temp_path_.c_str());
 #else
@@ -1331,7 +1337,7 @@ AtomicFileWriter::~AtomicFileWriter() {
   }
 }
 
-VxCoreError AtomicFileWriter::Open() {
+VxCoreError AtomicFileWriter::Open(Staging staging) {
   if (error_ != VXCORE_OK) {
     return error_;
   }
@@ -1361,11 +1367,29 @@ VxCoreError AtomicFileWriter::Open() {
     const auto process_id = GetCurrentProcessId();
 #else
     const auto process_id = ::getpid();
+    if (staging == Staging::Note) {
+      struct stat original{};
+      if (::lstat(path_.c_str(), &original) == 0) {
+        if (!S_ISREG(original.st_mode) || original.st_nlink != 1 || !(original.st_mode & 0222) ||
+            ::access(path_.c_str(), W_OK) != 0)
+          return error_ = VXCORE_ERR_PERMISSION_DENIED;
+        note_mode_ = original.st_mode & 0777;
+        note_uid_ = original.st_uid;
+        note_gid_ = original.st_gid;
+      } else if (errno != ENOENT) {
+        return error_ = AtomicWriteError();
+      }
+    }
 #endif
     for (int attempt = 0; attempt < kAtomicTempAttempts; ++attempt) {
-      temp_path_ = path_;
-      temp_path_ += PathFromUtf8(".tmp-" + std::to_string(process_id) + "-" +
-                                 std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)));
+      const auto suffix = std::to_string(process_id) + "-" +
+                          std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
+      if (staging == Staging::Note) {
+        temp_path_ = path_.parent_path() / PathFromUtf8(".vnote-offline-" + suffix + ".vswp");
+      } else {
+        temp_path_ = path_;
+        temp_path_ += PathFromUtf8(".tmp-" + suffix);
+      }
 #ifdef _WIN32
       if (access_ == FileAccess::kDefault) {
         // The destination can fit MAX_PATH while our exclusive temporary sibling does not.
@@ -1454,7 +1478,7 @@ VxCoreError AtomicFileWriter::Write(const void *data, size_t size) {
   return VXCORE_OK;
 }
 
-VxCoreError AtomicFileWriter::Commit() {
+VxCoreError AtomicFileWriter::Commit(const std::function<VxCoreError()> &before_replace) {
   if (error_ != VXCORE_OK) {
     return error_;
   }
@@ -1471,6 +1495,17 @@ VxCoreError AtomicFileWriter::Commit() {
 #ifdef _WIN32
     if (_commit(_fileno(file_)) != 0) {
 #else
+    // Keep the stage private while writing. Widen its ordinary mode only
+    // for the same owner/group, never applying set-id or sticky bits.
+    if (note_mode_ >= 0) {
+      const int fd = fileno(file_);
+      struct stat staged{};
+      if (::fstat(fd, &staged) != 0 || staged.st_uid != note_uid_ ||
+          (staged.st_gid != note_gid_ &&
+           ::fchown(fd, static_cast<uid_t>(-1), static_cast<gid_t>(note_gid_)) != 0) ||
+          ::fchmod(fd, static_cast<mode_t>(note_mode_)) != 0)
+        return error_ = VXCORE_ERR_PERMISSION_DENIED;
+    }
     if (::fsync(fileno(file_)) != 0) {
 #endif
       error_ = AtomicWriteError();
@@ -1491,6 +1526,10 @@ VxCoreError AtomicFileWriter::Commit() {
       if (access_ == FileAccess::kPrivate) {
         ValidatePrivatePublication(temp_path_, temp_identity_, path_);
       }
+      if (before_replace) {
+        error_ = before_replace();
+        if (error_ != VXCORE_OK) return error_;
+      }
       std::error_code ec;
       // Same-directory rename replaces the destination atomically, without an
       // intermediate removal that could lose the previous live file on failure.
@@ -1501,6 +1540,17 @@ VxCoreError AtomicFileWriter::Commit() {
         ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
       }
 #else
+      if (note_mode_ >= 0) {
+        struct stat original{}, staged{};
+        const auto matches = [&](const struct stat &info) {
+          return S_ISREG(info.st_mode) && info.st_nlink == 1 && info.st_uid == note_uid_ &&
+                 info.st_gid == note_gid_ &&
+                 (info.st_mode & 0777) == static_cast<mode_t>(note_mode_);
+        };
+        if (::lstat(path_.c_str(), &original) != 0 || !matches(original) ||
+            ::lstat(temp_path_.c_str(), &staged) != 0 || !matches(staged))
+          return error_ = VXCORE_ERR_FILE_CHANGED_OUTSIDE;
+      }
       if (access_ == FileAccess::kPrivate) {
         const NativePathArgument source(temp_path_, access_), destination(path_, access_);
         if (::rename(source.c_str(), destination.c_str()) != 0) {
@@ -1534,9 +1584,21 @@ VxCoreError AtomicFileWriter::Commit() {
   }
 }
 
-VxCoreError AtomicFileWriter::CommitNoReplace() {
+VxCoreError AtomicFileWriter::CommitNoReplace(FileIdentity *published) {
+  if (published) *published = {};
   if (error_ != VXCORE_OK) return error_;
   if (!file_) return VXCORE_ERR_INVALID_STATE;
+  if (published && access_ == FileAccess::kDefault) {
+    try {
+#ifdef _WIN32
+      temp_identity_ = PrivateOpenFileIdentity(_fileno(file_));
+#else
+      temp_identity_ = PrivateOpenFileIdentity(fileno(file_));
+#endif
+    } catch (const std::filesystem::filesystem_error &) {
+      return error_ = VXCORE_ERR_IO;
+    }
+  }
 
   errno = 0;
   if (std::fflush(file_) != 0) error_ = AtomicWriteError();
@@ -1558,11 +1620,20 @@ VxCoreError AtomicFileWriter::CommitNoReplace() {
 
   try {
     const auto parent = path_.has_parent_path() ? path_.parent_path() : std::filesystem::path(".");
-#ifdef _WIN32
-    for (int attempt = 0; attempt < kAtomicRenameRetries; ++attempt) {
+    const auto validate = [&]() {
       if (access_ == FileAccess::kPrivate) {
         ValidatePrivatePublication(temp_path_, temp_identity_, path_);
+      } else if (published) {
+        FileIdentity current;
+        if (GetFileIdentity(temp_path_, current) != VXCORE_OK ||
+            !temp_identity_.SameObject(current) || current.links != 1)
+          return false;
       }
+      return true;
+    };
+#ifdef _WIN32
+    for (int attempt = 0; attempt < kAtomicRenameRetries; ++attempt) {
+      if (!validate()) return error_ = VXCORE_ERR_IO;
       error_ = RenameNoReplace(temp_path_, path_, access_);
       if (error_ == VXCORE_OK) break;
       const DWORD native_error = GetLastError();
@@ -1572,15 +1643,14 @@ VxCoreError AtomicFileWriter::CommitNoReplace() {
       std::this_thread::sleep_for(std::chrono::milliseconds(kAtomicRenameRetryDelayMs));
     }
 #else
-    if (access_ == FileAccess::kPrivate) {
-      ValidatePrivatePublication(temp_path_, temp_identity_, path_);
-    }
+    if (!validate()) return error_ = VXCORE_ERR_IO;
     error_ = RenameNoReplace(temp_path_, path_, access_);
     if (error_ != VXCORE_OK) return error_;
 #endif
     // Publication has happened. Even a failed parent flush cannot authorize
     // destruction (or an error-handling caller) to remove the complete file.
     owns_temp_ = false;
+    if (published) *published = temp_identity_;
     return error_ = FlushDirectory(parent, access_);
   } catch (const std::bad_alloc &) {
     return error_ = VXCORE_ERR_OUT_OF_MEMORY;

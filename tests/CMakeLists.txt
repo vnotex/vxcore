@@ -77,6 +77,7 @@ target_link_libraries(test_notebook_trust PRIVATE nlohmann_json)
 add_vxcore_test(test_session_record_readonly)
 
 add_vxcore_test(test_folder)
+target_link_libraries(test_folder PRIVATE sqlite3)
 
 # test_folder_child_order: Tasks T1+T5 of notebook-explorer-drag-reorder plan.
 # Covers vxcore_folder_set_children_order — atomic reorder of a folder's
@@ -550,6 +551,7 @@ add_executable(test_folder_manager test_folder_manager.cpp
     ${CMAKE_SOURCE_DIR}/src/search/search_query.cpp
     ${CMAKE_SOURCE_DIR}/src/platform/path_provider.cpp
     ${CMAKE_SOURCE_DIR}/src/sync/sync_encryption_guard.cpp
+    ${CMAKE_SOURCE_DIR}/src/sync/sync_types.cpp
     ${CMAKE_SOURCE_DIR}/src/sync/sync_provider_retirement.cpp
     ${CMAKE_SOURCE_DIR}/src/sync/jianguoyun/jianguoyun_state.cpp
     ${CMAKE_SOURCE_DIR}/src/sync/jianguoyun/jianguoyun_transport.cpp

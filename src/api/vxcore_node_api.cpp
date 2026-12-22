@@ -474,6 +474,7 @@ VXCORE_API VxCoreError vxcore_node_get_file_size(VxCoreContextHandle context,
       ctx->last_error = "Notebook not found";
       return VXCORE_ERR_NOT_FOUND;
     }
+    if (!notebook->IsHeadlessPathVisible(file_path)) return VXCORE_ERR_NOT_FOUND;
 
     const auto path =
         vxcore::PathFromUtf8(notebook->GetAbsolutePath(vxcore::PathToGenericUtf8(relative)));
@@ -520,6 +521,7 @@ VXCORE_API VxCoreError vxcore_node_get_config(VxCoreContextHandle context, const
       ctx->last_error = "Notebook not found";
       return VXCORE_ERR_NOT_FOUND;
     }
+    if (!notebook->IsHeadlessPathVisible(node_path)) return VXCORE_ERR_NOT_FOUND;
 
     vxcore::FolderManager *folder_manager = notebook->GetFolderManager();
     if (!folder_manager) {
@@ -862,6 +864,7 @@ VXCORE_API VxCoreError vxcore_node_get_metadata(VxCoreContextHandle context,
       ctx->last_error = "Notebook not found";
       return VXCORE_ERR_NOT_FOUND;
     }
+    if (!notebook->IsHeadlessPathVisible(node_path)) return VXCORE_ERR_NOT_FOUND;
 
     vxcore::FolderManager *folder_manager = notebook->GetFolderManager();
     if (!folder_manager) {

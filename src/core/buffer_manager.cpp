@@ -179,6 +179,7 @@ void BufferManager::UpdateSessionBuffers() {
 }
 
 void BufferManager::SaveBuffers() {
+  if (config_manager_->IsHeadless()) return;
   UpdateSessionBuffers();
   config_manager_->SaveSessionConfig();
   VXCORE_LOG_DEBUG("Saved %zu buffers to session",
@@ -280,10 +281,8 @@ VxCoreError BufferManager::OpenBuffer(const std::string &notebook_id,
     if (notebook->IsHeadless()) {
       const auto relative = PathFromUtf8(effective_path);
       if (relative.has_root_path()) return VXCORE_ERR_INVALID_PARAM;
-      FileIdentity file;
-      if (GetFileIdentity(PathFromUtf8(notebook->GetRootFolder()) / relative, file,
-                          FileAccess::kPrivate) != VXCORE_OK ||
-          file.directory) {
+      bool folder = false;
+      if (!notebook->IsHeadlessPathVisible(effective_path, &folder) || folder) {
         return VXCORE_ERR_NOT_FOUND;
       }
     }
@@ -528,9 +527,7 @@ VxCoreError BufferManager::SaveBuffer(const std::string &id) {
     VXCORE_LOG_ERROR("Cannot save: buffer not found: id=%s", id.c_str());
     return VXCORE_ERR_BUFFER_NOT_FOUND;
   }
-  if (buffer->GetNotebook() && buffer->GetNotebook()->CheckWritable() != VXCORE_OK) {
-    return buffer->GetNotebook()->CheckWritable();
-  }
+  if (buffer->IsReadOnly()) return VXCORE_ERR_READ_ONLY;
 
   if (buffer->IsVirtual() && !buffer->IsMemoryBacked()) return VXCORE_OK;
   if (buffer->IsMemoryBacked()) return buffer->SaveContent({});
@@ -696,6 +693,13 @@ VxCoreError BufferManager::SetBufferContent(const std::string &id, const void *d
   if (buffer->IsReadOnly()) return VXCORE_ERR_READ_ONLY;
   if (buffer->GetNotebook() && buffer->GetNotebook()->IsEncryptionRecoveryRequired()) {
     return VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED;
+  }
+
+  // Direct native writers can replace a lazily opened buffer without getting
+  // its body first. Offline publication still needs an exact saved baseline.
+  if (buffer->GetNotebook() && buffer->GetNotebook()->IsHeadless() && !buffer->IsContentLoaded()) {
+    const auto error = buffer->LoadContent(buffer->ResolveFullPath());
+    if (error != VXCORE_OK) return error;
   }
 
   if (buffer->IsEncrypted()) {

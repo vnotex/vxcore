@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <system_error>
+#include <unordered_set>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -20,6 +21,10 @@
 #include "event_manager.h"
 #include "event_names.h"
 #include "metadata_store.h"
+#include "sync/sync_encryption_guard.h"
+#include "sync/sync_json_keys.h"
+#include "sync/sync_types.h"
+#include "sync/webdav/webdav_state.h"
 #include "utils/file_utils.h"
 #include "utils/logger.h"
 
@@ -43,6 +48,30 @@ bool RecoveryPending(const fs::path &metadata) {
       return true;
   }
   return false;
+}
+
+// The local profile already exists. Flush the directory entry as well as the
+// atomic file within it, including after a previous interrupted preparation.
+VxCoreError EnsureOfflineDirectory(const fs::path &path) {
+  private_io::MakeDirectory(path);
+  return FlushDirectory(path.parent_path(), FileAccess::kPrivate);
+}
+
+// Bind the nonce to both the registration and the actual directory. Never put
+// the remote URL (which can contain credentials) or notebook path in the marker.
+std::string OfflineMarker(const Notebook &notebook, const std::string &generation,
+                          const std::string &destination) {
+  FileIdentity root;
+  webdav::Check(
+      GetFileIdentity(PathFromUtf8(notebook.GetRootFolder()), root, FileAccess::kPrivate));
+  webdav::Require(root.directory);
+  const auto &config = notebook.GetConfig();
+  const auto binding = webdav::HashBytes(
+      nlohmann::json::array({1, generation, config.id,
+                             NormalizePathForComparison(CleanPath(notebook.GetRootFolder())),
+                             root.device, root.low, root.high, config.sync_backend, destination})
+          .dump());
+  return nlohmann::json({{"version", 1}, {"generation", generation}, {"binding", binding}}).dump();
 }
 
 int64_t FileTimeToUnixMillis(const fs::file_time_type &file_time) {
@@ -276,6 +305,8 @@ VxCoreError BundledNotebook::Open(const std::string &local_data_folder,
     notebook->headless_ = true;
     err = notebook->InitMetadataStore();
     if (err != VXCORE_OK) return err;
+    err = notebook->GetFolderManager()->RecoverOfflineChange();
+    if (err != VXCORE_OK) return err;
     err = notebook->SyncTagsToMetadataStore();
     if (err != VXCORE_OK) return err;
     out_notebook = std::move(notebook);
@@ -301,6 +332,9 @@ VxCoreError BundledNotebook::Open(const std::string &local_data_folder,
                      root_folder.c_str(), err);
     return err;
   }
+
+  err = notebook->GetFolderManager()->RecoverOfflineChange();
+  if (err != VXCORE_OK) return err;
 
   // Repair transfer/import journals before tag synchronization. Transfer
   // recovery may restore notebook config bytes containing tag definitions.
@@ -343,11 +377,158 @@ VxCoreError BundledNotebook::Open(const std::string &local_data_folder,
     // Continue anyway - tags will be synced on next open or RebuildCache
   }
 
-  // Note: We do NOT sync folder/file MetadataStore from config files here.
-  // The cache uses lazy sync - data is loaded on demand when accessed.
-  // Users can call RebuildCache() if they need a full refresh.
+  // Headless writes use a private in-memory index. Refresh only touched folders
+  // before desktop buffer restoration or a first UUID lookup can see stale rows.
+  try {
+    err = notebook->RefreshOfflineCache();
+  } catch (const webdav::Failure &failure) {
+    err = failure.error;
+  } catch (const fs::filesystem_error &) {
+    err = VXCORE_ERR_IO;
+  }
+  if (err != VXCORE_OK) {
+    VXCORE_LOG_WARN("Offline metadata refresh pending: error=%d", err);
+  }
 
   out_notebook = std::move(notebook);
+  return VXCORE_OK;
+}
+
+fs::path BundledNotebook::OfflineCacheDirectory() const {
+  const auto key =
+      nlohmann::json::array({GetId(), NormalizePathForComparison(CleanPath(root_folder_))});
+  return PathFromUtf8(local_data_folder_) / "offline" / ("cache-" + webdav::HashBytes(key.dump()));
+}
+
+fs::path BundledNotebook::OfflineSyncPath() const {
+  return PathFromUtf8(local_data_folder_) / "offline" / (webdav::HashBytes(GetId()) + ".json");
+}
+
+VxCoreError BundledNotebook::CheckOfflineRoute(const std::string &destination,
+                                               VxCoreDavUrlNormalizer normalize) const {
+  const auto path = PathFromUtf8(GetConfigPath());
+  if (!private_io::IsRegularFile(path)) return VXCORE_ERR_NOT_FOUND;
+  nlohmann::json current;
+  const auto error = LoadJsonFile(path, current);
+  if (error != VXCORE_OK) return error;
+  if (!current.is_object() || current.at(kJsonKeyId) != GetId() ||
+      current.value(kJsonKeySyncEnabled, false) != config_.sync_enabled ||
+      current.value(kJsonKeySyncBackend, std::string()) != config_.sync_backend)
+    return VXCORE_ERR_INVALID_STATE;
+  const auto url = current.value(kJsonKeySyncRemoteUrl, std::string());
+  if (url != config_.sync_remote_url &&
+      SyncRouteIdentity(config_.sync_backend, url, normalize) != destination)
+    return VXCORE_ERR_INVALID_STATE;
+  if (config_.sync_enabled && (config_.sync_backend.empty() || config_.sync_remote_url.empty()))
+    return VXCORE_ERR_INVALID_STATE;
+  return VXCORE_OK;
+}
+
+VxCoreError BundledNotebook::PendingOfflineSync(std::string &generation, const char *acknowledge,
+                                                const std::string &destination,
+                                                VxCoreDavUrlNormalizer normalize) const {
+  const auto path = OfflineSyncPath();
+  if (!private_io::Exists(path)) return acknowledge ? VXCORE_ERR_NOT_FOUND : VXCORE_OK;
+  if (!config_.sync_enabled) return VXCORE_ERR_SYNC_NOT_ENABLED;
+  if (ReadOnlyFlag()) return VXCORE_ERR_READ_ONLY;
+  const auto error = CheckOfflineRoute(destination, normalize);
+  if (error != VXCORE_OK) return error;
+  FileIdentity identity;
+  if (GetFileIdentity(path, identity, FileAccess::kPrivate) != VXCORE_OK || identity.directory ||
+      identity.links != 1)
+    return VXCORE_ERR_INVALID_STATE;
+  const auto bytes = webdav::ReadBytes(path, 512, FileAccess::kPrivate);
+  const auto marker = nlohmann::json::parse(bytes);
+  generation = marker.at("generation").get<std::string>();
+  if (!EncryptedNote::IsCanonicalUuid(generation) ||
+      bytes != OfflineMarker(*this, generation, destination))
+    return VXCORE_ERR_INVALID_STATE;
+  if (!acknowledge) return VXCORE_OK;
+  if (generation != acknowledge) return VXCORE_ERR_INVALID_STATE;
+  if (!private_io::Remove(path)) return VXCORE_ERR_NOT_FOUND;
+  return FlushDirectory(path.parent_path(), FileAccess::kPrivate);
+}
+
+VxCoreError BundledNotebook::RecordOfflineWrite(const std::string &path,
+                                                VxCoreDavUrlNormalizer normalize) {
+  if (RecoveryPending(PathFromUtf8(GetMetadataFolder()))) return VXCORE_ERR_BUSY;
+  auto error = CheckNotebookSyncReconfiguration(GetMetadataFolder());
+  if (error != VXCORE_OK) return error;
+  const auto destination =
+      SyncRouteIdentity(config_.sync_backend, config_.sync_remote_url, normalize);
+  error = CheckOfflineRoute(destination, normalize);
+  if (error != VXCORE_OK) return error;
+  const auto parent = SplitPath(path).first;
+  const auto *folders = static_cast<BundledFolderManager *>(GetFolderManager());
+  FileIdentity config;
+  error = GetFileIdentity(PathFromUtf8(folders->TransferGetConfigPath(parent)), config,
+                          FileAccess::kPrivate);
+  if (error != VXCORE_OK) return error;
+  if (config.directory || config.links != 1) return VXCORE_ERR_UNSUPPORTED;
+
+  const auto cache = OfflineCacheDirectory();
+  error = EnsureOfflineDirectory(cache.parent_path());
+  if (error != VXCORE_OK) return error;
+  if (config_.sync_enabled) {
+    // Never overwrite an unreadable intent or silently reassign it to another remote.
+    std::string previous;
+    error = PendingOfflineSync(previous, nullptr, destination, normalize);
+    if (error != VXCORE_OK) return error;
+    error = WriteFileAtomic(OfflineSyncPath(), OfflineMarker(*this, webdav::NewId(), destination),
+                            FileAccess::kPrivate);
+    if (error != VXCORE_OK) return error;
+  }
+  error = EnsureOfflineDirectory(cache);
+  if (error != VXCORE_OK) return error;
+  return WriteFileAtomic(cache / (webdav::HashBytes(path) + ".dirty"), path, FileAccess::kPrivate);
+}
+
+VxCoreError BundledNotebook::RefreshOfflineCache() {
+  const auto directory = OfflineCacheDirectory();
+  if (!private_io::Exists(directory)) return VXCORE_OK;
+  auto *folders = static_cast<BundledFolderManager *>(GetFolderManager());
+  std::unordered_set<std::string> refreshed;
+  std::vector<fs::path> entries;
+  private_io::VisitDirectory(directory, [&](const fs::path &entry) {
+    if (entry.extension() == ".dirty") entries.push_back(entry);
+  });
+  for (const auto &entry : entries) {
+    const auto path = webdav::ReadBytes(entry, 128 * 1024, FileAccess::kPrivate);
+    if (entry.stem() != webdav::HashBytes(path) || path.empty() ||
+        PathFromUtf8(path).has_root_path() ||
+        path.find_first_of(":\\\0", 0, 3) != std::string::npos || path != CleanPath(path) ||
+        path == ".." || path.rfind("../", 0) == 0)
+      return VXCORE_ERR_INVALID_STATE;
+    const auto parent = SplitPath(path).first;
+    if (refreshed.insert(parent).second) {
+      // A cold cache needs the ancestor UUID chain, but not unrelated subtrees.
+      // Force the final folder even when a rename shared its previous millisecond.
+      std::string folder = ".", parent_id;
+      const auto relative = PathFromUtf8(parent);
+      auto component = relative.begin();
+      for (;;) {
+        const bool leaf = folder == parent || parent.empty();
+        if (!private_io::IsRegularFile(PathFromUtf8(folders->TransferGetConfigPath(folder))))
+          return VXCORE_ERR_NOT_FOUND;
+        std::unique_ptr<FolderConfig> config;
+        const auto error = folders->PrepareTagFolder(folder, parent_id, config, leaf);
+        if (error != VXCORE_OK) return error;
+        if (leaf) break;
+        const auto child = PathToUtf8(*component++);
+        if (std::find(config->folders.begin(), config->folders.end(), child) ==
+            config->folders.end())
+          return VXCORE_ERR_NOT_FOUND;
+        parent_id = std::move(config->id);
+        folder = ConcatenatePaths(folder, child);
+      }
+    }
+    // A vetoed create or a superseded rename has no file at this path. The
+    // refreshed folder, not the intent, determines what actually committed.
+    const auto file = metadata_store_->GetFileByPath(path);
+    if (file && !metadata_store_->InvalidateMarkdownTags(file->id)) return VXCORE_ERR_DATABASE;
+    private_io::Remove(entry);
+  }
+  if (private_io::IsEmpty(directory)) private_io::Remove(directory);
   return VXCORE_OK;
 }
 

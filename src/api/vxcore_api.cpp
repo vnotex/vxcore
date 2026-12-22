@@ -147,6 +147,10 @@ VXCORE_API const char *vxcore_error_message(VxCoreError error) {
              "the notebook after resolving the file or permission issue.";
     case VXCORE_ERR_BUSY:
       return "Notebook storage is busy";
+    case VXCORE_ERR_MUTATION_RECOVERY_REQUIRED:
+      return "A published file mutation requires recovery";
+    case VXCORE_ERR_INTENT_RECOVERY_REQUIRED:
+      return "An offline journal requires recovery. Reopen the notebook in VNote.";
     default:
       return "Unknown error";
   }

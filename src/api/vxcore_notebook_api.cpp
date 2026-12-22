@@ -9,8 +9,8 @@
 #include <memory>
 #include <new>
 #include <nlohmann/json.hpp>
-#include <string>
 #include <stdexcept>
+#include <string>
 
 #include "api/api_utils.h"
 #include "core/buffer_manager.h"
@@ -25,6 +25,9 @@
 #include "core/metadata_store.h"
 #include "core/notebook.h"
 #include "core/notebook_manager.h"
+#include "sync/sync_manager.h"
+#include "sync/sync_types.h"
+#include "sync/webdav/webdav_state.h"
 #include "utils/file_utils.h"
 #include "utils/logger.h"
 #include "vxcore/vxcore.h"
@@ -50,7 +53,94 @@ VxCoreError EncryptionApiResult(Function &&function) {
   }
 }
 
+template <typename Function>
+VxCoreError OfflineApiResult(VxCoreContextHandle context, const char *id, Function &&function) {
+  if (!context || !id) return VXCORE_ERR_NULL_POINTER;
+  if (!*id) return VXCORE_ERR_INVALID_PARAM;
+  auto &ctx = *reinterpret_cast<vxcore::VxCoreContext *>(context);
+  if (ctx.startup != vxcore::VxCoreContext::Startup::Ready || ctx.shutdown_called)
+    return VXCORE_ERR_INVALID_STATE;
+  try {
+    return function(ctx);
+  } catch (const vxcore::webdav::Failure &failure) {
+    return failure.error;
+  } catch (const std::bad_alloc &) {
+    return VXCORE_ERR_OUT_OF_MEMORY;
+  } catch (const nlohmann::json::exception &) {
+    return VXCORE_ERR_JSON_PARSE;
+  } catch (const std::filesystem::filesystem_error &) {
+    return VXCORE_ERR_IO;
+  } catch (...) {
+    return VXCORE_ERR_UNKNOWN;
+  }
+}
+
+VxCoreError OfflineSync(vxcore::VxCoreContext &ctx, const char *id, std::string &generation,
+                        const char *acknowledge) {
+  auto *notebook = ctx.notebook_manager->GetNotebook(id);
+  if (!notebook) return VXCORE_ERR_NOT_FOUND;
+  if (acknowledge && notebook->IsHeadless()) return VXCORE_ERR_READ_ONLY;
+  if (notebook->GetType() != vxcore::NotebookType::Bundled)
+    return acknowledge ? VXCORE_ERR_UNSUPPORTED : VXCORE_OK;
+  const auto &config = notebook->GetConfig();
+  const auto normalize = ctx.notebook_manager->DavUrlNormalizer();
+  const auto destination =
+      vxcore::SyncRouteIdentity(config.sync_backend, config.sync_remote_url, normalize);
+  if (ctx.sync_manager->IsRegistered(id)) {
+    if (!ctx.sync_manager->RegisteredRouteMatches(id, config.sync_backend, destination))
+      return VXCORE_ERR_INVALID_STATE;
+  } else if (acknowledge) {
+    return VXCORE_ERR_SYNC_NOT_ENABLED;
+  }
+  return static_cast<vxcore::BundledNotebook *>(notebook)->PendingOfflineSync(
+      generation, acknowledge, destination, normalize);
+}
+
 }  // namespace
+
+VXCORE_API VxCoreError vxcore_context_set_dav_url_normalizer(VxCoreContextHandle context,
+                                                             VxCoreDavUrlNormalizer normalize) {
+  if (!context || !normalize) return VXCORE_ERR_NULL_POINTER;
+  auto &ctx = *reinterpret_cast<vxcore::VxCoreContext *>(context);
+  if (ctx.startup != vxcore::VxCoreContext::Startup::Ready || ctx.shutdown_called)
+    return VXCORE_ERR_INVALID_STATE;
+  return ctx.notebook_manager->SetDavUrlNormalizer(normalize);
+}
+
+VXCORE_API VxCoreError vxcore_notebook_prepare_offline_write(VxCoreContextHandle context,
+                                                             const char *notebook_id,
+                                                             const char *source,
+                                                             const char *target) {
+  if (!source || !target) return VXCORE_ERR_NULL_POINTER;
+  return OfflineApiResult(context, notebook_id, [&](vxcore::VxCoreContext &ctx) {
+    return ctx.notebook_manager->PrepareOfflineWrite(notebook_id, source, target);
+  });
+}
+
+VXCORE_API VxCoreError vxcore_notebook_get_pending_offline_sync(VxCoreContextHandle context,
+                                                                const char *notebook_id,
+                                                                char **out_generation) {
+  if (!out_generation) return VXCORE_ERR_NULL_POINTER;
+  *out_generation = nullptr;
+  return OfflineApiResult(context, notebook_id, [&](vxcore::VxCoreContext &ctx) {
+    std::string generation;
+    const auto error = OfflineSync(ctx, notebook_id, generation, nullptr);
+    if (error != VXCORE_OK || generation.empty()) return error;
+    *out_generation = vxcore_strdup(generation.c_str());
+    return *out_generation ? VXCORE_OK : VXCORE_ERR_OUT_OF_MEMORY;
+  });
+}
+
+VXCORE_API VxCoreError vxcore_notebook_ack_offline_sync(VxCoreContextHandle context,
+                                                        const char *notebook_id,
+                                                        const char *generation) {
+  if (!generation) return VXCORE_ERR_NULL_POINTER;
+  if (!*generation) return VXCORE_ERR_INVALID_PARAM;
+  return OfflineApiResult(context, notebook_id, [&](vxcore::VxCoreContext &ctx) {
+    std::string current;
+    return OfflineSync(ctx, notebook_id, current, generation);
+  });
+}
 
 VXCORE_API VxCoreError vxcore_encryption_requires_notebook_key(
     const char *file_path, bool *out_required) {

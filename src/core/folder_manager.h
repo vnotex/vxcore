@@ -16,6 +16,7 @@ namespace vxcore {
 
 class EventManager;
 class Notebook;
+struct StoreFileRecord;
 
 class FolderManager {
  public:
@@ -26,6 +27,10 @@ class FolderManager {
   void SetEventManager(EventManager *event_manager) { event_manager_ = event_manager; }
 
   virtual VxCoreError InitOnCreation() { return VXCORE_OK; }
+
+  // Called on open, before discovery can reconcile names with the identity store.
+  // Headless readers exclude interrupted changes; only desktop open repairs them.
+  VxCoreError RecoverOfflineChange();
 
   virtual VxCoreError GetFolderConfig(const std::string &folder_path,
                                       std::string &out_config_json) = 0;
@@ -285,14 +290,32 @@ class FolderManager {
   }
 
  protected:
+  // Blocks subsequent operations; not evidence that any particular note was published.
+  bool OfflineChangePending() const { return offline_change_pending_; }
+
   inline std::string GetCleanRelativePath(const std::string &path) const {
     return notebook_->GetCleanRelativePath(path);
   }
+
+  // Empty old_name denotes a new file. Authorize the exact operation before
+  // consulting the index, then publish content and its identity together.
+  VxCoreError CheckFileChange(const std::string &folder, const std::string &old_name,
+                              const std::string &name) const;
+  struct FolderConfigChange {
+    std::filesystem::path path;
+    std::string before, after;
+  };
+  VxCoreError CommitFileChange(const std::string &folder, const std::string &old_name,
+                               const StoreFileRecord &file,
+                               const FolderConfigChange *config = nullptr);
 
   void EmitEvent(const char *event_name, const nlohmann::json &data);
 
   Notebook *notebook_ = nullptr;
   EventManager *event_manager_ = nullptr;
+
+ private:
+  bool offline_change_pending_ = false;
 };
 
 }  // namespace vxcore

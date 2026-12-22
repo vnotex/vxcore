@@ -333,6 +333,11 @@ void SyncLifecycle::CompleteImpl(VxCoreContext &context) {
   decltype(manager_->configs_cache_) configs;
   decltype(manager_->states_) states;
   decltype(manager_->backends_) backends;
+  decltype(manager_->registered_routes_) routes;
+  routes.try_emplace(notebook_id_, config_.backend,
+                     SyncRouteIdentity(config_.backend, config_.remote_url,
+                                       context.notebook_manager->DavUrlNormalizer()));
+  auto route_node = routes.extract(notebook_id_);
   configs.emplace(notebook_id_, config_);
   states.emplace(notebook_id_, SyncState::kIdle);
   backends.emplace(notebook_id_, nullptr);
@@ -345,6 +350,7 @@ void SyncLifecycle::CompleteImpl(VxCoreContext &context) {
     manager_->configs_cache_.reserve(manager_->configs_cache_.size() + reserved);
     manager_->states_.reserve(manager_->states_.size() + reserved);
     manager_->backends_.reserve(manager_->backends_.size() + reserved);
+    manager_->registered_routes_.reserve(manager_->registered_routes_.size() + reserved);
   }
   VxCoreError publication_code;
   try { publication_code = backend_->CommitCandidate(provider_); }
@@ -375,6 +381,8 @@ void SyncLifecycle::CompleteImpl(VxCoreContext &context) {
     manager_->configs_cache_.insert(std::move(config_node));
     manager_->states_.insert(std::move(state_node));
     manager_->backends_.insert(std::move(backend_node));
+    manager_->registered_routes_.erase(notebook_id_);
+    manager_->registered_routes_.insert(std::move(route_node));
   }
   committed_ = true;
   Check(publication_code);

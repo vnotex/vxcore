@@ -29,7 +29,7 @@ namespace {
 
 // Returns VXCORE_ERR_READ_ONLY if the buffer's owning notebook is read-only,
 // VXCORE_OK otherwise (including when the buffer is unknown or has no notebook).
-// Used to guard every vxcore_buffer_* function that performs a disk write.
+// Asset and attachment operations never inherit a headless note-save authorization.
 // Defensive: a missing buffer or external (notebook-less) buffer is NOT
 // flagged, allowing the downstream call to surface the usual not-found/
 // unsupported error or proceed when no notebook is involved.
@@ -561,15 +561,8 @@ VXCORE_API VxCoreError vxcore_buffer_save(VxCoreContextHandle context, const cha
   }
 
   try {
-    // Reject save if the owning notebook is read-only. Performed AFTER the
-    // input/context null-checks above but BEFORE any disk I/O so the on-disk
-    // file is byte-for-byte unchanged and the buffer's dirty flag is preserved
-    // (caller can re-attempt or surface an error to the UI).
-    VxCoreError ro_err = CheckBufferNotebookReadOnly(ctx, id);
-    if (ro_err != VXCORE_OK) {
-      return ro_err;
-    }
-
+    // BufferManager checks provider access and Buffer::SaveContent checks the
+    // exact notebook path before writing. Other disk operations remain read-only.
     VxCoreError err = ctx->buffer_manager->SaveBuffer(id);
     if (err != VXCORE_OK) {
       ctx->last_error = "Failed to save buffer";

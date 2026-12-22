@@ -86,11 +86,13 @@ VXCORE_API VxCoreError vxcore_folder_create_path(VxCoreContextHandle context,
 VXCORE_API VxCoreError vxcore_file_create(VxCoreContextHandle context, const char *notebook_id,
                                           const char *folder_path, const char *file_name,
                                           char **out_file_id) {
+  if (out_file_id) *out_file_id = nullptr;
   if (!context || !notebook_id || !folder_path || !file_name || !out_file_id) {
     return VXCORE_ERR_INVALID_PARAM;
   }
 
   vxcore::VxCoreContext *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
+  ctx->last_error.clear();
 
   try {
     vxcore::Notebook *notebook = ctx->notebook_manager->GetNotebook(notebook_id);
@@ -108,11 +110,12 @@ VXCORE_API VxCoreError vxcore_file_create(VxCoreContextHandle context, const cha
 
     VxCoreError error = folder_manager->CreateFile(folder_path, file_name, file_id);
     if (error != VXCORE_OK) {
+      ctx->last_error = vxcore_error_message(error);
       return error;
     }
 
     *out_file_id = vxcore_strdup(file_id.c_str());
-    return VXCORE_OK;
+    return *out_file_id ? VXCORE_OK : VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
   } catch (const std::exception &e) {
     ctx->last_error = std::string("Exception: ") + e.what();
     return VXCORE_ERR_UNKNOWN;
@@ -726,7 +729,7 @@ VXCORE_API VxCoreError vxcore_node_get_path_by_id(VxCoreContextHandle context,
       if (error != VXCORE_OK) return error;
       path = store->GetNodePathById(node_id);
     }
-    if (path.empty()) {
+    if (path.empty() || !notebook->IsHeadlessPathVisible(path)) {
       ctx->last_error = "Node not found: " + std::string(node_id);
       return VXCORE_ERR_NOT_FOUND;
     }

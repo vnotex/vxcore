@@ -255,6 +255,14 @@ bool SyncManager::IsRegistered(const std::string &notebook_id) const {
   return states_.find(notebook_id) != states_.end();
 }
 
+bool SyncManager::RegisteredRouteMatches(const std::string &notebook_id, const std::string &backend,
+                                         const std::string &destination) const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  const auto it = registered_routes_.find(notebook_id);
+  return !RegistrationBlockedLocked(notebook_id) && it != registered_routes_.end() &&
+         it->second.first == backend && it->second.second == destination;
+}
+
 VxCoreError SyncManager::ValidateNotebook(const std::string &notebook_id) {
   if (HasLifecycleLease(notebook_id)) return VXCORE_ERR_SYNC_IN_PROGRESS;
   auto *notebook = notebook_manager_->GetNotebook(notebook_id);
@@ -334,6 +342,11 @@ VxCoreError SyncManager::EnableSyncImpl(const std::string &notebook_id, const Sy
   decltype(configs_cache_) configs;
   decltype(states_) states;
   decltype(backends_) backends;
+  decltype(registered_routes_) routes;
+  routes.try_emplace(
+      notebook_id, config.backend,
+      SyncRouteIdentity(config.backend, config.remote_url, notebook_manager_->DavUrlNormalizer()));
+  auto route_node = routes.extract(notebook_id);
   configs.emplace(notebook_id, config);
   states.emplace(notebook_id, SyncState::kIdle);
   backends.emplace(notebook_id, nullptr);
@@ -431,10 +444,13 @@ VxCoreError SyncManager::EnableSyncImpl(const std::string &notebook_id, const Sy
     if (!registrations_.count(notebook_id) || lifecycle_leases_.count(notebook_id) ||
         lifecycle_leases_.count("")) return VXCORE_ERR_SYNC_IN_PROGRESS;
     backends_.reserve(backends_.size() + lifecycle_leases_.size() + 1);
+    registered_routes_.reserve(registered_routes_.size() + lifecycle_leases_.size() + 1);
     const auto old = backends_.find(notebook_id);
     if (old != backends_.end()) previous = std::move(old->second);
     backends_.erase(notebook_id);
     backends_.insert(std::move(backend_node));
+    registered_routes_.erase(notebook_id);
+    registered_routes_.insert(std::move(route_node));
     deferred_phases_.erase(notebook_id);
     published = true;
   }
@@ -461,6 +477,7 @@ VxCoreError SyncManager::DisableSync(const std::string &notebook_id) {
     }
     states_.erase(notebook_id);
     configs_cache_.erase(notebook_id);
+    registered_routes_.erase(notebook_id);
     deferred_phases_.erase(notebook_id);
     last_errors_.erase(notebook_id);
   }
@@ -493,6 +510,7 @@ VxCoreError SyncManager::UnregisterBackend(const std::string &notebook_id) {
     backends_.erase(it);
     states_.erase(notebook_id);
     configs_cache_.erase(notebook_id);
+    registered_routes_.erase(notebook_id);
     deferred_phases_.erase(notebook_id);
   }
   // doomed_backend destructs here (lock released) → ~GitSyncBackend →

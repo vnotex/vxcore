@@ -4,6 +4,7 @@
 #include <atomic>
 
 #include "notebook.h"
+#include "vxcore/vxcore.h"
 
 namespace vxcore {
 
@@ -25,6 +26,9 @@ class BundledNotebook : public Notebook {
   VxCoreError RebuildCache() override;
   // Caller owns the apply reservation and metadata DB thread; never rewrites config files.
   VxCoreError ReloadAfterSync();
+  VxCoreError PendingOfflineSync(std::string &generation, const char *acknowledge,
+                                 const std::string &destination,
+                                 VxCoreDavUrlNormalizer normalize) const;
 
   std::string GetRecycleBinPath() const override;
   VxCoreError EmptyRecycleBin() override;
@@ -36,6 +40,13 @@ class BundledNotebook : public Notebook {
 
  private:
   friend class NotebookManager;
+  VxCoreError RecordOfflineWrite(const std::string &path, VxCoreDavUrlNormalizer normalize);
+  VxCoreError RefreshOfflineCache();
+  VxCoreError CheckOfflineRoute(const std::string &destination,
+                                VxCoreDavUrlNormalizer normalize) const;
+  std::filesystem::path OfflineCacheDirectory() const;
+  std::filesystem::path OfflineSyncPath() const;
+
   // Only creation and explicit encryption reconciliation may change the marker.
   VxCoreError PersistConfig(const NotebookConfig &config, bool update_encryption_marker);
 

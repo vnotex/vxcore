@@ -178,6 +178,30 @@ VxCoreError CheckCurrentPair(const fs::path &body_path, const fs::path &config_p
   return VXCORE_OK;
 }
 
+// Both normal publication and recovery replace a user note. The transaction's
+// private body.new, journal and folder metadata retain private staging.
+VxCoreError PublishBody(const fs::path &body_path, const fs::path &config_path,
+                        const nlohmann::json &journal, const void *data, size_t size,
+                        const std::function<VxCoreError()> &prepare_journal = {}) {
+  AtomicFileWriter writer(body_path, FileAccess::kPrivate);
+  auto error = writer.Open(AtomicFileWriter::Staging::Note);
+  if (error == VXCORE_OK) error = writer.Write(data, size);
+  if (error != VXCORE_OK) return error;
+  // Commit flushes the stage and applies ownership/mode before invoking
+  // this guard. A predictable denial must not leave a recovery obligation.
+  bool prepared = !prepare_journal;
+  return writer.Commit([&]() -> VxCoreError {
+    if (!prepared) {
+      auto check = CheckCurrentPair(body_path, config_path, journal);
+      if (check != VXCORE_OK) return check;
+      check = prepare_journal();
+      if (check != VXCORE_OK) return check;
+      prepared = true;
+    }
+    return CheckCurrentPair(body_path, config_path, journal);
+  });
+}
+
 // Owned values only: terminal receipts prove earlier pairs, not current paths.
 VxCoreError ValidateJournal(const std::string &notebook_id, const fs::path &transfer_root,
                             const fs::path &directory, const nlohmann::json &journal) {
@@ -312,7 +336,7 @@ VxCoreError NoteLinkSave::Prepare(NotebookManager &manager, Notebook &notebook,
   out_save.reset();
   auto *folders = dynamic_cast<BundledFolderManager *>(notebook.GetFolderManager());
   if (!folders || source_id.empty()) return VXCORE_ERR_UNSUPPORTED;
-  auto error = notebook.CheckWritable();
+  auto error = notebook.CheckFileWrite(path, {});
   if (error != VXCORE_OK) return error;
   if ((!body && body_size) || !SafeRelativePath(path)) return VXCORE_ERR_INVALID_PARAM;
   if (!OrdinaryBytes(body, body_size)) return VXCORE_ERR_UNSUPPORTED;
@@ -449,27 +473,25 @@ VxCoreError NoteLinkSave::Execute() {
     journal_["oldConfig"] = old_config_;
     journal_["newConfig"] = new_config_;
   }
-  private_io::Validate(directory_.parent_path(), true);
-  fs::create_directories(directory_.parent_path());
-  private_io::Validate(directory_.parent_path());
-  if (!fs::create_directory(directory_)) return VXCORE_ERR_ALREADY_EXISTS;
-  error = FlushDirectory(directory_.parent_path());
-  if (error != VXCORE_OK) return error;
-  AtomicFileWriter staged(directory_ / "body.new", FileAccess::kPrivate);
-  error = staged.Open();
-  if (error == VXCORE_OK) error = staged.Write(body_.data(), body_.size());
-  if (error == VXCORE_OK) error = staged.CommitNoReplace();
-  if (error != VXCORE_OK) return error;
-  if (test_fault_ == "journal") return VXCORE_ERR_IO;
-  error = WriteFileAtomic(directory_ / "journal.json", journal_.dump(2), FileAccess::kPrivate);
-  if (error != VXCORE_OK) return error;
-  error = CheckCurrentPair(body_path_, config_path_, journal_);
-  if (error != VXCORE_OK) return error;
-  if (test_fault_ == "body") return VXCORE_ERR_IO;
-  AtomicFileWriter writer(body_path_, FileAccess::kPrivate);
-  error = writer.Open();
-  if (error == VXCORE_OK) error = writer.Write(body_.data(), body_.size());
-  if (error == VXCORE_OK) error = writer.Commit();
+  error = PublishBody(
+      body_path_, config_path_, journal_, body_.data(), body_.size(), [&]() -> VxCoreError {
+        private_io::Validate(directory_.parent_path(), true);
+        fs::create_directories(directory_.parent_path());
+        private_io::Validate(directory_.parent_path());
+        if (!fs::create_directory(directory_)) return VXCORE_ERR_ALREADY_EXISTS;
+        error = FlushDirectory(directory_.parent_path());
+        if (error != VXCORE_OK) return error;
+        AtomicFileWriter staged(directory_ / "body.new", FileAccess::kPrivate);
+        error = staged.Open();
+        if (error == VXCORE_OK) error = staged.Write(body_.data(), body_.size());
+        if (error == VXCORE_OK) error = staged.CommitNoReplace();
+        if (error != VXCORE_OK) return error;
+        if (test_fault_ == "journal") return VXCORE_ERR_IO;
+        error =
+            WriteFileAtomic(directory_ / "journal.json", journal_.dump(2), FileAccess::kPrivate);
+        if (error != VXCORE_OK) return error;
+        return test_fault_ == "body" ? VXCORE_ERR_IO : VXCORE_OK;
+      });
   if (error != VXCORE_OK) return error;
   body_durable_ = true;
   if (test_fault_ == "config" || test_fault_ == "afterBody") return VXCORE_ERR_IO;
@@ -550,7 +572,7 @@ VxCoreError NoteLinkSave::Recover(Notebook *notebook, const fs::path &directory,
       if (Hash(staged.data(), staged.size()) != journal["newBodyHash"]) {
         return VXCORE_ERR_FILE_CHANGED_OUTSIDE;
       }
-      error = WriteFileAtomic(body_path, staged, FileAccess::kPrivate);
+      error = PublishBody(body_path, config_path, journal, staged.data(), staged.size());
       if (error != VXCORE_OK) return error;
     }
     error = CheckCurrentPair(body_path, config_path, journal);
