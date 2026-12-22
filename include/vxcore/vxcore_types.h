@@ -67,8 +67,14 @@ typedef enum {
   VXCORE_ERR_ENCRYPTION_SYNC_STATE = 36,
   // An incomplete/conflicting note-body/link-metadata transaction needs guarded recovery.
   VXCORE_ERR_NOTE_LINK_RECOVERY_REQUIRED = 37,
+  VXCORE_ERR_BUSY = 38,
   VXCORE_ERR_UNKNOWN = 999
 } VxCoreError;
+
+// Borrowed UTF-8 root, valid only during the call. Return 1 after reserving it,
+// 0 if busy. The host retains ownership through context destruction. Calls may
+// repeat for a root and can run on worker threads; do not reenter the context.
+typedef int (*VxCoreNotebookAdmission)(const char *root, void *userdata);
 
 // Runtime-only, leaf-first bounded DER chain (16 certificates / 1 MiB total).
 // Only VXCORE_OK accepts trust. Hostname checks remain independently enabled.

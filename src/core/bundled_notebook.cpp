@@ -28,6 +28,23 @@ namespace {
 
 namespace fs = std::filesystem;
 
+// Transfers, note-link saves, encryption and imports leave private transaction
+// directories. Only the desktop may resolve them. The shared encryption parent
+// can legitimately remain empty after the last transaction completes.
+bool RecoveryPending(const fs::path &metadata) {
+  const auto imports = metadata / "vx_import";
+  const auto status = private_io::Status(imports);
+  if (status.exists && (!status.directory || !private_io::IsEmpty(imports))) return true;
+  const auto transfers = metadata / "vx_transfer";
+  if (!private_io::Exists(transfers)) return false;
+  for (const auto &entry : fs::directory_iterator(transfers)) {
+    if (entry.path().filename() != "encryption" || !private_io::IsDirectory(entry.path()) ||
+        !private_io::IsEmpty(entry.path()))
+      return true;
+  }
+  return false;
+}
+
 int64_t FileTimeToUnixMillis(const fs::file_time_type &file_time) {
   const auto system_time = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
       file_time - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
@@ -236,14 +253,33 @@ VxCoreError BundledNotebook::InitOnCreation() {
 
 VxCoreError BundledNotebook::Open(const std::string &local_data_folder,
                                   const std::string &root_folder,
-                                  std::unique_ptr<Notebook> &out_notebook) {
+                                  std::unique_ptr<Notebook> &out_notebook,
+                                  const std::string *headless_id,
+                                  const std::string *downloaded_id) {
   auto notebook =
       std::unique_ptr<BundledNotebook>(new BundledNotebook(local_data_folder, root_folder));
+  if (headless_id && !private_io::IsRegularFile(PathFromUtf8(notebook->GetConfigPath()))) {
+    return VXCORE_ERR_NOT_FOUND;
+  }
   auto err = notebook->LoadConfig();
   if (err != VXCORE_OK) {
     VXCORE_LOG_ERROR("Failed to load bundled notebook config: root=%s, error=%d",
                      root_folder.c_str(), err);
     return err;
+  }
+  if (downloaded_id && notebook->GetId() != *downloaded_id) return VXCORE_ERR_INVALID_STATE;
+
+  if (headless_id) {
+    if (notebook->GetId() != *headless_id) return VXCORE_ERR_NOT_FOUND;
+    const auto metadata = PathFromUtf8(notebook->GetMetadataFolder());
+    if (RecoveryPending(metadata)) return VXCORE_ERR_INVALID_STATE;
+    notebook->headless_ = true;
+    err = notebook->InitMetadataStore();
+    if (err != VXCORE_OK) return err;
+    err = notebook->SyncTagsToMetadataStore();
+    if (err != VXCORE_OK) return err;
+    out_notebook = std::move(notebook);
+    return VXCORE_OK;
   }
 
   try {
@@ -283,6 +319,7 @@ VxCoreError BundledNotebook::Open(const std::string &local_data_folder,
       if (err != VXCORE_OK) {
         return err;
       }
+      if (downloaded_id && notebook->GetId() != *downloaded_id) return VXCORE_ERR_INVALID_STATE;
       VXCORE_LOG_INFO("Recovered %d incomplete node transfer(s) on open: root=%s",
                       transfer_recovered, root_folder.c_str());
     }

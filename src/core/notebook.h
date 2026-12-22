@@ -156,6 +156,8 @@ class Notebook {
   // Both bundled and raw notebooks support this flag.
   void SetReadOnly(bool read_only) noexcept;
   bool IsReadOnly() const noexcept;
+  bool ReadOnlyFlag() const noexcept { return read_only_; }
+  bool IsHeadless() const noexcept { return headless_; }
 
   // Consumer-assigned per-device trust, persisted only in NotebookRecord.
   bool IsTrusted() const noexcept;
@@ -168,7 +170,7 @@ class Notebook {
   // Callers serialize changes with the notebook maintenance/IO lease.
   VxCoreError CheckWritable() const noexcept {
     if (encryption_recovery_required_) return VXCORE_ERR_ENCRYPTION_RECOVERY_REQUIRED;
-    if (read_only_) return VXCORE_ERR_READ_ONLY;
+    if (IsReadOnly()) return VXCORE_ERR_READ_ONLY;
     return IsSyncApplyInProgress() ? VXCORE_ERR_SYNC_IN_PROGRESS : VXCORE_OK;
   }
   bool IsEncryptionRecoveryRequired() const noexcept { return encryption_recovery_required_; }
@@ -250,6 +252,7 @@ class Notebook {
   std::unique_ptr<MetadataStore> metadata_store_;
   EventManager *event_manager_ = nullptr;
   bool read_only_ = false;
+  bool headless_ = false;
   bool encryption_recovery_required_ = false;
   std::atomic<bool> sync_apply_in_progress_{false};
   // The sparse session registry retains this owner across Close(), so live key

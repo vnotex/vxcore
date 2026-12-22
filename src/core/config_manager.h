@@ -23,7 +23,8 @@ class ConfigManager {
                                       std::filesystem::path &out_local);
 #endif
 
-  VxCoreError LoadConfigs();
+  VxCoreError LoadConfigs(bool headless = false);
+  bool IsHeadless() const { return headless_; }
 
   const VxCoreConfig &GetConfig() const { return config_; }
   VxCoreConfig &GetConfig() { return config_; }
@@ -69,6 +70,7 @@ class ConfigManager {
   std::filesystem::path app_data_path_;
   std::filesystem::path local_data_path_;
   bool load_session_config_ = true; // Legacy contexts restore; explicit-root owners start empty.
+  bool headless_ = false;
 
   static bool test_mode_;
   static std::string org_name_;

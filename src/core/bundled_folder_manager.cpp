@@ -321,6 +321,11 @@ VxCoreError BundledFolderManager::LoadFolderConfig(const std::string &folder_pat
 
   std::string config_path = GetConfigPath(folder_path);
   fs::path config_file_path = PathFromUtf8(config_path);
+  if (notebook_->IsHeadless() &&
+      (PathFromUtf8(folder_path).has_root_path() ||
+       CheckReparsePoint(config_path, FileAccess::kPrivate) != ReparseState::kNo)) {
+    return VXCORE_ERR_NOT_FOUND;
+  }
 
   std::error_code ec;
   if (!fs::exists(config_file_path, ec)) {
@@ -337,6 +342,20 @@ VxCoreError BundledFolderManager::LoadFolderConfig(const std::string &folder_pat
     nlohmann::json json;
     file >> json;
     out_config = std::make_unique<FolderConfig>(FolderConfig::FromJson(json));
+    if (notebook_->IsHeadless()) {
+      // Validate before lazy indexing joins names to the metadata root or publishes
+      // paths in the UUID index. Never normalize a traversal into a different node.
+      const auto valid = [](const std::string &name) {
+        return !name.empty() && name != "." && name != ".." &&
+               name.find_first_of("/\\:\0", 0, 4) == std::string::npos;
+      };
+      for (const auto &folder : out_config->folders) {
+        if (!valid(folder)) return VXCORE_ERR_INVALID_PARAM;
+      }
+      for (const auto &record : out_config->files) {
+        if (!valid(record.name)) return VXCORE_ERR_INVALID_PARAM;
+      }
+    }
     return VXCORE_OK;
   } catch (const std::exception &) {
     return VXCORE_ERR_JSON_PARSE;

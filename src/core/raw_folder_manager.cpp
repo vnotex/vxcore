@@ -103,6 +103,10 @@ VxCoreError RawFolderManager::InitRootFolder() {
 
   // Check if root folder already exists in DB (parent_id is empty for root)
   auto root_folders = store->ListFolders("");
+  if (notebook_->IsHeadless() && !root_folders.empty() &&
+      (root_folders.size() != 1 || root_folders.front().name != "." ||
+       root_folders.front().id.empty()))
+    return VXCORE_ERR_DATABASE;
   for (const auto &f : root_folders) {
     if (f.name == ".") {
       root_folder_id_ = f.id;
@@ -140,6 +144,10 @@ VxCoreError RawFolderManager::EnsureFolderAncestorChain(const std::string &folde
   if (clean_path.empty() || clean_path == ".") {
     return VXCORE_OK;
   }
+  if (notebook_->IsHeadless() && (PathFromUtf8(clean_path).has_root_path() ||
+                                  CheckReparsePoint(notebook_->GetAbsolutePath(clean_path),
+                                                    FileAccess::kPrivate) != ReparseState::kNo))
+    return VXCORE_ERR_NOT_FOUND;
 
   auto *store = notebook_->GetMetadataStore();
   if (!store) {
@@ -152,6 +160,12 @@ VxCoreError RawFolderManager::EnsureFolderAncestorChain(const std::string &folde
   std::string current_path;
 
   for (const auto &component : components) {
+    // A previously indexed UUID can address a descendant without listing the
+    // ignored parent first. Apply the same visibility rule on direct reads.
+    if (notebook_->IsHeadless() &&
+        IsIgnoredRawEntryName(component, notebook_->GetConfig().ignored)) {
+      return VXCORE_ERR_NOT_FOUND;
+    }
     current_path = current_path.empty() ? component : ConcatenatePaths(current_path, component);
 
     // Look for existing folder by scanning parent's children
@@ -262,18 +276,25 @@ VxCoreError RawFolderManager::SyncFolderFromFilesystem(const std::string &folder
   std::set<std::string> fs_folders;
   std::set<std::string> ignored_existing_files;
   std::set<std::string> ignored_existing_folders;
-  const std::vector<std::string> ignored = notebook_->GetConfig().ignored;
+  const auto &ignored = notebook_->GetConfig().ignored;
 
   try {
     for (const auto &entry : fs::directory_iterator(abs_fs_path)) {
       std::string entry_name = PathToUtf8(entry.path().filename());
-
-      // Skip hidden entries
-      if (entry_name.empty() || entry_name[0] == '.') {
-        continue;
+      if (notebook_->IsHeadless()) {
+        const auto link = CheckReparsePoint(PathToUtf8(entry.path()));
+        if (link == ReparseState::kError) return VXCORE_ERR_IO;
+        if (link == ReparseState::kYes) {
+          // Skip redirects without deleting previously recorded identities.
+          if (db_file_map.count(entry_name)) ignored_existing_files.insert(entry_name);
+          if (db_folder_map.count(entry_name)) ignored_existing_folders.insert(entry_name);
+          continue;
+        }
       }
 
-      const bool is_ignored = !ignored.empty() && MatchesPatterns(entry_name, ignored);
+      // Hidden and ignored entries still exist. They are not stale DB rows:
+      // deleting one would change its ID when it becomes visible again.
+      const bool is_ignored = IsIgnoredRawEntryName(entry_name, ignored);
       if (entry.is_directory()) {
         if (is_ignored) {
           ignored_existing_folders.insert(std::move(entry_name));
@@ -334,21 +355,29 @@ VxCoreError RawFolderManager::SyncFolderFromFilesystem(const std::string &folder
     }
   }
 
-  // Begin transaction only when DB writes are actually required.
+  // Never publish generated IDs unless the entire reconciliation is durable.
+  struct Reconciliation {
+    MetadataStore *store;
+    bool active = false;
+    ~Reconciliation() {
+      if (active) store->RollbackTransaction();
+    }
+  } transaction{store};
   if (needs_db_write) {
-    store->BeginTransaction();
+    if (!store->BeginTransaction()) return VXCORE_ERR_DATABASE;
+    transaction.active = true;
 
     // Remove stale DB file records (files no longer on filesystem; preserve ignored-but-existing).
     for (const auto &[name, record] : db_file_map) {
       if (!file_exists_on_disk(name)) {
-        store->DeleteFile(record.id);
+        if (!store->DeleteFile(record.id)) return VXCORE_ERR_DATABASE;
       }
     }
 
     // Remove stale DB folder records (preserve ignored-but-existing subtrees).
     for (const auto &[name, record] : db_folder_map) {
       if (!folder_exists_on_disk(name)) {
-        store->DeleteFolder(record.id);
+        if (!store->DeleteFolder(record.id)) return VXCORE_ERR_DATABASE;
       }
     }
   }
@@ -392,7 +421,7 @@ VxCoreError RawFolderManager::SyncFolderFromFilesystem(const std::string &folder
       new_record.modified_utc = now;
       new_record.metadata = "{}";
 
-      store->CreateFile(new_record);
+      if (!store->CreateFile(new_record)) return VXCORE_ERR_DATABASE;
 
       FileRecord fr;
       fr.id = new_record.id;
@@ -424,14 +453,15 @@ VxCoreError RawFolderManager::SyncFolderFromFilesystem(const std::string &folder
         new_record.modified_utc = now;
         new_record.metadata = "{}";
 
-        store->CreateFolder(new_record);
+        if (!store->CreateFolder(new_record)) return VXCORE_ERR_DATABASE;
 
         // Store in map for later use
         db_folder_map[folder_name] = new_record;
       }
     }
 
-    store->CommitTransaction();
+    if (!store->CommitTransaction()) return VXCORE_ERR_DATABASE;
+    transaction.active = false;
   }
 
   return VXCORE_OK;

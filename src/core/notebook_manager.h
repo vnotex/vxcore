@@ -19,15 +19,22 @@ class EventManager;
 
 class NotebookManager {
  public:
-  NotebookManager(ConfigManager *config_manager);
+  NotebookManager(ConfigManager *config_manager, VxCoreNotebookAdmission admission,
+                  void *admission_userdata);
   ~NotebookManager();
 
   void SetEventManager(EventManager *event_manager);
 
+  VxCoreError LoadOpenNotebooks(const char *const *notebook_ids, size_t count);
+  VxCoreError AdmitNotebook(const std::string &root_folder) const;
+
   VxCoreError CreateNotebook(const std::string &root_folder, NotebookType type,
                              const std::string &config_json, std::string &out_notebook_id);
 
-  VxCoreError OpenNotebook(const std::string &root_folder, std::string &out_notebook_id);
+  // A download must acquire a new identity/root binding; ordinary desktop
+  // opens retain same-root reopen and session reconciliation semantics.
+  VxCoreError OpenNotebook(const std::string &root_folder, std::string &out_notebook_id,
+                           const std::string *downloaded_id = nullptr);
 
   VxCoreError CloseNotebook(const std::string &notebook_id);
 
@@ -129,7 +136,8 @@ class NotebookManager {
                                     std::shared_ptr<const EncryptedNote::Key> master_key,
                                     std::shared_ptr<const EncryptedNote::Key> notebook_key,
                                     bool ensure_attributes = false);
-  void LoadOpenNotebooks();
+  VxCoreError ReserveRoot(const std::string &root_folder) const;
+  VxCoreError LoadHeadlessNotebooks(const char *const *notebook_ids, size_t count);
   Notebook *FindNotebookByRootFolder(const std::string &root_folder);
 
   NotebookRecord *FindNotebookRecord(const std::string &id);
@@ -140,6 +148,8 @@ class NotebookManager {
   void DeleteNotebookLocalData(const Notebook &notebook);
 
   ConfigManager *config_manager_ = nullptr;
+  VxCoreNotebookAdmission admission_;
+  void *admission_userdata_;
   EventManager *event_manager_ = nullptr;
   // Atomic shared_ptr access is used only by encryption entry points. The sparse
   // session owns setup tombstones and protected owners, not ordinary notebooks.

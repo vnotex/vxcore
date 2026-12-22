@@ -22,9 +22,9 @@ class DbManager {
   DbManager(DbManager&&) = delete;
   DbManager& operator=(DbManager&&) = delete;
 
-  // Opens or creates database at given path
-  // Returns true on success, false on failure
-  bool Open(const std::string& db_path);
+  // Existing-only metadata opens never create files or change journal mode.
+  bool Open(const std::string &db_path, bool existing_only = false);
+  bool HasCurrentSchema() const;
 
   // Closes the database connection
   void Close();

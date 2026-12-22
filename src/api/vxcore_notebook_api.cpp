@@ -983,6 +983,7 @@ VXCORE_API VxCoreError vxcore_notebook_set_read_only(VxCoreContextHandle context
   }
 
   auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
+  if (ctx->config_manager->IsHeadless()) return VXCORE_ERR_READ_ONLY;
 
   try {
     auto notebook = ctx->notebook_manager->GetNotebook(notebook_id);
@@ -1014,7 +1015,7 @@ VXCORE_API VxCoreError vxcore_notebook_is_read_only(VxCoreContextHandle context,
       return VXCORE_ERR_NOT_FOUND;
     }
 
-    *out_read_only = notebook->IsReadOnly();
+    *out_read_only = notebook->ReadOnlyFlag();
     return VXCORE_OK;
   } catch (...) {
     ctx->last_error = "Unknown error getting notebook read-only flag";

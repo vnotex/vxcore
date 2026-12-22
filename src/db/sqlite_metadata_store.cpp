@@ -35,18 +35,20 @@ SqliteMetadataStore::~SqliteMetadataStore() { Close(); }
 
 // --- Lifecycle ---
 
-bool SqliteMetadataStore::Open(const std::string &db_path) {
+bool SqliteMetadataStore::Open(const std::string &db_path) { return Open(db_path, false); }
+
+bool SqliteMetadataStore::Open(const std::string &db_path, bool existing_only) {
   if (IsOpen()) {
     Close();
   }
 
-  if (!db_manager_->Open(db_path)) {
+  if (!db_manager_->Open(db_path, existing_only)) {
     last_error_ = "Failed to open database: " + db_manager_->GetLastError();
     VXCORE_LOG_ERROR("%s", last_error_.c_str());
     return false;
   }
 
-  if (!db_manager_->InitializeSchema()) {
+  if (!(existing_only ? db_manager_->HasCurrentSchema() : db_manager_->InitializeSchema())) {
     last_error_ = "Failed to initialize schema: " + db_manager_->GetLastError();
     VXCORE_LOG_ERROR("%s", last_error_.c_str());
     db_manager_->Close();

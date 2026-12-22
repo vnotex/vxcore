@@ -892,12 +892,12 @@ VXCORE_API VxCoreError vxcore_sync_clone(VxCoreContextHandle context, const char
                                        /*token=*/nullptr, out_notebook_id);
 }
 
-VXCORE_API VxCoreError vxcore_sync_clone_cancellable(VxCoreContextHandle context,
-                                                     const char *target_dir,
-                                                     const char *config_json,
-                                                     const char *credentials_json,
-                                                     VxCoreSyncCancellation *token,
-                                                     char **out_notebook_id) {
+enum class CloneMode { DownloadOnly, Register };
+
+static VxCoreError CloneImpl(VxCoreContextHandle context, const char *target_dir,
+                             const char *config_json, const char *credentials_json,
+                             VxCoreSyncCancellation *token, char **out_notebook_id,
+                             CloneMode mode) {
   // credentials_json is intentionally nullable (NoOpCredentialProvider
   // fallback for anonymous clones); the cancellation @token is also
   // optional (NULL means "no cancellation wired", identical to the legacy
@@ -954,10 +954,12 @@ VXCORE_API VxCoreError vxcore_sync_clone_cancellable(VxCoreContextHandle context
         (token != nullptr) ? token->ptr : nullptr;
 
     std::string notebook_id;
-    VxCoreError err = ctx->sync_manager->CloneNotebook(target_dir, config,
-                                                       std::move(provider),
-                                                       std::move(cancellation_ptr),
-                                                       notebook_id);
+    const auto err =
+        mode == CloneMode::Register
+            ? ctx->sync_manager->CloneNotebook(target_dir, config, std::move(provider),
+                                               std::move(cancellation_ptr), notebook_id)
+            : ctx->sync_manager->DownloadNotebook(target_dir, config, std::move(provider),
+                                                  std::move(cancellation_ptr), notebook_id);
     SyncResult(ctx, target_dir, err);
     if (err != VXCORE_OK) {
       // SyncManager::CloneNotebook leaves notebook_id empty on failure.
@@ -968,10 +970,7 @@ VXCORE_API VxCoreError vxcore_sync_clone_cancellable(VxCoreContextHandle context
 
     char *id_copy = vxcore_strdup(notebook_id.c_str());
     if (!id_copy) {
-      // Allocation failure after a successful clone is the awkward case:
-      // we successfully registered the notebook but cannot hand the caller
-      // its id. Surface the OOM rather than pretending success -- the caller
-      // can recover via vxcore_notebook_list to find the new entry.
+      // Only the legacy combined operation may have registered the notebook.
       return VXCORE_ERR_OUT_OF_MEMORY;
     }
     *out_notebook_id = id_copy;
@@ -985,6 +984,37 @@ VXCORE_API VxCoreError vxcore_sync_clone_cancellable(VxCoreContextHandle context
   }
 }
 
+VXCORE_API VxCoreError vxcore_sync_clone_cancellable(
+    VxCoreContextHandle context, const char *target_dir, const char *config_json,
+    const char *credentials_json, VxCoreSyncCancellation *token, char **out_notebook_id) {
+  return CloneImpl(context, target_dir, config_json, credentials_json, token, out_notebook_id,
+                   CloneMode::Register);
+}
+
+VXCORE_API VxCoreError vxcore_sync_download_cancellable(
+    VxCoreContextHandle context, const char *target_dir, const char *config_json,
+    const char *credentials_json, VxCoreSyncCancellation *token, char **out_notebook_id) {
+  return CloneImpl(context, target_dir, config_json, credentials_json, token, out_notebook_id,
+                   CloneMode::DownloadOnly);
+}
+
+VXCORE_API VxCoreError vxcore_sync_open_download(VxCoreContextHandle context, const char *root,
+                                                 const char *downloaded_id) {
+  if (!context || !root || !downloaded_id) return VXCORE_ERR_NULL_POINTER;
+  if (!*root || !*downloaded_id) return VXCORE_ERR_INVALID_PARAM;
+  auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
+  if (!ctx->notebook_manager) return VXCORE_ERR_NOT_INITIALIZED;
+  try {
+    const std::string expected(downloaded_id);
+    std::string opened;
+    const auto error = ctx->notebook_manager->OpenNotebook(root, opened, &expected);
+    if (error != VXCORE_OK) ctx->last_error = vxcore_error_message(error);
+    return error;
+  } catch (const std::exception &e) {
+    ctx->last_error = e.what();
+    return VXCORE_ERR_UNKNOWN;
+  }
+}
 
 namespace {
 bool BoundedJson(const char *text, size_t limit, nlohmann::json &out) {

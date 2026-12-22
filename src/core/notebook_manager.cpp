@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -909,16 +910,92 @@ VxCoreError NotebookManager::MigrateNoteEncryption(const std::string &notebook_i
   return error;
 }
 
-NotebookManager::NotebookManager(ConfigManager *config_manager) : config_manager_(config_manager) {
-  LoadOpenNotebooks();
-}
+NotebookManager::NotebookManager(ConfigManager *config_manager, VxCoreNotebookAdmission admission,
+                                 void *admission_userdata)
+    : config_manager_(config_manager),
+      admission_(admission),
+      admission_userdata_(admission_userdata) {}
 
 NotebookManager::~NotebookManager() = default;
 
-void NotebookManager::LoadOpenNotebooks() {
+VxCoreError NotebookManager::ReserveRoot(const std::string &root_folder) const {
+  if (!admission_) return VXCORE_OK;
+  if (root_folder.find('\0') != std::string::npos) return VXCORE_ERR_INVALID_PARAM;
+  return admission_(root_folder.c_str(), admission_userdata_) == 1 ? VXCORE_OK : VXCORE_ERR_BUSY;
+}
+
+VxCoreError NotebookManager::AdmitNotebook(const std::string &root_folder) const {
+  if (config_manager_->IsHeadless()) return VXCORE_ERR_READ_ONLY;
+  return ReserveRoot(root_folder);
+}
+
+VxCoreError NotebookManager::LoadHeadlessNotebooks(const char *const *notebook_ids, size_t count) {
+  auto &records = config_manager_->GetSessionConfig().notebooks;
+  std::unordered_set<std::string_view> allowed;
+  for (size_t i = 0; i < count; ++i) allowed.emplace(notebook_ids[i]);
+
+  // An ID or root with two bindings cannot safely inherit either registration's
+  // permissions. Count the entire registry without probing any ungranted path.
+  std::unordered_map<std::string, size_t> ids, roots;
+  for (const auto &record : records) {
+    ++ids[NormalizePathForComparison(record.id)];
+    ++roots[NormalizePathForComparison(CleanPath(record.root_folder))];
+  }
+  const auto excluded = [&](const NotebookRecord &record) {
+    if (notebook_ids && !allowed.count(record.id)) return true;
+    if (!IsSingleName(record.id) || record.id == "." || record.id == ".." ||
+        record.id.find_first_of(":\0", 0, 2) != std::string::npos ||
+        record.root_folder.find('\0') != std::string::npos ||
+        ids.at(NormalizePathForComparison(record.id)) != 1 ||
+        roots.at(NormalizePathForComparison(CleanPath(record.root_folder))) != 1)
+      return true;
+    try {
+      // Reject relative, traversing, aliased and non-directory registrations.
+      const auto root = PathFromUtf8(record.root_folder);
+      return root == root.root_path() || !private_io::IsDirectory(root);
+    } catch (const fs::filesystem_error &) {
+      return true;
+    }
+  };
+  records.erase(std::remove_if(records.begin(), records.end(), excluded), records.end());
+  for (const auto &record : records) {
+    const auto error = ReserveRoot(record.root_folder);
+    if (error != VXCORE_OK) return error;
+  }
+
+  const auto local = config_manager_->GetLocalDataPath();
+  const auto unavailable = [&](const NotebookRecord &record) {
+    std::unique_ptr<Notebook> notebook;
+    try {
+      const auto error =
+          record.type == NotebookType::Raw
+              ? RawNotebook::Open(local, record.root_folder, record.id, notebook, true)
+              : BundledNotebook::Open(local, record.root_folder, notebook, &record.id);
+      if (error != VXCORE_OK) return true;
+    } catch (const fs::filesystem_error &) {
+      return true;
+    }
+    notebook->SetReadOnly(record.read_only);
+    notebook->SetTrusted(record.trusted);
+    notebooks_.emplace(record.id, std::move(notebook));
+    return false;
+  };
+  records.erase(std::remove_if(records.begin(), records.end(), unavailable), records.end());
+  return VXCORE_OK;
+}
+
+VxCoreError NotebookManager::LoadOpenNotebooks(const char *const *notebook_ids, size_t count) {
+  if (config_manager_->IsHeadless()) return LoadHeadlessNotebooks(notebook_ids, count);
   auto &session_config = config_manager_->GetSessionConfig();
   const auto local_data_folder = config_manager_->GetLocalDataPath();
-  notebooks_.clear();
+  // Acquire the entire set first. Even opening the first desktop notebook can
+  // recover a transaction or migrate a database before another root is busy.
+  if (admission_) {
+    for (const auto &record : session_config.notebooks) {
+      const auto error = ReserveRoot(CleanPath(record.root_folder));
+      if (error != VXCORE_OK) return error;
+    }
+  }
 
   // Deterministic reconcile/dedupe: build a fresh record list where exactly one
   // record survives per cleaned root, a loadable record always wins over a
@@ -1041,6 +1118,7 @@ void NotebookManager::LoadOpenNotebooks() {
     session_config.notebooks = std::move(reconciled);
     config_manager_->SaveSessionConfig();
   }
+  return VXCORE_OK;
 }
 
 VxCoreError NotebookManager::CreateNotebook(const std::string &root_folder, NotebookType type,
@@ -1050,6 +1128,8 @@ VxCoreError NotebookManager::CreateNotebook(const std::string &root_folder, Note
                   static_cast<int>(type));
 
   const auto root_folder_clean = CleanPath(root_folder);
+  const auto admission = AdmitNotebook(root_folder_clean);
+  if (admission != VXCORE_OK) return admission;
 
   try {
     auto rootPath = PathFromUtf8(root_folder_clean);
@@ -1134,10 +1214,36 @@ VxCoreError NotebookManager::CreateNotebook(const std::string &root_folder, Note
 }
 
 VxCoreError NotebookManager::OpenNotebook(const std::string &root_folder,
-                                          std::string &out_notebook_id) {
+                                          std::string &out_notebook_id,
+                                          const std::string *downloaded_id) {
   VXCORE_LOG_INFO("Opening notebook: root_folder=%s", root_folder.c_str());
   const auto root_folder_clean = CleanPath(root_folder);
-  if (auto *notebook = FindNotebookByRootFolder(root_folder_clean)) {
+  const auto admission = AdmitNotebook(root_folder_clean);
+  if (admission != VXCORE_OK) return admission;
+  if (downloaded_id) {
+    // The ID also names the local metadata directory. Reject aliases and
+    // collisions before constructing a notebook or opening its database.
+    const auto &id = *downloaded_id;
+    if (!IsSingleName(id) || id == "." || id == ".." ||
+        id.find_first_of(":\0", 0, 2) != std::string::npos)
+      return VXCORE_ERR_INVALID_STATE;
+#ifdef _WIN32
+    if (id.back() == '.' || id.back() == ' ') return VXCORE_ERR_INVALID_STATE;
+#endif
+    const auto id_key = NormalizePathForComparison(id);
+    const auto root_key = NormalizePathForComparison(root_folder_clean);
+    const auto conflicts = [&](const std::string &registered_id, const std::string &root) {
+      return NormalizePathForComparison(registered_id) == id_key ||
+             NormalizePathForComparison(CleanPath(root)) == root_key;
+    };
+    for (const auto &entry : notebooks_) {
+      if (conflicts(entry.first, entry.second->GetRootFolder())) return VXCORE_ERR_ALREADY_EXISTS;
+    }
+    // Unavailable session records still own their metadata and credentials.
+    for (const auto &record : config_manager_->GetSessionConfig().notebooks) {
+      if (conflicts(record.id, record.root_folder)) return VXCORE_ERR_ALREADY_EXISTS;
+    }
+  } else if (auto *notebook = FindNotebookByRootFolder(root_folder_clean)) {
     out_notebook_id = notebook->GetId();
     VXCORE_LOG_DEBUG("Notebook already open: id=%s", out_notebook_id.c_str());
     return VXCORE_OK;
@@ -1149,9 +1255,45 @@ VxCoreError NotebookManager::OpenNotebook(const std::string &root_folder,
     return VXCORE_ERR_NOT_FOUND;
   }
 
+  // Declared before notebook so SQLite closes before rollback, including on
+  // recovery errors. Never clean up an existing or replaced binding.
+  struct PendingMetadata {
+    fs::path path;
+    FileIdentity identity;
+    bool owned = false;
+    ~PendingMetadata() {
+      if (!owned) return;
+      FileIdentity current;
+      if (GetFileIdentity(path, current) != VXCORE_OK || !identity.SameObject(current)) return;
+      std::error_code ec;
+      fs::remove_all(path, ec);
+      if (ec) VXCORE_LOG_ERROR("Failed to remove unpublished clone metadata");
+    }
+  } pending;
+  if (downloaded_id) {
+    // Capture identity under a unique sibling before claiming the notebook ID.
+    // A failed identity lookup must not occupy that ID or delete an unknown tree.
+    const auto parent = PathFromUtf8(config_manager_->GetLocalDataPath()) / "notebooks";
+    auto destination = parent / PathFromUtf8(*downloaded_id);
+    bool exists = false;
+    const auto probe = EntryExists(destination, exists);
+    if (probe != VXCORE_OK) return probe;
+    if (exists) return VXCORE_ERR_ALREADY_EXISTS;
+    pending.path = parent / (".clone-" + GenerateUUID());
+    std::error_code ec;
+    fs::create_directories(parent, ec);
+    if (ec || !fs::create_directory(pending.path, ec)) return VXCORE_ERR_IO;
+    if (GetFileIdentity(pending.path, pending.identity) != VXCORE_OK || !pending.identity.directory)
+      return VXCORE_ERR_IO;
+    pending.owned = true;
+    const auto installed = RenameNoReplace(pending.path, destination);
+    if (installed != VXCORE_OK) return installed;
+    pending.path.swap(destination);
+  }
+
   std::unique_ptr<Notebook> notebook;
-  auto err =
-      BundledNotebook::Open(config_manager_->GetLocalDataPath(), root_folder_clean, notebook);
+  auto err = BundledNotebook::Open(config_manager_->GetLocalDataPath(), root_folder_clean, notebook,
+                                   nullptr, downloaded_id);
   if (err != VXCORE_OK) {
     VXCORE_LOG_ERROR("Failed to load bundled notebook: root_folder=%s, error=%d",
                      root_folder_clean.c_str(), err);
@@ -1185,6 +1327,7 @@ VxCoreError NotebookManager::OpenNotebook(const std::string &root_folder,
     notebook->SetEventManager(event_manager_);
   }
   notebooks_[out_notebook_id] = std::move(notebook);
+  pending.owned = false;
 
   VXCORE_LOG_INFO("Notebook open successfully: id=%s", out_notebook_id.c_str());
   if (event_manager_) {
@@ -1194,6 +1337,7 @@ VxCoreError NotebookManager::OpenNotebook(const std::string &root_folder,
 }
 
 VxCoreError NotebookManager::CloseNotebook(const std::string &notebook_id) {
+  if (config_manager_->IsHeadless()) return VXCORE_ERR_READ_ONLY;
   VXCORE_LOG_INFO("Closing notebook: id=%s", notebook_id.c_str());
 
   auto it = notebooks_.find(notebook_id);

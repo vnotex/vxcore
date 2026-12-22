@@ -1,5 +1,7 @@
 #include "config_manager.h"
 
+#include <vxcore/notebook_json_keys.h>
+
 #include <fstream>
 
 #include "platform/path_provider.h"
@@ -50,10 +52,11 @@ std::string ConfigManager::GetDataPathInTestMode() {
   return PathToUtf8(std::filesystem::temp_directory_path() / kTestConfigFolderName);
 }
 
-VxCoreError ConfigManager::LoadConfigs() {
+VxCoreError ConfigManager::LoadConfigs(bool headless) {
+  headless_ = headless;
   VXCORE_LOG_DEBUG("Loading configs");
 
-  VxCoreError err = EnsureDataFolders();
+  VxCoreError err = headless_ ? VXCORE_OK : EnsureDataFolders();
   if (err != VXCORE_OK) {
     VXCORE_LOG_ERROR("Failed to ensure data folders: error=%d", err);
     return err;
@@ -90,7 +93,21 @@ VxCoreError ConfigManager::LoadConfigs() {
     default_json["fileTypes"] = user_json["fileTypes"];
   }
   config_ = VxCoreConfig::FromJson(default_json);
-  session_config_ = VxCoreSessionConfig::FromJson(session_json);
+  if (headless_) {
+    // Desktop workspace and buffer records are not inputs to discovery.
+    if (!session_json.is_object()) return VXCORE_ERR_JSON_PARSE;
+    auto records = session_json.find("notebooks");
+    if (records != session_json.end()) {
+      if (!records->is_array()) return VXCORE_ERR_JSON_PARSE;
+      for (const auto &entry : *records) {
+        const auto type = entry.find(kJsonKeyType);
+        if (type == entry.end() || (*type != "raw" && *type != "bundled")) continue;
+        session_config_.notebooks.push_back(NotebookRecord::FromJson(entry));
+      }
+    }
+  } else {
+    session_config_ = VxCoreSessionConfig::FromJson(session_json);
+  }
 
   VXCORE_LOG_DEBUG("Configs loaded successfully");
   return VXCORE_OK;
@@ -111,6 +128,7 @@ VxCoreError ConfigManager::EnsureDataFolders() {
 }
 
 VxCoreError ConfigManager::SaveConfig() {
+  if (headless_) return VXCORE_ERR_READ_ONLY;
   if (app_data_path_.empty()) {
     VXCORE_LOG_ERROR("Cannot save config: app_data_path not initialized");
     return VXCORE_ERR_NOT_INITIALIZED;
@@ -138,6 +156,7 @@ VxCoreError ConfigManager::SaveConfig() {
 }
 
 VxCoreError ConfigManager::SaveSessionConfig() {
+  if (headless_) return VXCORE_ERR_READ_ONLY;
   if (local_data_path_.empty()) {
     VXCORE_LOG_ERROR("Cannot save session config: local_data_path not initialized");
     return VXCORE_ERR_NOT_INITIALIZED;
@@ -251,6 +270,7 @@ VxCoreError ConfigManager::LoadConfigByName(VxCoreDataLocation location,
 VxCoreError ConfigManager::SaveConfigByName(VxCoreDataLocation location,
                                             const std::string &base_name,
                                             const std::string &content) {
+  if (headless_) return VXCORE_ERR_READ_ONLY;
   if (!IsValidConfigBaseName(base_name)) {
     VXCORE_LOG_ERROR("Invalid config base name: %s", base_name.c_str());
     return VXCORE_ERR_INVALID_PARAM;

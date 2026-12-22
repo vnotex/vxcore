@@ -261,6 +261,7 @@ VxCoreError SyncManager::ValidateNotebook(const std::string &notebook_id) {
   if (notebook == nullptr) {
     return VXCORE_ERR_NOT_FOUND;
   }
+  if (notebook->IsHeadless()) return VXCORE_ERR_READ_ONLY;
   if (notebook->GetType() == NotebookType::Raw) {
     return VXCORE_ERR_UNSUPPORTED;
   }
@@ -514,7 +515,7 @@ VxCoreError SyncManager::CloneNotebook(const std::string &target_dir, const Sync
                                        std::shared_ptr<ICredentialProvider> provider,
                                        SyncCancellationPtr cancellation,
                                        std::string &out_notebook_id) {
-  SyncConfig config = input_config;
+  out_notebook_id.clear();
   const std::string lease_key;
   RegistrationLease registration{*this, lease_key};
   {
@@ -522,6 +523,24 @@ VxCoreError SyncManager::CloneNotebook(const std::string &target_dir, const Sync
     if (RegistrationBlockedLocked(lease_key)) return VXCORE_ERR_SYNC_IN_PROGRESS;
     registrations_.emplace(lease_key);
     registration.active = true;
+  }
+  std::string downloaded_id;
+  const auto error =
+      DownloadNotebook(target_dir, input_config, std::move(provider), cancellation, downloaded_id);
+  if (error != VXCORE_OK) return error;
+  if (cancellation && cancellation->IsCancelled()) return VXCORE_ERR_CANCELLED;
+  return notebook_manager_->OpenNotebook(target_dir, out_notebook_id, &downloaded_id);
+}
+
+VxCoreError SyncManager::DownloadNotebook(const std::string &target_dir,
+                                          const SyncConfig &input_config,
+                                          std::shared_ptr<ICredentialProvider> provider,
+                                          SyncCancellationPtr cancellation,
+                                          std::string &out_notebook_id) {
+  out_notebook_id.clear();
+  SyncConfig config = input_config;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     const bool ignore_tls_errors = config.tls_policy.ignore_errors;
     config.tls_policy = tls_policy_;
     // The notebook-scoped opt-in survives the process-wide trust policy.
@@ -533,7 +552,6 @@ VxCoreError SyncManager::CloneNotebook(const std::string &target_dir, const Sync
     return VXCORE_ERR_UNSUPPORTED;
   VXCORE_LOG_INFO("SyncManager::CloneNotebook: target_dir=%s backend=%s cancellable=%d",
                   target_dir.c_str(), config.backend.c_str(), cancellation ? 1 : 0);
-  out_notebook_id.clear();
 
   // Step 1: validate backend name non-empty. Per the SyncBackendRegistry
   // contract Create() returns nullptr for both unknown AND empty names, so
@@ -591,6 +609,9 @@ VxCoreError SyncManager::CloneNotebook(const std::string &target_dir, const Sync
     VXCORE_LOG_INFO("SyncManager::CloneNotebook: cancellation requested before Clone()");
     return VXCORE_ERR_CANCELLED;
   }
+  // Clone writes the target before the ordinary OpenNotebook registration.
+  const auto admission = notebook_manager_->AdmitNotebook(target_dir);
+  if (admission != VXCORE_OK) return admission;
   backend->SetCancellation(cancellation);
   VxCoreError clone_err =
       CaptureBackendError(target_dir, *backend, backend->Clone(target_dir, config));
@@ -644,25 +665,11 @@ VxCoreError SyncManager::CloneNotebook(const std::string &target_dir, const Sync
                     load_err);
     return load_err;
   }
-  if (!config_json.is_object() || !config_json.contains(kJsonKeyId) ||
-      !config_json[kJsonKeyId].is_string() || config_json[kJsonKeyId].get<std::string>().empty()) {
-    VXCORE_LOG_WARN("SyncManager::CloneNotebook: cloned config.json has empty/missing id");
-    return VXCORE_ERR_INVALID_STATE;
-  }
-
-  // Step 7: hand off to NotebookManager. OpenNotebook re-parses the on-disk
-  // config (so we don't trust our just-parsed copy past validation), wires
-  // up the metadata store, and registers in session.json. The returned id
-  // matches the on-disk "id" field, so callers can correlate the clone
-  // result with the JSON they just observed.
-  std::string opened_id;
-  VxCoreError open_err = notebook_manager_->OpenNotebook(target_dir, opened_id);
-  if (open_err != VXCORE_OK) {
-    VXCORE_LOG_ERROR("SyncManager::CloneNotebook: OpenNotebook failed (err=%d)", open_err);
-    return open_err;
-  }
-  out_notebook_id = std::move(opened_id);
-  VXCORE_LOG_INFO("SyncManager::CloneNotebook: registered notebook id=%s", out_notebook_id.c_str());
+  const auto field = config_json.find(kJsonKeyId);
+  if (field == config_json.end() || !field->is_string()) return VXCORE_ERR_INVALID_STATE;
+  auto &id = field->get_ref<std::string &>();
+  if (id.empty() || id.find('\0') != std::string::npos) return VXCORE_ERR_INVALID_STATE;
+  out_notebook_id = std::move(id);
   return VXCORE_OK;
 }
 

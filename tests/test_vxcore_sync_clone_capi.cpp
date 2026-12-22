@@ -242,6 +242,7 @@ int test_clone_capi_empty_credentials() {
   ASSERT_EQ(std::string(out_id), expected_id);
 
   vxcore_string_free(out_id);
+  ASSERT_EQ(vxcore_notebook_close(ctx, expected_id.c_str()), VXCORE_OK);
   vxcore_context_destroy(ctx);
   cleanup_test_dir(bare_path);
   cleanup_test_dir(target_dir);
@@ -309,10 +310,119 @@ int test_clone_capi_happy_path() {
 
   // Caller-frees-out contract.
   vxcore_string_free(out_id);
+  ASSERT_EQ(vxcore_notebook_close(ctx, expected_id.c_str()), VXCORE_OK);
   vxcore_context_destroy(ctx);
   cleanup_test_dir(bare_path);
   cleanup_test_dir(target_dir);
   std::cout << "  test_clone_capi_happy_path passed" << std::endl;
+  return 0;
+}
+
+int test_unregistered_download_and_duplicate_identity() {
+  const auto work = get_test_path("clone_capi_download");
+  cleanup_test_dir(work);
+  const auto staging = work + "/stage";
+  const auto final_root = work + "/published";
+  const auto duplicate = work + "/duplicate";
+  create_directory(staging);
+  create_directory(duplicate);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  char *value = nullptr;
+  ASSERT_EQ(vxcore_context_get_data_path(ctx, VXCORE_DATA_LOCAL, &value), VXCORE_OK);
+  const auto local_data = utf8_to_fs_path(value) / "notebooks";
+  vxcore_string_free(value);
+  const auto bare = work + "/remote.git";
+  const auto url = vxcore_test::create_bare_repo(bare);
+  const auto config = nlohmann::json{{"backend", "git"}, {"remoteUrl", url}}.dump();
+  const std::string id = "clone-capi-unpublished";
+  const auto data = local_data / id;
+  vxcore_test::commit_file(bare, "vx_notebook/config.json", MinimalNotebookConfigJson(id, "New"),
+                           "seed notebook");
+  ASSERT_EQ(vxcore_context_get_session_config(ctx, &value), VXCORE_OK);
+  const std::string original_session(value);
+  vxcore_string_free(value);
+  ASSERT_EQ(vxcore_sync_download_cancellable(ctx, staging.c_str(), config.c_str(), nullptr, nullptr,
+                                             &value),
+            VXCORE_OK);
+  ASSERT_EQ(std::string(value), id);
+  vxcore_string_free(value);
+  ASSERT_TRUE(path_exists(staging + "/vx_notebook/config.json"));
+  ASSERT_FALSE(std::filesystem::exists(data));
+  ASSERT_EQ(vxcore_notebook_list(ctx, &value), VXCORE_OK);
+  ASSERT_TRUE(std::string(value).find(id) == std::string::npos);
+  vxcore_string_free(value);
+  ASSERT_EQ(vxcore_context_get_session_config(ctx, &value), VXCORE_OK);
+  ASSERT_EQ(std::string(value), original_session);
+  vxcore_string_free(value);
+
+  std::filesystem::rename(utf8_to_fs_path(staging), utf8_to_fs_path(final_root));
+  ASSERT_EQ(vxcore_sync_open_download(ctx, final_root.c_str(), "wrong-id"),
+            VXCORE_ERR_INVALID_STATE);
+  ASSERT_FALSE(std::filesystem::exists(data));
+  // Even without an open registration, a pre-existing metadata binding must
+  // never be adopted as disposable clone state (including filesystem aliases).
+  std::filesystem::create_directories(data);
+  ASSERT_EQ(vxcore_sync_open_download(ctx, final_root.c_str(), id.c_str()),
+            VXCORE_ERR_ALREADY_EXISTS);
+  ASSERT_TRUE(std::filesystem::is_empty(data));
+  ASSERT_TRUE(std::filesystem::remove(data));
+  // Fail recovery after metadata.db opens, then retry the corrected download.
+  const auto imports = final_root + "/vx_notebook/vx_import";
+  create_directory(imports);
+  write_file(imports + "/invalid", "not a journal directory");
+  ASSERT_EQ(vxcore_sync_open_download(ctx, final_root.c_str(), id.c_str()),
+            VXCORE_ERR_INVALID_STATE);
+  ASSERT_FALSE(std::filesystem::exists(data));
+  ASSERT_EQ(vxcore_context_get_session_config(ctx, &value), VXCORE_OK);
+  ASSERT_EQ(std::string(value), original_session);
+  vxcore_string_free(value);
+  ASSERT_TRUE(std::filesystem::remove(utf8_to_fs_path(imports + "/invalid")));
+  ASSERT_EQ(vxcore_sync_open_download(ctx, final_root.c_str(), id.c_str()), VXCORE_OK);
+  ASSERT_TRUE(std::filesystem::exists(data / "metadata.db"));
+  ASSERT_EQ(vxcore_notebook_set_trusted(ctx, id.c_str(), true), VXCORE_OK);
+  ASSERT_EQ(vxcore_notebook_open_ex(ctx, final_root.c_str(), R"({"readOnly":true})", &value),
+            VXCORE_OK);
+  ASSERT_EQ(std::string(value), id);
+  vxcore_string_free(value);
+  ASSERT_EQ(vxcore_context_get_session_config(ctx, &value), VXCORE_OK);
+  const std::string registered_session(value);
+  vxcore_string_free(value);
+  ASSERT_EQ(vxcore_sync_clone(ctx, duplicate.c_str(), config.c_str(), nullptr, &value),
+            VXCORE_ERR_ALREADY_EXISTS);
+  ASSERT_NULL(value);
+  ASSERT_EQ(vxcore_context_get_session_config(ctx, &value), VXCORE_OK);
+  ASSERT_EQ(std::string(value), registered_session);
+  vxcore_string_free(value);
+  vxcore_context_destroy(ctx);
+
+  // Hide the registered root and its DB. A check against the runtime map
+  // alone would miss the phantom and create a new DB before rejecting it.
+  const auto hidden_root = utf8_to_fs_path(work + "/unavailable");
+  const auto saved_data = data.parent_path() / (id + "-saved");
+  std::filesystem::rename(utf8_to_fs_path(final_root), hidden_root);
+  std::filesystem::rename(data, saved_data);
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  bool flag = false;
+  ASSERT_EQ(vxcore_notebook_is_trusted(ctx, id.c_str(), &flag), VXCORE_ERR_NOT_FOUND);
+  ASSERT_EQ(vxcore_sync_open_download(ctx, duplicate.c_str(), id.c_str()),
+            VXCORE_ERR_ALREADY_EXISTS);
+  ASSERT_FALSE(std::filesystem::exists(data));
+  std::filesystem::rename(saved_data, data);
+  std::filesystem::rename(hidden_root, utf8_to_fs_path(final_root));
+  vxcore_context_destroy(ctx);
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  ASSERT_EQ(vxcore_notebook_is_trusted(ctx, id.c_str(), &flag), VXCORE_OK);
+  ASSERT_TRUE(flag);
+  ASSERT_EQ(vxcore_notebook_is_read_only(ctx, id.c_str(), &flag), VXCORE_OK);
+  ASSERT_TRUE(flag);
+  ASSERT_EQ(vxcore_notebook_get_config(ctx, id.c_str(), &value), VXCORE_OK);
+  const auto book = nlohmann::json::parse(value, nullptr, false);
+  vxcore_string_free(value);
+  ASSERT_EQ(book.at("rootFolder").get<std::string>(), normalize_path(final_root));
+  ASSERT_EQ(vxcore_notebook_close(ctx, id.c_str()), VXCORE_OK);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(work);
   return 0;
 }
 
@@ -328,6 +438,7 @@ int main() {
   RUN_TEST(test_clone_capi_malformed_config_json);
   RUN_TEST(test_clone_capi_empty_credentials);
   RUN_TEST(test_clone_capi_happy_path);
+  RUN_TEST(test_unregistered_download_and_duplicate_identity);
 
   std::cout << "All vxcore_sync_clone C ABI tests passed" << std::endl;
   return 0;

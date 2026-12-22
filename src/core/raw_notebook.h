@@ -12,7 +12,8 @@ class RawNotebook : public Notebook {
                             std::unique_ptr<Notebook> &out_notebook);
 
   static VxCoreError Open(const std::string &local_data_folder, const std::string &root_folder,
-                          const std::string &id, std::unique_ptr<Notebook> &out_notebook);
+                          const std::string &id, std::unique_ptr<Notebook> &out_notebook,
+                          bool headless = false);
 
   VxCoreError UpdateConfig(const NotebookConfig &config) override;
   VxCoreError RebuildCache() override;

@@ -12,7 +12,7 @@ namespace vxcore {
 
 WorkspaceManager::WorkspaceManager(ConfigManager *config_manager, BufferManager *buffer_manager)
     : config_manager_(config_manager), buffer_manager_(buffer_manager) {
-  LoadWorkspaces();
+  if (!config_manager_->IsHeadless()) LoadWorkspaces();
 }
 
 WorkspaceManager::~WorkspaceManager() {

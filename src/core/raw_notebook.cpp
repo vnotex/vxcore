@@ -46,30 +46,28 @@ VxCoreError RawNotebook::LoadConfig() {
   }
 
   auto name = metadata_store_->GetNotebookMetadata(kMetaKeyName);
-  if (name.has_value()) {
-    config_.name = name.value();
-  }
-
   auto desc = metadata_store_->GetNotebookMetadata(kMetaKeyDescription);
-  if (desc.has_value()) {
-    config_.description = desc.value();
-  }
-
   auto assets = metadata_store_->GetNotebookMetadata(kMetaKeyAssetsFolder);
-  if (assets.has_value()) {
-    config_.assets_folder = assets.value();
-  }
-
   auto meta = metadata_store_->GetNotebookMetadata(kMetaKeyMetadata);
+  auto ignored_str = metadata_store_->GetNotebookMetadata(kMetaKeyIgnored);
+  // All five entries are written at creation. Never treat a blank or partial
+  // database as a raw notebook, or silently discard its ignore policy offline.
+  if (headless_ && (!name || !desc || !assets || !meta || !ignored_str)) {
+    return VXCORE_ERR_DATABASE;
+  }
+  if (name) config_.name = std::move(*name);
+  if (desc) config_.description = std::move(*desc);
+  if (assets) config_.assets_folder = std::move(*assets);
+
   if (meta.has_value()) {
     try {
       config_.metadata = nlohmann::json::parse(meta.value());
     } catch (const nlohmann::json::exception &) {
+      if (headless_) return VXCORE_ERR_DATABASE;
       VXCORE_LOG_WARN("Failed to parse metadata JSON for raw notebook: id=%s", config_.id.c_str());
     }
   }
 
-  auto ignored_str = metadata_store_->GetNotebookMetadata(kMetaKeyIgnored);
   if (ignored_str.has_value()) {
     try {
       auto arr = nlohmann::json::parse(ignored_str.value());
@@ -77,10 +75,15 @@ VxCoreError RawNotebook::LoadConfig() {
         for (const auto &item : arr) {
           if (item.is_string()) {
             config_.ignored.push_back(item.get<std::string>());
+          } else if (headless_) {
+            return VXCORE_ERR_DATABASE;
           }
         }
+      } else if (headless_) {
+        return VXCORE_ERR_DATABASE;
       }
     } catch (const nlohmann::json::exception &) {
+      if (headless_) return VXCORE_ERR_DATABASE;
       VXCORE_LOG_WARN("Failed to parse ignored JSON for raw notebook: id=%s", config_.id.c_str());
     }
   }
@@ -144,9 +147,11 @@ VxCoreError RawNotebook::InitOnCreation() {
 }
 
 VxCoreError RawNotebook::Open(const std::string &local_data_folder, const std::string &root_folder,
-                              const std::string &id, std::unique_ptr<Notebook> &out_notebook) {
+                              const std::string &id, std::unique_ptr<Notebook> &out_notebook,
+                              bool headless) {
   auto notebook = std::unique_ptr<RawNotebook>(new RawNotebook(local_data_folder, root_folder));
   notebook->config_.id = id;
+  notebook->headless_ = headless;
 
   // Initialize MetadataStore first (needed to read config from DB)
   auto err = notebook->InitMetadataStore();
@@ -163,6 +168,9 @@ VxCoreError RawNotebook::Open(const std::string &local_data_folder, const std::s
                      root_folder.c_str(), id.c_str(), err);
     return err;
   }
+  // Desktop recovery files can contain unsaved editor text. Exclude them from
+  // headless reconciliation and search without changing the persisted policy.
+  if (headless) notebook->config_.ignored.emplace_back("*.vswp");
 
   out_notebook = std::move(notebook);
   return VXCORE_OK;

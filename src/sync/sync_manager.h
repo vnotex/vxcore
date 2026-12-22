@@ -123,6 +123,12 @@ class SyncManager {
                                        SyncCancellationPtr cancellation,
                                        std::string &out_notebook_id);
 
+  // Worker-safe download phase. Only uses synchronized backend policy and
+  // root admission; the returned identity is not a notebook registration.
+  VxCoreError DownloadNotebook(const std::string &target_dir, const SyncConfig &config,
+                               std::shared_ptr<ICredentialProvider> provider,
+                               SyncCancellationPtr cancellation, std::string &out_notebook_id);
+
   VXCORE_API VxCoreError TriggerSync(const std::string &notebook_id);
 
   // Wave 12.2 / F5.9: cancellable overload. Threads @token through to the

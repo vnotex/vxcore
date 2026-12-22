@@ -75,7 +75,7 @@ static std::optional<StoreFileRecord> TrySyncAndGetFile(Notebook *notebook, Meta
 
 BufferManager::BufferManager(ConfigManager *config_manager, NotebookManager *notebook_manager)
     : config_manager_(config_manager), notebook_manager_(notebook_manager) {
-  LoadBuffers();
+  if (!config_manager_->IsHeadless()) LoadBuffers();
 }
 
 BufferManager::~BufferManager() {
@@ -253,6 +253,7 @@ void BufferManager::UpdatePaths(const std::string &notebook_id) {
 VxCoreError BufferManager::OpenBuffer(const std::string &notebook_id,
                                       const std::string &file_path, std::string &out_id) {
   out_id.clear();
+  if (config_manager_->IsHeadless() && notebook_id.empty()) return VXCORE_ERR_READ_ONLY;
   std::string effective_notebook_id = notebook_id;
   std::string effective_path = file_path;
   if (effective_path.rfind("vx://", 0) == 0) {
@@ -276,6 +277,16 @@ VxCoreError BufferManager::OpenBuffer(const std::string &notebook_id,
     if (!notebook) {
       return VXCORE_ERR_NOT_FOUND;
     }
+    if (notebook->IsHeadless()) {
+      const auto relative = PathFromUtf8(effective_path);
+      if (relative.has_root_path()) return VXCORE_ERR_INVALID_PARAM;
+      FileIdentity file;
+      if (GetFileIdentity(PathFromUtf8(notebook->GetRootFolder()) / relative, file,
+                          FileAccess::kPrivate) != VXCORE_OK ||
+          file.directory) {
+        return VXCORE_ERR_NOT_FOUND;
+      }
+    }
   }
 
   std::string existing_id = FindBufferByPath(effective_notebook_id, effective_path);
@@ -287,6 +298,8 @@ VxCoreError BufferManager::OpenBuffer(const std::string &notebook_id,
     created = notebook ? std::make_unique<Buffer>(notebook, effective_path)
                        : std::make_unique<Buffer>(effective_path);
     buffer = created.get();
+    // A failed notebook provider must not degrade to a loose disk read.
+    if (notebook && notebook->IsHeadless() && !buffer->GetProvider()) return VXCORE_ERR_NOT_FOUND;
   }
 
   // Reuse the existing activity record only for protected-candidate validation.
@@ -321,7 +334,7 @@ VxCoreError BufferManager::OpenBuffer(const std::string &notebook_id,
       }
     }
   }
-  if (file_record) {
+  if (file_record && !config_manager_->IsHeadless()) {
     RecordFileOpen(store, file_record->id);
   }
   out_id = existing_id;

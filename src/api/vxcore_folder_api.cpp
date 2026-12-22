@@ -717,6 +717,15 @@ VXCORE_API VxCoreError vxcore_node_get_path_by_id(VxCoreContextHandle context,
     }
 
     std::string path = store->GetNodePathById(node_id);
+    if (path.empty() && notebook->IsHeadless() &&
+        notebook->GetType() == vxcore::NotebookType::Bundled) {
+      // The private in-memory index starts empty. A direct UUID lookup can be the first
+      // operation, before a listing has lazily populated it from the folder tree.
+      std::string metadata;
+      const auto error = notebook->GetFolderManager()->GetFolderMetadata(".", metadata);
+      if (error != VXCORE_OK) return error;
+      path = store->GetNodePathById(node_id);
+    }
     if (path.empty()) {
       ctx->last_error = "Node not found: " + std::string(node_id);
       return VXCORE_ERR_NOT_FOUND;

@@ -145,6 +145,8 @@ VXCORE_API const char *vxcore_error_message(VxCoreError error) {
     case VXCORE_ERR_NOTE_LINK_RECOVERY_REQUIRED:
       return "Note-link save recovery is required. Preserve the recovery journal and reopen "
              "the notebook after resolving the file or permission issue.";
+    case VXCORE_ERR_BUSY:
+      return "Notebook storage is busy";
     default:
       return "Unknown error";
   }
@@ -152,19 +154,25 @@ VXCORE_API const char *vxcore_error_message(VxCoreError error) {
 
 namespace vxcore {
 
-static VxCoreError FinishStartup(VxCoreContext *ctx) {
+static VxCoreError FinishStartup(VxCoreContext *ctx, bool headless = false,
+                                 const char *const *notebook_ids = nullptr, size_t count = 0) {
+  if (ctx->startup != VxCoreContext::Startup::Pending) return VXCORE_ERR_INVALID_STATE;
+  ctx->startup = VxCoreContext::Startup::Starting;
   // One-shot explicit registration of built-in sync backends. Idempotent
   // (first-wins inside SyncBackendRegistry::Register) so safe to call on
   // every context_create. Replaces the previous static-init token in
   // git_sync_backend.cpp which MSVC /OPT:REF dead-stripped from vnote.exe.
   vxcore::RegisterBuiltinBackends(vxcore::SyncBackendRegistry::Instance());
 
-  VxCoreError err = ctx->config_manager->LoadConfigs();
+  VxCoreError err = ctx->config_manager->LoadConfigs(headless);
   if (err != VXCORE_OK) {
     return err;
   }
 
-  ctx->notebook_manager = std::make_unique<vxcore::NotebookManager>(ctx->config_manager.get());
+  ctx->notebook_manager = std::make_unique<vxcore::NotebookManager>(
+      ctx->config_manager.get(), ctx->admission, ctx->admission_userdata);
+  err = ctx->notebook_manager->LoadOpenNotebooks(notebook_ids, count);
+  if (err != VXCORE_OK) return err;
   ctx->buffer_manager = std::make_unique<vxcore::BufferManager>(ctx->config_manager.get(),
                                                                 ctx->notebook_manager.get());
   // A partially initialized context may be destroyed after the startup lock is
@@ -183,6 +191,12 @@ static VxCoreError FinishStartup(VxCoreContext *ctx) {
   ctx->event_manager = std::make_unique<vxcore::EventManager>();
   ctx->notebook_manager->SetEventManager(ctx->event_manager.get());
   ctx->buffer_manager->SetEventManager(ctx->event_manager.get());
+  if (headless) {
+    // Keep the destructor save guards armed. Search has its queue; no sync
+    // subscriptions or activity database are needed for saved reads.
+    ctx->startup = VxCoreContext::Startup::Ready;
+    return VXCORE_OK;
+  }
   ctx->sync_manager->SetEventManager(ctx->event_manager.get());
   ctx->sync_manager->SetWorkQueueManager(ctx->work_queue_manager.get());
 
@@ -201,6 +215,7 @@ static VxCoreError FinishStartup(VxCoreContext *ctx) {
 
   ctx->workspace_manager->SetShutdownCalled(false);
   ctx->buffer_manager->SetShutdownCalled(false);
+  ctx->startup = VxCoreContext::Startup::Ready;
   return VXCORE_OK;
 }
 
@@ -243,17 +258,43 @@ VXCORE_API VxCoreError vxcore_context_begin_startup(VxCoreContextHandle *out_con
   }
 }
 
-VXCORE_API VxCoreError vxcore_context_finish_startup(VxCoreContextHandle context) {
+VXCORE_API VxCoreError vxcore_context_set_notebook_admission(VxCoreContextHandle context,
+                                                             VxCoreNotebookAdmission admission,
+                                                             void *userdata) {
+  if (!context || !admission) return VXCORE_ERR_NULL_POINTER;
+  auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
+  if (ctx->startup != vxcore::VxCoreContext::Startup::Pending) return VXCORE_ERR_INVALID_STATE;
+  ctx->admission = admission;
+  ctx->admission_userdata = userdata;
+  return VXCORE_OK;
+}
+
+static VxCoreError FinishContextStartup(VxCoreContextHandle context, bool headless,
+                                        const char *const *notebook_ids, size_t count) {
   if (!context) return VXCORE_ERR_NULL_POINTER;
   auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
-  if (ctx->notebook_manager) return VXCORE_ERR_INVALID_STATE;
+  if (!notebook_ids && count) return VXCORE_ERR_NULL_POINTER;
+  for (size_t i = 0; i < count; ++i) {
+    if (!notebook_ids[i]) return VXCORE_ERR_NULL_POINTER;
+    if (!*notebook_ids[i]) return VXCORE_ERR_INVALID_PARAM;
+  }
   try {
-    return vxcore::FinishStartup(ctx);
+    return vxcore::FinishStartup(ctx, headless, notebook_ids, count);
   } catch (const std::bad_alloc &) {
     return VXCORE_ERR_OUT_OF_MEMORY;
   } catch (...) {
     return VXCORE_ERR_UNKNOWN;
   }
+}
+
+VXCORE_API VxCoreError vxcore_context_finish_startup(VxCoreContextHandle context) {
+  return FinishContextStartup(context, false, nullptr, 0);
+}
+
+VXCORE_API VxCoreError vxcore_context_finish_headless_startup(VxCoreContextHandle context,
+                                                              const char *const *notebook_ids,
+                                                              size_t count) {
+  return FinishContextStartup(context, true, notebook_ids, count);
 }
 
 VXCORE_API void vxcore_context_destroy(VxCoreContextHandle context) {
@@ -271,7 +312,8 @@ VXCORE_API VxCoreError vxcore_prepare_shutdown(VxCoreContextHandle context) {
   auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
 
   // Idempotency guard: no-op if already shut down
-  if (ctx->shutdown_called) {
+  if (ctx->shutdown_called || ctx->startup != vxcore::VxCoreContext::Startup::Ready ||
+      ctx->config_manager->IsHeadless()) {
     return VXCORE_OK;
   }
 
@@ -479,6 +521,9 @@ VXCORE_API VxCoreError vxcore_context_update_config(VxCoreContextHandle context,
   if (!ctx->config_manager) {
     return VXCORE_ERR_NOT_INITIALIZED;
   }
+  if (ctx->startup != vxcore::VxCoreContext::Startup::Ready || ctx->config_manager->IsHeadless()) {
+    return VXCORE_ERR_READ_ONLY;
+  }
 
   try {
     auto incoming = nlohmann::json::parse(config_json);
@@ -595,6 +640,7 @@ VXCORE_API VxCoreError vxcore_context_update_config_by_name(VxCoreContextHandle 
   if (!ctx->config_manager) {
     return VXCORE_ERR_NOT_INITIALIZED;
   }
+  if (ctx->startup != vxcore::VxCoreContext::Startup::Ready) return VXCORE_ERR_READ_ONLY;
 
   try {
     return ctx->config_manager->SaveConfigByName(location, base_name, json);

@@ -29,12 +29,25 @@ VXCORE_API void vxcore_get_execution_folder_path(char **out_path);
 VXCORE_API VxCoreError vxcore_context_create(const char *config_json,
                                              VxCoreContextHandle *out_context);
 
-// Optional two-stage desktop startup. Begin resolves paths only. Until finish succeeds,
-// only vxcore_context_get_data_path, vxcore_context_get_config_by_name and destroy are
-// permitted. Finish loads the current native session and all managers synchronously;
-// call it once, after securing primary ownership. On failure destroy the handle.
+// Begin resolves paths only. Before finish, only path/config-by-name reads,
+// admission registration and destroy are permitted. Finish once, after securing
+// profile ownership. On failure destroy the handle.
 VXCORE_API VxCoreError vxcore_context_begin_startup(VxCoreContextHandle *out_context);
+// Optional for single-owner hosts. A denial aborts startup before any notebook
+// is opened, or rejects a later create/open/clone with VXCORE_ERR_BUSY.
+VXCORE_API VxCoreError vxcore_context_set_notebook_admission(VxCoreContextHandle context,
+                                                             VxCoreNotebookAdmission admission,
+                                                             void *userdata);
 VXCORE_API VxCoreError vxcore_context_finish_startup(VxCoreContextHandle context);
+
+// Alternative finish for saved notebook reads and search only. No desktop
+// restoration, session/config writes, activity tracking or journal recovery.
+// NULL + 0 selects all registrations. A non-NULL array restricts discovery to
+// those exact registered IDs (zero selects none); borrowed only during startup.
+// Unavailable, ambiguous or stale registrations are not opened or repaired.
+VXCORE_API VxCoreError vxcore_context_finish_headless_startup(VxCoreContextHandle context,
+                                                              const char *const *notebook_ids,
+                                                              size_t count);
 
 VXCORE_API void vxcore_context_destroy(VxCoreContextHandle context);
 
@@ -2021,14 +2034,14 @@ VXCORE_API VxCoreError vxcore_sync_set_last_sync_utc(VxCoreContextHandle context
 //                                  is missing (not a VNote notebook)
 //   VXCORE_ERR_INVALID_STATE      vx_notebook/config.json present but its
 //                                  "id" field is empty
+//   VXCORE_ERR_ALREADY_EXISTS     notebook identity or root already registered
 //   VXCORE_ERR_SYNC_NETWORK       network transport failure during fetch
 //   VXCORE_ERR_SYNC_AUTH_FAILED   credentials rejected by remote
 //   VXCORE_ERR_UNKNOWN            other libgit2/backend error
 //
-// Threading: synchronous -- blocks the calling thread for the full clone
-// duration (libgit2 fetch + checkout). Callers SHOULD invoke this from a
-// worker thread, not the UI thread. SyncManager::CloneNotebook does NOT
-// hold state_mutex_ across the backend Clone() call.
+// Synchronous, including registration. Serialize this operation with all
+// notebook access. For a shared desktop context, use the split download and
+// owner-thread open below instead of invoking this on a worker.
 VXCORE_API VxCoreError vxcore_sync_clone(VxCoreContextHandle context, const char *target_dir,
                                          const char *config_json, const char *credentials_json,
                                          char **out_notebook_id);
@@ -2058,6 +2071,21 @@ VXCORE_API VxCoreError vxcore_sync_clone(VxCoreContextHandle context, const char
 VXCORE_API VxCoreError vxcore_sync_clone_cancellable(
     VxCoreContextHandle context, const char *target_dir, const char *config_json,
     const char *credentials_json, VxCoreSyncCancellation *token, char **out_notebook_id);
+
+// Download and validate only. Same arguments and target cleanup obligations as
+// vxcore_sync_clone_cancellable. Safe on a worker with a thread-safe admission
+// callback. Does not open metadata, consult the registry, emit notebook events,
+// or register anything. On success free the downloaded ID with vxcore_string_free.
+VXCORE_API VxCoreError vxcore_sync_download_cancellable(
+    VxCoreContextHandle context, const char *target_dir, const char *config_json,
+    const char *credentials_json, VxCoreSyncCancellation *token, char **out_notebook_id);
+
+// Owner thread only, after moving the download to its final destination. The
+// config must still identify the download. A registered ID or root (including
+// an unavailable notebook) returns VXCORE_ERR_ALREADY_EXISTS before metadata
+// access. Success registers the final root but does not enable synchronization.
+VXCORE_API VxCoreError vxcore_sync_open_download(VxCoreContextHandle context, const char *root,
+                                                 const char *downloaded_id);
 
 // Release the in-memory sync backend for one notebook (frees the libgit2
 // repo handle; on Windows this unmaps mmapped .pack files and closes

@@ -17,7 +17,7 @@ namespace vxcore {
 // Persist full session state (buffers + workspaces) to disk.
 // No-op after vxcore_prepare_shutdown() to preserve the snapshot.
 inline void PersistSession(VxCoreContext *ctx) {
-  if (!ctx || ctx->shutdown_called) {
+  if (!ctx || ctx->shutdown_called || ctx->config_manager->IsHeadless()) {
     return;
   }
   if (ctx->buffer_manager) {

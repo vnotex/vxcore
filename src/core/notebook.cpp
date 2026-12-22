@@ -322,12 +322,28 @@ VxCoreError Notebook::InitMetadataStore() {
   }
 
   auto store = std::make_unique<db::SqliteMetadataStore>();
-  std::string db_path = GetDbPath();
+  // Bundled JSON is authoritative: build its lazy index entirely in memory.
+  // Raw metadata (including node IDs) exists only in the registered profile DB.
+  const bool existing_only = headless_ && type_ == NotebookType::Raw;
+  const auto db_path = headless_ && !existing_only ? std::string(":memory:") : GetDbPath();
+  if (existing_only) {
+    FileIdentity identity;
+    if (GetFileIdentity(PathFromUtf8(db_path), identity, FileAccess::kPrivate) != VXCORE_OK ||
+        identity.directory || identity.links != 1)
+      return VXCORE_ERR_DATABASE;
+    for (const auto *suffix : {"-journal", "-wal", "-shm"}) {
+      const auto sidecar = PathFromUtf8(db_path + suffix);
+      if (private_io::Exists(sidecar) &&
+          (GetFileIdentity(sidecar, identity, FileAccess::kPrivate) != VXCORE_OK ||
+           identity.directory || identity.links != 1))
+        return VXCORE_ERR_DATABASE;
+    }
+  }
 
   VXCORE_LOG_INFO("Initializing MetadataStore: notebook_id=%s, db_path=%s", config_.id.c_str(),
                   db_path.c_str());
 
-  if (!store->Open(db_path)) {
+  if (!store->Open(db_path, existing_only)) {
     VXCORE_LOG_ERROR("Failed to open MetadataStore: %s", store->GetLastError().c_str());
     return VXCORE_ERR_IO;
   }
@@ -471,7 +487,7 @@ VxCoreError Notebook::SyncTagsToMetadataStore(bool force) {
   }
 
   // Backfill a missing configuration timestamp only for actual tag definitions.
-  if (config_.tags_modified_utc == 0 && !config_.tags.empty()) {
+  if (!headless_ && config_.tags_modified_utc == 0 && !config_.tags.empty()) {
     config_.tags_modified_utc = sync_time;
     // Note: UpdateConfig is virtual, will save to appropriate location
     auto err = UpdateConfig(config_);
@@ -516,7 +532,7 @@ int64_t Notebook::GetLastSyncUtc() const {
 
 void Notebook::SetReadOnly(bool read_only) noexcept { read_only_ = read_only; }
 
-bool Notebook::IsReadOnly() const noexcept { return read_only_; }
+bool Notebook::IsReadOnly() const noexcept { return headless_ || read_only_; }
 
 void Notebook::SetTrusted(bool trusted) noexcept { trusted_ = trusted; }
 

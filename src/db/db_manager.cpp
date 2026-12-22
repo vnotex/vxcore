@@ -12,7 +12,7 @@ DbManager::DbManager() : db_(nullptr), db_path_() {}
 
 DbManager::~DbManager() { Close(); }
 
-bool DbManager::Open(const std::string& db_path) {
+bool DbManager::Open(const std::string &db_path, bool existing_only) {
   if (db_ != nullptr) {
     VXCORE_LOG_WARN("Database already open, closing previous connection");
     Close();
@@ -20,7 +20,8 @@ bool DbManager::Open(const std::string& db_path) {
 
   VXCORE_LOG_DEBUG("Opening database: %s", db_path.c_str());
 
-  int rc = sqlite3_open(db_path.c_str(), &db_);
+  const int flags = SQLITE_OPEN_READWRITE | (existing_only ? 0 : SQLITE_OPEN_CREATE);
+  int rc = sqlite3_open_v2(db_path.c_str(), &db_, flags, nullptr);
   if (rc != SQLITE_OK) {
     std::string error = GetLastError();
     VXCORE_LOG_ERROR("Failed to open database '%s': %s", db_path.c_str(), error.c_str());
@@ -39,6 +40,13 @@ bool DbManager::Open(const std::string& db_path) {
     if (err_msg) {
       sqlite3_free(err_msg);
     }
+    Close();
+    return false;
+  }
+
+  if (existing_only) {
+    // Reconciliation must never publish IDs that SQLite couldn't store.
+    if (sqlite3_db_readonly(db_, "main") == 0) return true;
     Close();
     return false;
   }
@@ -74,6 +82,30 @@ void DbManager::Close() {
 bool DbManager::IsOpen() const { return db_ != nullptr; }
 
 std::string DbManager::GetPath() const { return db_path_; }
+
+bool DbManager::HasCurrentSchema() const {
+  // Unlike InitializeSchema this must not create missing tables, run upgrades
+  // or stamp a partial database as current. Validate the columns without scans.
+  sqlite3_stmt *stmt = nullptr;
+  const bool current = sqlite3_prepare_v2(db_, "SELECT version FROM schema_version", -1, &stmt,
+                                          nullptr) == SQLITE_OK &&
+                       sqlite3_step(stmt) == SQLITE_ROW &&
+                       sqlite3_column_type(stmt, 0) == SQLITE_INTEGER &&
+                       sqlite3_column_int64(stmt, 0) == schema::kCurrentSchemaVersion &&
+                       sqlite3_step(stmt) == SQLITE_DONE;
+  sqlite3_finalize(stmt);
+  if (!current) return false;
+  return sqlite3_exec(db_, R"(
+    SELECT id,uuid,parent_id,name,created_utc,modified_utc,metadata FROM folders LIMIT 0;
+    SELECT id,uuid,folder_id,name,created_utc,modified_utc,metadata,attachments,tag_mtime
+      FROM files LIMIT 0;
+    SELECT id,name,parent_id,metadata,is_explicit FROM tags LIMIT 0;
+    SELECT file_id,tag_id,sources FROM file_tags LIMIT 0;
+    SELECT source_file_uuid,url,target_uuid FROM file_links LIMIT 0;
+    SELECT key,value FROM notebook_metadata LIMIT 0;
+  )",
+                      nullptr, nullptr, nullptr) == SQLITE_OK;
+}
 
 bool DbManager::InitializeSchema() {
   if (!IsOpen()) {

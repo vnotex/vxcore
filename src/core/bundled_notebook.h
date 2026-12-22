@@ -14,9 +14,12 @@ class BundledNotebook : public Notebook {
                             const NotebookConfig *overridden_config,
                             std::unique_ptr<Notebook> &out_notebook);
 
-  // @root_folder: contains existing notebook config.
+  // Headless registrations and new downloads must match the on-disk ID
+  // before index or recovery access. Ordinary desktop opens may reconcile.
   static VxCoreError Open(const std::string &local_data_folder, const std::string &root_folder,
-                          std::unique_ptr<Notebook> &out_notebook);
+                          std::unique_ptr<Notebook> &out_notebook,
+                          const std::string *headless_id = nullptr,
+                          const std::string *downloaded_id = nullptr);
 
   VxCoreError UpdateConfig(const NotebookConfig &config) override;
   VxCoreError RebuildCache() override;

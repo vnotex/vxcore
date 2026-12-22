@@ -39,6 +39,7 @@ class SqliteMetadataStore : public MetadataStore {
 
   // --- Lifecycle ---
   bool Open(const std::string &db_path) override;
+  bool Open(const std::string &db_path, bool existing_only);
   void Close() override;
   bool IsOpen() const override;
   bool PurgeDeletedContent() override;
