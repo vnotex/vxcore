@@ -14,6 +14,14 @@
 #include "utils/logger.h"
 
 namespace vxcore {
+
+// Only the local profile owns the intent. A downloaded notebook must never
+// supply recovery instructions for a raw filesystem tree.
+std::filesystem::path Notebook::OfflineChangePath() const {
+  return PathFromUtf8(GetLocalDataFolder()).parent_path() /
+         (".offline-" + webdav::HashBytes(GetId()) + ".txn");
+}
+
 namespace {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
@@ -33,13 +41,6 @@ bool IsNoteStage(std::string_view name) {
   if (dash == name.npos || dash == prefix.size() || name[dash] != '-') return false;
   const auto dot = name.find_first_not_of("0123456789", dash + 1);
   return dot != name.npos && dot != dash + 1 && name.substr(dot) == ".vswp";
-}
-
-// Only the local profile owns the intent. In particular, a downloaded notebook
-// must never be able to supply recovery instructions for a raw filesystem tree.
-fs::path ChangePath(const Notebook &book) {
-  return PathFromUtf8(book.GetLocalDataFolder()).parent_path() /
-         (".offline-" + webdav::HashBytes(book.GetId()) + ".txn");
 }
 
 Json ObjectId(const FileIdentity &id) { return Json::array({id.device, id.low, id.high}); }
@@ -101,7 +102,7 @@ struct StoreTransaction {
 };
 
 struct OfflineChange {
-  explicit OfflineChange(Notebook &notebook) : book(notebook), path(ChangePath(book)) {}
+  explicit OfflineChange(Notebook &notebook) : book(notebook), path(book.OfflineChangePath()) {}
 
   Notebook &book;
   const fs::path path;

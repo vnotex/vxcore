@@ -23,6 +23,7 @@
 #include "core/content_processor/asset_utils.h"
 #include "core/content_processor/content_processor.h"
 #include "metadata_store.h"
+#include "node_transfer.h"
 #include "notebook.h"
 #include "utils/file_utils.h"
 #include "utils/logger.h"
@@ -619,7 +620,7 @@ VxCoreError RawFolderManager::CreateFolder(const std::string &parent_path,
 
   // Filesystem first
   try {
-    fs::create_directories(new_fs_path);
+    if (!fs::create_directory(new_fs_path)) return VXCORE_ERR_ALREADY_EXISTS;
   } catch (const std::exception &) {
     return VXCORE_ERR_IO;
   }
@@ -651,6 +652,7 @@ VxCoreError RawFolderManager::CreateFolder(const std::string &parent_path,
 
   if (!store->CreateFolder(record)) {
     VXCORE_LOG_WARN("Failed to write folder to MetadataStore: id=%s", record.id.c_str());
+    return VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
   }
 
   out_folder_id = record.id;
@@ -857,6 +859,7 @@ VxCoreError RawFolderManager::RenameFolder(const std::string &folder_path,
       const int64_t modified = existing ? existing->modified_utc : GetCurrentTimestampMillis();
       if (!store->UpdateFolder(folder_id, new_name, modified, metadata)) {
         VXCORE_LOG_WARN("Failed to rename folder in MetadataStore: id=%s", folder_id.c_str());
+        return VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
       }
     }
   }
@@ -909,12 +912,8 @@ VxCoreError RawFolderManager::MoveFolder(const std::string &src_path,
     return VXCORE_ERR_NOT_FOUND;
   }
 
-  // Filesystem first
-  try {
-    fs::rename(src_fs, dest_fs);
-  } catch (const std::exception &) {
-    return VXCORE_ERR_IO;
-  }
+  err = RenameNoReplace(src_fs, dest_fs);
+  if (err != VXCORE_OK) return err;
 
   // DB second — move folder to new parent
   auto *store = notebook_->GetMetadataStore();
@@ -923,14 +922,10 @@ VxCoreError RawFolderManager::MoveFolder(const std::string &src_path,
     if (!folder_id.empty()) {
       // Ensure dest parent chain in DB
       err = EnsureFolderAncestorChain(clean_dest);
-      if (err == VXCORE_OK) {
-        std::string dest_parent_id = FindFolderIdByPath(store, root_folder_id_, clean_dest);
-        if (!dest_parent_id.empty()) {
-          if (!store->MoveFolder(folder_id, dest_parent_id)) {
-            VXCORE_LOG_WARN("Failed to move folder in MetadataStore: id=%s", folder_id.c_str());
-          }
-        }
-      }
+      if (err != VXCORE_OK) return VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
+      const auto dest_parent_id = FindFolderIdByPath(store, root_folder_id_, clean_dest);
+      if (dest_parent_id.empty() || !store->MoveFolder(folder_id, dest_parent_id))
+        return VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
     }
   }
 
@@ -1420,7 +1415,7 @@ VxCoreError RawFolderManager::RenameFile(const std::string &file_path,
 }
 
 VxCoreError RawFolderManager::MoveFile(const std::string &file_path,
-                                       const std::string &dest_folder_path) {
+                                       const std::string &dest_folder_path, bool managed) {
   if (notebook_->IsReadOnly()) {
     return VXCORE_ERR_READ_ONLY;
   }
@@ -1458,22 +1453,18 @@ VxCoreError RawFolderManager::MoveFile(const std::string &file_path,
     return VXCORE_ERR_ALREADY_EXISTS;
   }
 
-  // Filesystem first
-  try {
-    fs::rename(fs_src, fs_dest);
-  } catch (const std::exception &) {
-    return VXCORE_ERR_IO;
-  }
-
-  // Move assets directory (no-op if source has no assets)
-  {
-    const std::string &assets_folder_name = notebook_->GetConfig().assets_folder;
-    auto *store_tmp = notebook_->GetMetadataStore();
-    std::string file_uuid;
-    if (store_tmp) {
-      file_uuid = FindFileIdByPath(store_tmp, root_folder_id_, clean_src);
-    }
+  auto *store = notebook_->GetMetadataStore();
+  const auto file_uuid =
+      store ? FindFileIdByPath(store, root_folder_id_, clean_src) : std::string();
+  if (managed) {
+    if (file_uuid.empty()) return VXCORE_ERR_NOT_FOUND;
+    err = NodeTransfer::MoveManagedFileData(notebook_, clean_src, clean_dest, file_uuid);
+    if (err != VXCORE_OK) return err;
+  } else {
+    err = RenameNoReplace(fs_src, fs_dest);
+    if (err != VXCORE_OK) return err;
     if (!file_uuid.empty()) {
+      const auto &assets_folder_name = notebook_->GetConfig().assets_folder;
       std::string old_assets_abs =
           ConcatenatePaths(ConcatenatePaths(src_folder_abs, assets_folder_name), file_uuid);
       std::string new_assets_abs =
@@ -1493,7 +1484,7 @@ VxCoreError RawFolderManager::MoveFile(const std::string &file_path,
   }
 
   // Move relative-path linked files for supported file types
-  {
+  if (!managed) {
     std::string ext;
     size_t dot_pos = file_name.find_last_of('.');
     if (dot_pos != std::string::npos && dot_pos + 1 < file_name.size()) {
@@ -1517,20 +1508,12 @@ VxCoreError RawFolderManager::MoveFile(const std::string &file_path,
   }
 
   // DB second — UUID preserved, move to new parent
-  auto *store = notebook_->GetMetadataStore();
-  if (store) {
-    std::string file_id = FindFileIdByPath(store, root_folder_id_, clean_src);
-    if (!file_id.empty()) {
-      err = EnsureFolderAncestorChain(clean_dest);
-      if (err == VXCORE_OK) {
-        std::string dest_folder_id = FindFolderIdByPath(store, root_folder_id_, clean_dest);
-        if (!dest_folder_id.empty()) {
-          if (!store->MoveFile(file_id, dest_folder_id)) {
-            VXCORE_LOG_WARN("Failed to move file in MetadataStore: id=%s", file_id.c_str());
-          }
-        }
-      }
-    }
+  if (!file_uuid.empty()) {
+    err = EnsureFolderAncestorChain(clean_dest);
+    if (err != VXCORE_OK) return VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
+    const auto dest_folder_id = FindFolderIdByPath(store, root_folder_id_, clean_dest);
+    if (dest_folder_id.empty() || !store->MoveFile(file_uuid, dest_folder_id))
+      return VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
   }
 
   VXCORE_LOG_INFO("MoveFile successful: %s -> %s/%s", clean_src.c_str(), clean_dest.c_str(),

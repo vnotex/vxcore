@@ -1931,6 +1931,66 @@ int test_tag_list_typed_empty_and_errors() {
   return 0;
 }
 
+#ifdef _WIN32
+int test_owner_publication_failure_and_reopen() {
+  namespace fs = std::filesystem;
+  vxcore_clear_test_directory();
+  const auto path = get_test_path("owner_registration");
+  cleanup_test_dir(path);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  char *text = nullptr;
+  ASSERT_EQ(vxcore_context_get_session_config_path(ctx, &text), VXCORE_OK);
+  const auto session = utf8_to_fs_path(text);
+  vxcore_string_free(text);
+  write_file(fs_path_to_utf8(session), R"({"notebooks":[],"future":true})");
+  // Permit discovery, but deny replacing the session until the handle closes.
+  const HANDLE locked =
+      CreateFileW(session.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  ASSERT_TRUE(locked != INVALID_HANDLE_VALUE);
+  bool created = false;
+  const auto error = vxcore_notebook_owner_register(ctx, path.c_str(), "Owner",
+                                                    VXCORE_NOTEBOOK_BUNDLED, true, &text, &created);
+  CloseHandle(locked);
+  ASSERT_EQ(error, VXCORE_ERR_IO);
+  ASSERT_TRUE(created);
+  ASSERT_NULL(text);
+  ASSERT_EQ(vxcore_notebook_list(ctx, &text), VXCORE_OK);
+  ASSERT_TRUE(nlohmann::json::parse(text).empty());
+  vxcore_string_free(text);
+  const auto metadata = utf8_to_fs_path(path) / "vx_notebook";
+  const auto id =
+      nlohmann::json::parse(std::ifstream(metadata / "config.json")).at("id").get<std::string>();
+  ASSERT_FALSE(fs::exists(session.parent_path() / "notebooks" / id));
+  ASSERT_EQ(vxcore_notebook_owner_register(ctx, path.c_str(), "", VXCORE_NOTEBOOK_BUNDLED, false,
+                                           &text, &created),
+            VXCORE_OK);
+  ASSERT_FALSE(created);
+  ASSERT_EQ(std::string(text), id);
+  vxcore_string_free(text);
+  const auto saved = nlohmann::json::parse(std::ifstream(session));
+  ASSERT_TRUE(saved["future"] == true && saved["notebooks"][0]["id"] == id);
+  vxcore_context_destroy(ctx);
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  ASSERT_EQ(vxcore_file_create(ctx, id.c_str(), ".", "note.md", &text), VXCORE_OK);
+  vxcore_string_free(text);
+  ASSERT_EQ(vxcore_buffer_open(ctx, id.c_str(), "note.md", &text), VXCORE_OK);
+  ASSERT_EQ(vxcore_notebook_check_owner_close(ctx, id.c_str()), VXCORE_ERR_BUFFER_ALREADY_OPEN);
+  ASSERT_EQ(vxcore_buffer_close(ctx, text), VXCORE_OK);
+  vxcore_string_free(text);
+  const auto journal = metadata / "vx_transfer" / "incomplete" / "journal.json";
+  fs::create_directories(journal.parent_path());
+  write_file(fs_path_to_utf8(journal), "broken");
+  ASSERT_EQ(vxcore_notebook_check_owner_close(ctx, id.c_str()), VXCORE_ERR_INVALID_STATE);
+  ASSERT_TRUE(fs::exists(journal));
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(path);
+  vxcore_clear_test_directory();
+  return 0;
+}
+#endif
+
 int main() {
   std::cout << "Running notebook tests..." << std::endl;
 
@@ -1992,6 +2052,9 @@ int main() {
   RUN_TEST(test_raw_tag_create_unsupported);
   RUN_TEST(test_raw_tag_delete_unsupported);
   RUN_TEST(test_raw_tag_list_returns_empty);
+#ifdef _WIN32
+  RUN_TEST(test_owner_publication_failure_and_reopen);
+#endif
   RUN_TEST(test_raw_tag_move_unsupported);
 
   std::cout << "All notebook tests passed!" << std::endl;

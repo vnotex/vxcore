@@ -49,6 +49,17 @@ VXCORE_API VxCoreError vxcore_context_finish_headless_startup(VxCoreContextHandl
                                                               const char *const *notebook_ids,
                                                               size_t count);
 
+// Exclusive local owner only. Requires admission and a fresh context per command.
+// Discover saved notebooks without restoring tabs, activity, or runtime sync.
+// Registration permits only explicit session edits; mutation permits promotion
+// of the selected notebook(s) without writing the desktop session.
+VXCORE_API VxCoreError vxcore_context_finish_owner_startup(VxCoreContextHandle context,
+                                                           bool registration);
+// Before opening buffers or invoking hooks, prepare both ends of a transfer.
+// On failure discard the context; a conservative pending sync intent may remain.
+VXCORE_API VxCoreError vxcore_notebook_prepare_owner_mutation(VxCoreContextHandle context,
+                                                              const char *notebook_id);
+
 // Optional DAV destination spelling policy for offline sync. Install the same
 // policy on the ready CLI and desktop contexts before any writes or registration.
 // The function must outlive the context and be safe on owner and worker threads.
@@ -150,6 +161,22 @@ VXCORE_API VxCoreError vxcore_context_update_config_by_name(VxCoreContextHandle 
                                                             VxCoreDataLocation location,
                                                             const char *base_name,
                                                             const char *json);
+
+// Desktop or exclusive registration owner. Never replaces another registration
+// or grants trust. A successful ID is freed with vxcore_string_free. On failure
+// out_created distinguishes an on-disk creation from durable registration.
+VXCORE_API VxCoreError vxcore_notebook_owner_register(VxCoreContextHandle context, const char *root,
+                                                      const char *name, VxCoreNotebookType type,
+                                                      bool create, char **out_id,
+                                                      bool *out_created);
+// Non-promoting, owner-thread interlock for automated mutations. Recheck under
+// the commit gate: a pending move binds both the source and destination.
+VXCORE_API VxCoreError vxcore_notebook_check_transfer_state(VxCoreContextHandle context,
+                                                            const char *notebook_id);
+// Check under the owner's maintenance / IO lease before notebook_close. Closing
+// forgets local metadata (including raw node IDs), never the notebook files.
+VXCORE_API VxCoreError vxcore_notebook_check_owner_close(VxCoreContextHandle context,
+                                                         const char *notebook_id);
 
 VXCORE_API VxCoreError vxcore_notebook_create(VxCoreContextHandle context, const char *path,
                                               const char *config_json, VxCoreNotebookType type,
@@ -936,6 +963,11 @@ VXCORE_API VxCoreError vxcore_node_rename(VxCoreContextHandle context, const cha
 VXCORE_API VxCoreError vxcore_node_move(VxCoreContextHandle context, const char *notebook_id,
                                         const char *src_path, const char *dest_parent_path);
 
+// Guarded owner moves do not implicitly relocate unrelated relative-linked files.
+VXCORE_API VxCoreError vxcore_node_move_managed(VxCoreContextHandle context,
+                                                const char *notebook_id, const char *src_path,
+                                                const char *dest_parent_path);
+
 // Copy node to a different parent folder with optional new name
 VXCORE_API VxCoreError vxcore_node_copy(VxCoreContextHandle context, const char *notebook_id,
                                         const char *src_path, const char *dest_parent_path,
@@ -1038,6 +1070,15 @@ VXCORE_API VxCoreError vxcore_tag_create_path(VxCoreContextHandle context, const
 
 VXCORE_API VxCoreError vxcore_tag_delete(VxCoreContextHandle context, const char *notebook_id,
                                          const char *tag_name);
+
+// Owner-only checked bundled assignment. With both file_path and file_id null,
+// add=1 creates a definition and add=0 deletes the subtree. Busy paths and IDs
+// are a JSON string array. MUTATION_RECOVERY_REQUIRED includes committed
+// changes whose metadata index could not be refreshed.
+VXCORE_API VxCoreError vxcore_tag_edit_checked(VxCoreContextHandle context, const char *notebook_id,
+                                               const char *tag_name, const char *file_path,
+                                               const char *file_id, int add,
+                                               const char *busy_paths_json);
 
 VXCORE_API VxCoreError vxcore_tag_list(VxCoreContextHandle context, const char *notebook_id,
                                        char **out_tags_json);

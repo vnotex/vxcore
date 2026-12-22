@@ -23,7 +23,10 @@ class ConfigManager {
                                       std::filesystem::path &out_local);
 #endif
 
-  VxCoreError LoadConfigs(bool headless = false);
+  enum class OwnerMode { None, Registration, Mutation };
+  VxCoreError LoadConfigs(bool headless = false, OwnerMode owner = OwnerMode::None);
+  OwnerMode GetOwnerMode() const { return owner_mode_; }
+  bool CanRegister() const { return !headless_ || owner_mode_ == OwnerMode::Registration; }
   bool IsHeadless() const { return headless_; }
 
   const VxCoreConfig &GetConfig() const { return config_; }
@@ -39,6 +42,9 @@ class ConfigManager {
 
   VxCoreError SaveConfig();
   VxCoreError SaveSessionConfig();
+  // Use the original document, never the filtered discovery/session projection.
+  VxCoreError ReadRegistrationSession(nlohmann::json &session) const;
+  VxCoreError SaveRegistrationSession(const nlohmann::json &session);
 
   VxCoreError LoadConfigByName(VxCoreDataLocation location, const std::string &base_name,
                                std::string &out_content);
@@ -71,6 +77,7 @@ class ConfigManager {
   std::filesystem::path local_data_path_;
   bool load_session_config_ = true; // Legacy contexts restore; explicit-root owners start empty.
   bool headless_ = false;
+  OwnerMode owner_mode_ = OwnerMode::None;
 
   static bool test_mode_;
   static std::string org_name_;

@@ -428,6 +428,12 @@ int test_raw_notebook_tag_operations() {
 
   err = vxcore_tag_delete(ctx, notebook_id, "Tag1");
   ASSERT_EQ(err, VXCORE_ERR_UNSUPPORTED);
+  ASSERT_EQ(vxcore_tag_edit_checked(ctx, notebook_id, "Tag1", nullptr, nullptr, 0, "[]"),
+            VXCORE_ERR_UNSUPPORTED);
+  ASSERT_EQ(vxcore_tag_edit_checked(ctx, notebook_id, "Tag1", nullptr, nullptr, 1, "[]"),
+            VXCORE_ERR_UNSUPPORTED);
+  ASSERT_EQ(vxcore_tag_edit_checked(ctx, notebook_id, "Tag1", "note.md", "id", 1, "[]"),
+            VXCORE_ERR_UNSUPPORTED);
 
   err = vxcore_tag_move(ctx, notebook_id, "Tag1", "Tag2");
   ASSERT_EQ(err, VXCORE_ERR_UNSUPPORTED);
@@ -1116,6 +1122,228 @@ int test_tag_creation_retry() {
   return 0;
 }
 
+int test_checked_tag_cascade() {
+  const auto root = get_test_path("checked_tag_cascade");
+  cleanup_test_dir(root);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Cascade"})",
+                                   VXCORE_NOTEBOOK_BUNDLED, &id),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_tag_create_path(ctx, id, "parent/child/leaf"), VXCORE_OK);
+  ASSERT_EQ(vxcore_tag_create(ctx, id, "keep"), VXCORE_OK);
+  char *node = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, id, "", "sub", &node), VXCORE_OK);
+  vxcore_string_free(node);
+  ASSERT_EQ(vxcore_file_create(ctx, id, "", "root.md", &node), VXCORE_OK);
+  vxcore_string_free(node);
+  ASSERT_EQ(vxcore_file_update_tags(ctx, id, "root.md", R"(["parent","keep","child"])"), VXCORE_OK);
+  ASSERT_EQ(vxcore_file_create(ctx, id, "sub", "child.md", &node), VXCORE_OK);
+  ASSERT_EQ(vxcore_tag_edit_checked(ctx, id, "leaf", "sub/child.md", "stale", 1, "[]"),
+            VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+  ASSERT_EQ(vxcore_tag_edit_checked(ctx, id, "leaf", "sub/child.md", node, 1, "[]"), VXCORE_OK);
+  vxcore_string_free(node);
+  const auto directory = utf8_to_fs_path(root) / "vx_notebook";
+  const auto config_path = directory / "config.json";
+  const auto top_path = directory / "contents" / "vx.json";
+  const auto sub_path = directory / "contents" / "sub" / "vx.json";
+  const auto read = [](const auto &path) { return nlohmann::json::parse(std::ifstream(path)); };
+  const auto config = read(config_path);
+  const auto top = read(top_path);
+  auto sub = read(sub_path);
+  sub["files"][0]["future"] = 7;
+  const auto cascade = [&](const char *busy) {
+    return vxcore_tag_edit_checked(ctx, id, "parent", nullptr, nullptr, 0, busy);
+  };
+  ASSERT_EQ(cascade(R"(["sub/child.md"])"), VXCORE_ERR_BUSY);
+  write_file(root + "/sub/child.md.vswp", "unsaved");
+  ASSERT_EQ(cascade("[]"), VXCORE_ERR_BUSY);
+  std::filesystem::remove(utf8_to_fs_path(root) / "sub" / "child.md.vswp");
+
+  // An affected protected assignment in a later folder must veto the whole walk,
+  // even though the parent and child are cached as ordinary notes.
+  auto locked = sub;
+  locked["files"][0]["name"] = "child.vne";
+  locked["files"][0]["metadata"] = {{"encrypted", true}, {"editorType", "markdown"}};
+  write_file(fs_path_to_utf8(sub_path), locked.dump());
+  ASSERT_EQ(cascade("[]"), VXCORE_ERR_ENCRYPTION_LOCKED);
+  ASSERT(read(top_path) == top);
+  ASSERT(read(config_path) == config);
+  std::filesystem::remove(sub_path);
+  ASSERT_EQ(vxcore_tag_delete(ctx, id, "parent"), VXCORE_ERR_IO);
+  ASSERT(read(top_path) == top);
+  write_file(fs_path_to_utf8(sub_path), sub.dump());
+
+  // Reject a stale desktop snapshot before publishing assignments or definitions.
+  // Neither changing unrelated fields nor editing tags requires a new timestamp.
+  for (const bool change_tags : {false, true}) {
+    auto external = config;
+    if (change_tags)
+      external["tags"][0]["metadata"]["color"] = "red";
+    else
+      external["description"] = "edited outside";
+    write_file(fs_path_to_utf8(config_path), external.dump());
+    ASSERT_EQ(vxcore_tag_edit_checked(ctx, id, "new", nullptr, nullptr, 1, "[]"),
+              VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+    ASSERT_EQ(cascade("[]"), VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+    ASSERT_EQ(vxcore_tag_edit_checked(ctx, id, "parent", "root.md",
+                                      top["files"][0]["id"].get_ref<const std::string &>().c_str(),
+                                      0, "[]"),
+              VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+    ASSERT(read(config_path) == external);
+    ASSERT(read(top_path) == top);
+    ASSERT(read(sub_path) == sub);
+  }
+  auto changed = config;
+  changed["id"] = "replacement";
+  write_file(fs_path_to_utf8(config_path), changed.dump());
+  ASSERT_EQ(cascade("[]"), VXCORE_ERR_INVALID_STATE);
+  ASSERT(read(top_path) == top);
+  ASSERT(read(sub_path) == sub);
+  char *json = nullptr;
+  ASSERT_EQ(vxcore_tag_list(ctx, id, &json), VXCORE_OK);
+  ASSERT(nlohmann::json::parse(json) == config.at("tags"));
+  vxcore_string_free(json);
+  write_file(fs_path_to_utf8(config_path), config.dump());
+  ASSERT_EQ(cascade("[]"), VXCORE_OK);
+  ASSERT(read(top_path)["files"][0]["tags"] == nlohmann::json::array({"keep"}));
+  ASSERT(read(sub_path)["files"][0]["tags"].empty());
+  ASSERT(read(sub_path)["files"][0]["future"] == 7);
+  ASSERT_EQ(vxcore_notebook_close(ctx, id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_notebook_open(ctx, root.c_str(), &id), VXCORE_OK);
+  ASSERT_EQ(vxcore_tag_list(ctx, id, &json), VXCORE_OK);
+  const auto definitions = nlohmann::json::parse(json);
+  vxcore_string_free(json);
+  ASSERT(definitions.size() == 1 && definitions[0].at("name") == "keep");
+  ASSERT_EQ(vxcore_tag_find_files(ctx, id, R"(["parent","child","leaf"])", "OR", &json), VXCORE_OK);
+  ASSERT(nlohmann::json::parse(json).at("matches").empty());
+  vxcore_string_free(json);
+  vxcore_string_free(id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
+  return 0;
+}
+
+int test_checked_tag_cache_failure() {
+  const auto root = get_test_path("checked_tag_cache_failure");
+  cleanup_test_dir(root);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Recovery"})",
+                                   VXCORE_NOTEBOOK_BUNDLED, &id),
+            VXCORE_OK);
+  ASSERT_EQ(vxcore_tag_create(ctx, id, "work"), VXCORE_OK);
+  char *node = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, id, "", "note.md", &node), VXCORE_OK);
+  char *local = nullptr;
+  ASSERT_EQ(vxcore_context_get_data_path(ctx, VXCORE_DATA_LOCAL, &local), VXCORE_OK);
+  const auto path = utf8_to_fs_path(local) / "notebooks" / id / "metadata.db";
+  vxcore_string_free(local);
+  sqlite3 *db = nullptr;
+  ASSERT_EQ(sqlite3_open_v2(fs_path_to_utf8(path).c_str(), &db, SQLITE_OPEN_READWRITE, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db,
+                         "CREATE TRIGGER reject_assignment BEFORE INSERT ON file_tags "
+                         "BEGIN SELECT RAISE(ABORT,'blocked'); END;",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(vxcore_tag_edit_checked(ctx, id, "work", "note.md", node, 1, "[]"),
+            VXCORE_ERR_MUTATION_RECOVERY_REQUIRED);
+  const auto folder = utf8_to_fs_path(root) / "vx_notebook" / "contents" / "vx.json";
+  ASSERT(nlohmann::json::parse(std::ifstream(folder))["files"][0]["tags"] ==
+         nlohmann::json::array({"work"}));
+  ASSERT_EQ(sqlite3_exec(db, "DROP TRIGGER reject_assignment", nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  ASSERT_EQ(vxcore_notebook_rebuild_cache(ctx, id), VXCORE_OK);
+  char *json = nullptr;
+  ASSERT_EQ(vxcore_tag_find_files(ctx, id, R"(["work"])", "AND", &json), VXCORE_OK);
+  ASSERT_EQ(nlohmann::json::parse(json).at("matchCount").get<int>(), 1);
+  vxcore_string_free(json);
+  vxcore_string_free(node);
+  vxcore_string_free(id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
+  return 0;
+}
+
+int test_checked_tag_definition_cache_failure() {
+  const auto root = get_test_path("checked_tag_definition_cache_failure");
+  cleanup_test_dir(root);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Recovery"})",
+                                   VXCORE_NOTEBOOK_BUNDLED, &id),
+            VXCORE_OK);
+  char *local = nullptr;
+  ASSERT_EQ(vxcore_context_get_data_path(ctx, VXCORE_DATA_LOCAL, &local), VXCORE_OK);
+  const auto path = utf8_to_fs_path(local) / "notebooks" / id / "metadata.db";
+  vxcore_string_free(local);
+  sqlite3 *db = nullptr;
+  ASSERT_EQ(sqlite3_open_v2(fs_path_to_utf8(path).c_str(), &db, SQLITE_OPEN_READWRITE, nullptr),
+            SQLITE_OK);
+  const auto check_index = [&](bool configured) {
+    sqlite3_stmt *statement = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(db, "SELECT 1 FROM tags WHERE name='work' AND is_explicit=1", -1,
+                                 &statement, nullptr),
+              SQLITE_OK);
+    const auto result = sqlite3_step(statement);
+    ASSERT_EQ(sqlite3_finalize(statement), SQLITE_OK);
+    ASSERT_EQ(result, configured ? SQLITE_ROW : SQLITE_DONE);
+    return 0;
+  };
+  const auto directory = utf8_to_fs_path(root) / "vx_notebook";
+  const auto folder = directory / "contents" / "vx.json";
+  const auto config = directory / "config.json";
+  char *node = nullptr;
+  ASSERT_EQ(vxcore_file_create(ctx, id, "", "note.md", &node), VXCORE_OK);
+  for (const bool create : {true, false}) {
+    if (!create) {
+      ASSERT_EQ(vxcore_tag_create_path(ctx, id, "work/child"), VXCORE_OK);
+      ASSERT_EQ(vxcore_tag_edit_checked(ctx, id, "child", "note.md", node, 1, "[]"), VXCORE_OK);
+    }
+    // Abort the definition transaction, not the separate folder cache refresh.
+    ASSERT_EQ(
+        sqlite3_exec(db,
+                     "CREATE TRIGGER reject_stamp BEFORE INSERT ON notebook_metadata "
+                     "WHEN NEW.key='tags_synced_utc' BEGIN SELECT RAISE(ABORT,'blocked'); END;",
+                     nullptr, nullptr, nullptr),
+        SQLITE_OK);
+    ASSERT_EQ(vxcore_tag_edit_checked(ctx, id, "work", nullptr, nullptr, create, "[]"),
+              VXCORE_ERR_MUTATION_RECOVERY_REQUIRED);
+    const auto tags = nlohmann::json::parse(std::ifstream(config)).at("tags");
+    char *json = nullptr;
+    ASSERT_EQ(vxcore_tag_list(ctx, id, &json), VXCORE_OK);
+    ASSERT(nlohmann::json::parse(json) == tags);
+    vxcore_string_free(json);
+    if (create) {
+      ASSERT(tags.size() == 1 && tags[0].at("name") == "work");
+    } else {
+      ASSERT(tags.empty());
+      ASSERT(nlohmann::json::parse(std::ifstream(folder)).at("files")[0].at("tags").empty());
+    }
+    ASSERT_EQ(check_index(!create), 0);
+    ASSERT_EQ(sqlite3_exec(db, "DROP TRIGGER reject_stamp", nullptr, nullptr, nullptr), SQLITE_OK);
+    ASSERT_EQ(vxcore_notebook_rebuild_cache(ctx, id), VXCORE_OK);
+    ASSERT_EQ(check_index(create), 0);
+    if (!create) {
+      ASSERT_EQ(vxcore_tag_find_files(ctx, id, R"(["child"])", "AND", &json), VXCORE_OK);
+      ASSERT(nlohmann::json::parse(json).at("matches").empty());
+      vxcore_string_free(json);
+    }
+  }
+  ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+  vxcore_string_free(node);
+  vxcore_string_free(id);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
+  return 0;
+}
+
 int main() {
   vxcore_set_test_mode(1);
   vxcore_clear_test_directory();
@@ -1139,6 +1367,9 @@ int main() {
   RUN_TEST(test_migrate_unconfigured_assignment);
   RUN_TEST(test_tag_picker_sources);
   RUN_TEST(test_tag_creation_retry);
+  RUN_TEST(test_checked_tag_cascade);
+  RUN_TEST(test_checked_tag_cache_failure);
+  RUN_TEST(test_checked_tag_definition_cache_failure);
 
   // Raw notebook tests
   std::cout << "\n=== Raw Notebook Tests ===" << std::endl;

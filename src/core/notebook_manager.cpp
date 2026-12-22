@@ -24,6 +24,8 @@
 #include "node_transfer.h"
 #include "raw_notebook.h"
 #include "sync/sync_encryption_guard.h"
+#include "sync/sync_types.h"
+#include "sync/webdav/webdav_state.h"
 #include "utils/file_utils.h"
 #include "utils/logger.h"
 #include "utils/string_utils.h"
@@ -300,6 +302,66 @@ VxCoreError EnsureEncryptedGitAttributes(const Notebook &notebook) {
   }
   bytes += rule + "\n";
   return WriteFileAtomic(path, bytes);
+}
+
+// Only roll back a newly claimed profile directory. Never clean up an existing
+// binding, a replacement, or any files in the notebook itself.
+struct PendingMetadata {
+  fs::path path;
+  FileIdentity identity;
+  bool owned = false;
+
+  VxCoreError Claim(const fs::path &parent, const std::string &id) {
+    auto destination = parent / PathFromUtf8(id);
+    bool exists = false;
+    const auto probe = EntryExists(destination, exists);
+    if (probe != VXCORE_OK) return probe;
+    if (exists) return VXCORE_ERR_ALREADY_EXISTS;
+    path = parent / (".clone-" + GenerateUUID());
+    std::error_code ec;
+    fs::create_directories(parent, ec);
+    if (ec || !fs::create_directory(path, ec)) return VXCORE_ERR_IO;
+    if (GetFileIdentity(path, identity) != VXCORE_OK || !identity.directory) return VXCORE_ERR_IO;
+    owned = true;
+    const auto installed = RenameNoReplace(path, destination);
+    if (installed != VXCORE_OK) return installed;
+    path.swap(destination);
+    return VXCORE_OK;
+  }
+
+  ~PendingMetadata() {
+    if (!owned) return;
+    FileIdentity current;
+    if (GetFileIdentity(path, current) != VXCORE_OK || !identity.SameObject(current)) return;
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    if (ec) VXCORE_LOG_ERROR("Failed to remove unpublished notebook metadata");
+  }
+};
+
+bool SafeOwnerId(const std::string &id) {
+  return !id.empty() && id.size() <= NotebookManager::kOwnerIdLimit &&
+         std::all_of(id.begin(), id.end(), [](char c) {
+           return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '_' || c == '-';
+         });
+}
+
+bool Overlap(std::string_view a, std::string_view b) {
+  if (a.size() > b.size()) std::swap(a, b);
+  return b.substr(0, a.size()) == a && (a.size() == b.size() || b[a.size()] == '/');
+}
+
+VxCoreError CheckBackups(const fs::path &root) {
+  for (fs::recursive_directory_iterator it(root), end; it != end; ++it) {
+    const auto &path = it->path();
+    if (ToLowerString(PathToUtf8(path.extension())) == ".vswp") return VXCORE_ERR_BUSY;
+    const auto state = CheckReparsePoint(PathToUtf8(path));
+    if (state == ReparseState::kError) return VXCORE_ERR_IO;
+    if (state == ReparseState::kYes || path.filename() == BundledNotebook::kMetadataFolderName)
+      it.disable_recursion_pending();
+  }
+  return VXCORE_OK;
 }
 
 }  // namespace
@@ -932,7 +994,9 @@ VxCoreError NotebookManager::AdmitNotebook(const std::string &root_folder) const
 
 VxCoreError NotebookManager::PrepareOfflineWrite(const std::string &notebook_id, std::string source,
                                                  std::string target) {
-  if (!config_manager_->IsHeadless() || !admission_) return VXCORE_ERR_INVALID_STATE;
+  if (!config_manager_->IsHeadless() || !admission_ ||
+      config_manager_->GetOwnerMode() != ConfigManager::OwnerMode::None)
+    return VXCORE_ERR_INVALID_STATE;
   auto *notebook = GetNotebook(notebook_id);
   if (!notebook) return VXCORE_ERR_NOT_FOUND;
   notebook->offline_source_.clear();
@@ -946,6 +1010,294 @@ VxCoreError NotebookManager::PrepareOfflineWrite(const std::string &notebook_id,
   }
   notebook->offline_source_ = std::move(source);
   notebook->offline_target_ = std::move(target);
+  return VXCORE_OK;
+}
+
+VxCoreError NotebookManager::CheckOwnerBinding(const NotebookRecord &target,
+                                               const nlohmann::json &session, bool existing) const {
+  if (!SafeOwnerId(target.id)) return VXCORE_ERR_INVALID_STATE;
+  const auto root = PathFromUtf8(target.root_folder);
+  if (!root.is_absolute() || root == root.root_path() || Notebook::IsHeadlessControlPath(root))
+    return VXCORE_ERR_INVALID_PARAM;
+  const auto key = [](const fs::path &path) {
+    auto result = Notebook::HeadlessPathKey(CleanFsPath(path));
+    if (!result.empty() && result.back() == '/') result.pop_back();
+    return result;
+  };
+  const auto target_key = key(root);
+  const auto local = PathFromUtf8(config_manager_->GetLocalDataPath());
+  private_io::Validate(local / "notebooks" / PathFromUtf8(target.id), true);
+  const auto profile = key(fs::weakly_canonical(local));
+  const auto metadata = key(local / "notebooks" / PathFromUtf8(target.id));
+  if (key(fs::weakly_canonical(root)) != target_key || Overlap(target_key, profile) ||
+      Overlap(target_key,
+              key(fs::weakly_canonical(PathFromUtf8(config_manager_->GetAppDataPath())))))
+    return VXCORE_ERR_ALREADY_EXISTS;
+  const auto identity = Notebook::HeadlessPathKey(target.id);
+  const auto conflict = [&](const std::string &id, const std::string &path) {
+    if (Notebook::HeadlessPathKey(id) == identity) return true;
+    if (path.find('\0') != std::string::npos) return true;
+    const auto other = PathFromUtf8(path);
+    if (!other.is_absolute()) return true;
+    const auto boundary = key(other);
+    if (Overlap(target_key, boundary) || Overlap(metadata, boundary)) return true;
+    const auto physical = key(fs::weakly_canonical(other));
+    return Overlap(target_key, physical) || Overlap(metadata, physical);
+  };
+  // Discovery may have hidden a phantom, a duplicate or a registration of an
+  // unknown type. None of these grants permission to reuse its root or ID.
+  bool matched = false;
+  for (const auto &entry : session.at("notebooks")) {
+    const auto record = NotebookRecord::FromJson(entry);
+    if (existing && !matched && record.id == target.id && record.type == target.type &&
+        CleanPath(record.root_folder) == CleanPath(target.root_folder)) {
+      if (entry.contains(kJsonKeyReadOnly) && !entry.at(kJsonKeyReadOnly).is_boolean())
+        return VXCORE_ERR_INVALID_STATE;
+      if (!target.read_only && record.read_only) return VXCORE_ERR_READ_ONLY;
+      matched = true;
+      continue;
+    }
+    if (conflict(record.id, record.root_folder)) return VXCORE_ERR_ALREADY_EXISTS;
+    // A restored directory may have a different on-disk ID from its stale
+    // record. Discovery deliberately leaves it unopened; it still owns both
+    // identities until the desktop reconciles the registration.
+    if (entry.contains(kJsonKeyType) && entry.at(kJsonKeyType) == "bundled" &&
+        !notebooks_.count(record.id) && private_io::IsDirectory(PathFromUtf8(record.root_folder))) {
+      const auto admission = ReserveRoot(record.root_folder);
+      if (admission != VXCORE_OK) return admission;
+      const auto config =
+          PathFromUtf8(record.root_folder) / BundledNotebook::kMetadataFolderName / "config.json";
+      if (private_io::IsRegularFile(config)) {
+        nlohmann::json current;
+        if (LoadJsonFile(config, current) == VXCORE_OK && current.is_object() &&
+            current.contains(kJsonKeyId) && current.at(kJsonKeyId).is_string() &&
+            Notebook::HeadlessPathKey(current.at(kJsonKeyId).get<std::string>()) == identity)
+          return VXCORE_ERR_ALREADY_EXISTS;
+      }
+    }
+  }
+  if (existing && !matched) return VXCORE_ERR_INVALID_STATE;
+  for (const auto &item : notebooks_) {
+    if (existing && item.first == target.id) continue;
+    if (conflict(item.first, item.second->GetRootFolder())) return VXCORE_ERR_ALREADY_EXISTS;
+  }
+  return VXCORE_OK;
+}
+
+VxCoreError NotebookManager::CheckOwnerState(const Notebook &book, bool closing) const {
+  if (book.IsSyncApplyInProgress() || book.IsEncryptionRecoveryRequired())
+    return VXCORE_ERR_INVALID_STATE;
+  NotebookRecord record;
+  record.id = book.GetId();
+  record.root_folder = book.GetRootFolder();
+  record.type = book.GetType();
+  record.read_only = book.ReadOnlyFlag();
+  nlohmann::json session;
+  auto error = config_manager_->ReadRegistrationSession(session);
+  if (error != VXCORE_OK) return error;
+  error = CheckOwnerBinding(record, session, true);
+  if (error != VXCORE_OK) return error;
+  const auto root = PathFromUtf8(book.GetRootFolder());
+  if (!private_io::IsDirectory(root) || private_io::Exists(book.OfflineChangePath()))
+    return VXCORE_ERR_INVALID_STATE;
+  if (book.GetType() == NotebookType::Raw) {
+    if (private_io::Exists(root / BundledNotebook::kMetadataFolderName))
+      return VXCORE_ERR_INVALID_STATE;
+  } else {
+    const auto &bundled = static_cast<const BundledNotebook &>(book);
+    if (closing) {
+      const auto &config = book.GetConfig();
+      const auto destination =
+          SyncRouteIdentity(config.sync_backend, config.sync_remote_url, dav_url_normalizer_);
+      error = bundled.CheckOfflineRoute(destination, dav_url_normalizer_);
+      if (error != VXCORE_OK) return error;
+    }
+    error = bundled.CheckOwnerState(closing);
+    if (error != VXCORE_OK) return error;
+
+    // A retained source can have its only move proof at the destination. A
+    // pending peer is deliberately absent from ordinary headless discovery.
+    for (const auto &entry : session.at("notebooks")) {
+      const auto peer = NotebookRecord::FromJson(entry);
+      if (peer.id == record.id || !entry.contains(kJsonKeyType) ||
+          entry.at(kJsonKeyType) != "bundled")
+        continue;
+      error = CheckMoveReceipts(record.id, peer);
+      if (error != VXCORE_OK) return error;
+    }
+  }
+  return closing ? CheckBackups(root) : VXCORE_OK;
+}
+
+VxCoreError NotebookManager::CheckMoveReceipts(const std::string &id,
+                                               const NotebookRecord &peer) const {
+  if (peer.type != NotebookType::Bundled) return VXCORE_OK;
+  const auto transfer =
+      PathFromUtf8(peer.root_folder) / BundledNotebook::kMetadataFolderName / "vx_transfer";
+  if (!private_io::Exists(transfer) || private_io::IsEmpty(transfer)) return VXCORE_OK;
+  if (!private_io::IsRegularFile(transfer.parent_path() / "config.json"))
+    return VXCORE_ERR_INVALID_STATE;
+  BundledNotebook probe(config_manager_->GetLocalDataPath(), peer.root_folder);
+  if (probe.LoadConfig() != VXCORE_OK || probe.GetId() != peer.id) return VXCORE_ERR_INVALID_STATE;
+  NodeTransferPendingMoves moves;
+  if (NodeTransfer::CollectPendingMoves(&probe, moves) != VXCORE_OK)
+    return VXCORE_ERR_INVALID_STATE;
+  for (const auto &token : moves.resume_tokens) {
+    if (token.at("sourceNotebookId") == id || token.at("destinationNotebookId") == id)
+      return VXCORE_ERR_INVALID_STATE;
+  }
+  return VXCORE_OK;
+}
+
+VxCoreError NotebookManager::CheckTransferState(const std::string &id) {
+  const auto *book = GetNotebook(id);
+  if (!book) return VXCORE_ERR_NOT_FOUND;
+  if (book->GetType() != NotebookType::Bundled) return VXCORE_OK;
+  // A retained source need not have its own receipt. Inspect both ends,
+  // including peers with no open metadata store. A prepared transfer's own
+  // staging directory is not a receipt: it has no journal until commit.
+  for (const auto &root : excluded_bundle_roots_) {
+    const auto metadata = PathFromUtf8(root) / BundledNotebook::kMetadataFolderName;
+    // The grant cannot authorize opening this notebook to identify the source.
+    if (BundledNotebook::TransferPending(metadata)) return VXCORE_ERR_INVALID_STATE;
+  }
+  for (const auto &record : config_manager_->GetSessionConfig().notebooks) {
+    const auto error = CheckMoveReceipts(id, record);
+    if (error != VXCORE_OK) return error;
+  }
+  for (const auto &peer : unavailable_bundles_) {
+    const auto error = CheckMoveReceipts(id, peer);
+    if (error != VXCORE_OK) return error;
+  }
+  return VXCORE_OK;
+}
+
+VxCoreError NotebookManager::CheckOwnerClose(const std::string &id) {
+  const auto *book = GetNotebook(id);
+  if (!book) return VXCORE_ERR_NOT_FOUND;
+  try {
+    const auto error = CheckOwnerState(*book, true);
+    return error == VXCORE_OK || error == VXCORE_ERR_BUSY ? error : VXCORE_ERR_INVALID_STATE;
+  } catch (const fs::filesystem_error &) {
+    return VXCORE_ERR_INVALID_STATE;
+  } catch (const nlohmann::json::exception &) {
+    return VXCORE_ERR_INVALID_STATE;
+  } catch (const webdav::Failure &) {
+    return VXCORE_ERR_INVALID_STATE;
+  }
+}
+
+VxCoreError NotebookManager::PrepareOwnerMutation(const std::string &id) {
+  auto *book = GetNotebook(id);
+  if (!book) return VXCORE_ERR_NOT_FOUND;
+  if (book->ReadOnlyFlag()) return VXCORE_ERR_READ_ONLY;
+  if (!book->IsHeadless()) return VXCORE_OK;
+  if (!book->nested_roots_.empty()) return VXCORE_ERR_ALREADY_EXISTS;
+  auto error = CheckOwnerState(*book, false);
+  if (error != VXCORE_OK) return error;
+  if (book->GetType() == NotebookType::Bundled) {
+    error = static_cast<BundledNotebook *>(book)->PrepareOwnerMutation(dav_url_normalizer_);
+    if (error != VXCORE_OK) return error;
+  }
+  // This is a single-command owner, not a new desktop context. Raw discovery
+  // already owns its identity DB and a runtime-only backup ignore policy.
+  book->headless_ = false;
+  return VXCORE_OK;
+}
+
+VxCoreError NotebookManager::RegisterOwnerNotebook(const std::string &path, const std::string &name,
+                                                   NotebookType type, bool create, std::string &id,
+                                                   bool &created) {
+  const bool bundled = type == NotebookType::Bundled;
+  if ((create || !bundled) && name.find_first_not_of(" \t\r\n") == std::string::npos)
+    return VXCORE_ERR_INVALID_PARAM;
+  auto root = PathFromUtf8(path);
+  if (!root.is_absolute() || std::find(root.begin(), root.end(), "..") != root.end())
+    return VXCORE_ERR_INVALID_PARAM;
+  root = root.lexically_normal();
+  if (!root.has_filename()) root = root.parent_path();
+  if (root == root.root_path() || Notebook::IsHeadlessControlPath(root))
+    return VXCORE_ERR_INVALID_PARAM;
+  const auto clean = CleanFsPath(root);
+  auto error = ReserveRoot(clean);
+  if (error != VXCORE_OK) return error;
+  const auto status = private_io::Status(root);
+  if (!status.exists && !create) return VXCORE_ERR_NOT_FOUND;
+  if (status.exists && (!status.directory || (create && !private_io::IsEmpty(root))))
+    return VXCORE_ERR_ALREADY_EXISTS;
+  const auto local = config_manager_->GetLocalDataPath();
+  const auto metadata = root / BundledNotebook::kMetadataFolderName;
+  NotebookConfig config;
+  config.name = name;
+  if (!create && bundled) {
+    if (!private_io::IsRegularFile(metadata / "config.json")) return VXCORE_ERR_NOT_FOUND;
+    BundledNotebook probe(local, clean);
+    error = probe.LoadConfig();
+    if (error != VXCORE_OK) return error;
+    id = probe.GetId();
+    if (!SafeOwnerId(id) || probe.GetConfig().name.empty()) return VXCORE_ERR_INVALID_STATE;
+    if (private_io::Exists(probe.OfflineChangePath())) return VXCORE_ERR_INVALID_STATE;
+    error = probe.CheckOwnerState(true);
+    if (error != VXCORE_OK) return error;
+    error = probe.ValidateIndex();
+    if (error != VXCORE_OK) return error;
+  } else {
+    if (!bundled && private_io::Exists(metadata)) return VXCORE_ERR_ALREADY_EXISTS;
+    id = config.id = GenerateUUID();
+  }
+  NotebookRecord record;
+  record.id = id;
+  record.root_folder = clean;
+  record.type = type;
+  nlohmann::json session;
+  error = config_manager_->ReadRegistrationSession(session);
+  if (error != VXCORE_OK) return error;
+  error = CheckOwnerBinding(record, session, false);
+  if (error != VXCORE_OK) return error;
+
+  // Stage the record, runtime map node and event before atomic publication.
+  session.at("notebooks").push_back(record.ToJson());
+  auto &records = config_manager_->GetSessionConfig().notebooks;
+  records.reserve(records.size() + 1);
+  const nlohmann::json event{{kJsonKeyNotebookId, id}};
+  PendingMetadata pending;
+  const auto parent = PathFromUtf8(local) / "notebooks";
+  private_io::CreateDirectories(parent);
+  error = pending.Claim(parent, id);
+  if (error != VXCORE_OK) return error;
+  if (create && !status.exists) {
+    private_io::CreateDirectories(root.parent_path());
+    if (!private_io::MakeDirectory(root)) return VXCORE_ERR_ALREADY_EXISTS;
+    created = true;
+  }
+  decltype(notebooks_) staged;
+  auto &book = staged[id];
+  if (create && bundled) {
+    error = BundledNotebook::Create(local, clean, &config, book);
+    created = created || private_io::Exists(metadata);
+  } else if (bundled) {
+    error = BundledNotebook::Open(local, clean, book, config_manager_->IsHeadless() ? &id : nullptr,
+                                  &id);
+  } else {
+    error = RawNotebook::Create(local, clean, &config, book);
+  }
+  if (error != VXCORE_OK) return error;
+  if (book->GetId() != id) return VXCORE_ERR_INVALID_STATE;
+  book->headless_ = config_manager_->IsHeadless();
+  book->SetEventManager(event_manager_);
+  book->GetFolderManager()->SetEventManager(event_manager_);
+  error = config_manager_->SaveRegistrationSession(session);
+  if (error != VXCORE_OK) return error;
+  pending.owned = false;
+  records.push_back(std::move(record));
+  notebooks_.merge(staged);
+  if (event_manager_) {
+    try {
+      event_manager_->Emit(events::kNotebookOpened, event);
+    } catch (...) {
+      VXCORE_LOG_ERROR("Notebook registered; open listener failed");
+    }
+  }
   return VXCORE_OK;
 }
 
@@ -1005,7 +1357,11 @@ VxCoreError NotebookManager::LoadHeadlessNotebooks(const char *const *notebook_i
     return VXCORE_OK;
   }
   const auto excluded = [&](const NotebookRecord &record) {
-    if (notebook_ids && !allowed.count(record.id)) return true;
+    if (notebook_ids && !allowed.count(record.id)) {
+      if (record.type == NotebookType::Bundled && !record.id.empty())
+        excluded_bundle_roots_.push_back(record.root_folder);
+      return true;
+    }
     if (!IsSingleName(record.id) || record.id == "." || record.id == ".." ||
         record.id.find_first_of(":\0", 0, 2) != std::string::npos ||
         ids.at(NormalizePathForComparison(record.id)) != 1)
@@ -1069,7 +1425,14 @@ VxCoreError NotebookManager::LoadHeadlessNotebooks(const char *const *notebook_i
     notebooks_.emplace(record.id, std::move(notebook));
     return false;
   };
-  records.erase(std::remove_if(records.begin(), records.end(), unavailable), records.end());
+  records.erase(std::remove_if(records.begin(), records.end(),
+                               [&](const NotebookRecord &record) {
+                                 if (!unavailable(record)) return false;
+                                 if (record.type == NotebookType::Bundled)
+                                   unavailable_bundles_.push_back(record);
+                                 return true;
+                               }),
+                records.end());
   return VXCORE_OK;
 }
 
@@ -1344,40 +1707,12 @@ VxCoreError NotebookManager::OpenNotebook(const std::string &root_folder,
     return VXCORE_ERR_NOT_FOUND;
   }
 
-  // Declared before notebook so SQLite closes before rollback, including on
-  // recovery errors. Never clean up an existing or replaced binding.
-  struct PendingMetadata {
-    fs::path path;
-    FileIdentity identity;
-    bool owned = false;
-    ~PendingMetadata() {
-      if (!owned) return;
-      FileIdentity current;
-      if (GetFileIdentity(path, current) != VXCORE_OK || !identity.SameObject(current)) return;
-      std::error_code ec;
-      fs::remove_all(path, ec);
-      if (ec) VXCORE_LOG_ERROR("Failed to remove unpublished clone metadata");
-    }
-  } pending;
+  // The notebook and its SQLite handles must close before rollback.
+  PendingMetadata pending;
   if (downloaded_id) {
-    // Capture identity under a unique sibling before claiming the notebook ID.
-    // A failed identity lookup must not occupy that ID or delete an unknown tree.
     const auto parent = PathFromUtf8(config_manager_->GetLocalDataPath()) / "notebooks";
-    auto destination = parent / PathFromUtf8(*downloaded_id);
-    bool exists = false;
-    const auto probe = EntryExists(destination, exists);
-    if (probe != VXCORE_OK) return probe;
-    if (exists) return VXCORE_ERR_ALREADY_EXISTS;
-    pending.path = parent / (".clone-" + GenerateUUID());
-    std::error_code ec;
-    fs::create_directories(parent, ec);
-    if (ec || !fs::create_directory(pending.path, ec)) return VXCORE_ERR_IO;
-    if (GetFileIdentity(pending.path, pending.identity) != VXCORE_OK || !pending.identity.directory)
-      return VXCORE_ERR_IO;
-    pending.owned = true;
-    const auto installed = RenameNoReplace(pending.path, destination);
-    if (installed != VXCORE_OK) return installed;
-    pending.path.swap(destination);
+    const auto error = pending.Claim(parent, *downloaded_id);
+    if (error != VXCORE_OK) return error;
   }
 
   std::unique_ptr<Notebook> notebook;
@@ -1426,7 +1761,7 @@ VxCoreError NotebookManager::OpenNotebook(const std::string &root_folder,
 }
 
 VxCoreError NotebookManager::CloseNotebook(const std::string &notebook_id) {
-  if (config_manager_->IsHeadless()) return VXCORE_ERR_READ_ONLY;
+  if (!config_manager_->CanRegister()) return VXCORE_ERR_READ_ONLY;
   VXCORE_LOG_INFO("Closing notebook: id=%s", notebook_id.c_str());
 
   auto it = notebooks_.find(notebook_id);
@@ -1446,6 +1781,23 @@ VxCoreError NotebookManager::CloseNotebook(const std::string &notebook_id) {
       removed_records.emplace_back(index, NotebookRecord{});
     }
   }
+  nlohmann::json session;
+  // Profile-owned desktop registrations also retain fields outside the core
+  // session schema. Legacy unowned contexts and duplicate reconciliation keep
+  // their existing snapshot policy.
+  const bool patch_registration =
+      config_manager_->IsHeadless() || (admission_ && removed_records.size() == 1);
+  if (patch_registration) {
+    if (removed_records.size() != 1) return VXCORE_ERR_INVALID_STATE;
+    const auto error = config_manager_->ReadRegistrationSession(session);
+    if (error != VXCORE_OK) return error;
+    auto &entries = session.at("notebooks");
+    const auto found = std::find_if(entries.begin(), entries.end(), [&](const auto &entry) {
+      return entry.contains(kJsonKeyId) && entry.at(kJsonKeyId) == notebook_id;
+    });
+    if (found == entries.end()) return VXCORE_ERR_INVALID_STATE;
+    entries.erase(found);
+  }
 
   size_t kept_count = 0;
   size_t removed_index = 0;
@@ -1461,7 +1813,8 @@ VxCoreError NotebookManager::CloseNotebook(const std::string &notebook_id) {
   }
   records.erase(records.begin() + kept_count, records.end());
 
-  auto error = config_manager_->SaveSessionConfig();
+  auto error = patch_registration ? config_manager_->SaveRegistrationSession(session)
+                                  : config_manager_->SaveSessionConfig();
   if (error != VXCORE_OK) {
     // Erase retained the original capacity; restoring in index order neither
     // allocates nor changes the relative order of any notebook records.
@@ -1587,34 +1940,26 @@ Notebook *NotebookManager::GetNotebook(const std::string &notebook_id) {
 }
 
 VxCoreError NotebookManager::UpdateNotebookRecord(const Notebook &notebook) {
-  auto &session_config = config_manager_->GetSessionConfig();
-  const std::string id = notebook.GetId();
-  const std::string root_clean = CleanPath(notebook.GetRootFolder());
-
-  // Remove every record that matches by id OR cleaned root, then upsert a single
-  // canonical record. This guarantees exactly one record per (id, root) and heals
-  // a pre-existing duplicate or id/root mismatch on the next write.
-  session_config.notebooks.erase(
-      std::remove_if(session_config.notebooks.begin(), session_config.notebooks.end(),
-                     [&id, &root_clean](const NotebookRecord &r) {
-                       return r.id == id || CleanPath(r.root_folder) == root_clean;
-                     }),
-      session_config.notebooks.end());
-
-  session_config.notebooks.emplace_back();
-  NotebookRecord *record = &session_config.notebooks.back();
-  record->id = notebook.GetId();
-  record->root_folder = notebook.GetRootFolder();
-  record->type = notebook.GetType();
-  // T14: persist the per-device read-only flag alongside the rest of the
-  // record so subsequent session-restore (T15's LoadOpenNotebooks change)
-  // can re-apply it via Notebook::SetReadOnly. Bundled and Raw notebooks
-  // both participate; the runtime flag lives on the base class.
-  record->read_only = notebook.IsReadOnly();
-  record->trusted = notebook.IsTrusted();
-
-  config_manager_->SaveSessionConfig();
-  return VXCORE_OK;
+  auto &records = config_manager_->GetSessionConfig().notebooks;
+  const auto root = CleanPath(notebook.GetRootFolder());
+  // Stage the canonical upsert separately. Neither a serialization failure nor
+  // a failed atomic replacement may change the live registration set.
+  std::vector<NotebookRecord> next;
+  next.reserve(records.size() + 1);
+  for (const auto &record : records) {
+    if (record.id != notebook.GetId() && CleanPath(record.root_folder) != root)
+      next.push_back(record);
+  }
+  auto &record = next.emplace_back();
+  record.id = notebook.GetId();
+  record.root_folder = notebook.GetRootFolder();
+  record.type = notebook.GetType();
+  record.read_only = notebook.ReadOnlyFlag();
+  record.trusted = notebook.IsTrusted();
+  records.swap(next);
+  const auto error = config_manager_->SaveSessionConfig();
+  if (error != VXCORE_OK) records.swap(next);
+  return error;
 }
 
 void NotebookManager::RecordNotebookReadOnly(const std::string &notebook_id, bool read_only) {

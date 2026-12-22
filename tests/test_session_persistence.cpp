@@ -921,6 +921,42 @@ int test_prepare_shutdown_snapshots_before_buffer_close() {
   return 0;
 }
 
+int test_registration_write_failure_rolls_back() {
+  namespace fs = std::filesystem;
+  vxcore_clear_test_directory();
+  const auto root = get_test_path("failed-registration");
+  cleanup_test_dir(root);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  char *value = nullptr;
+  ASSERT_EQ(vxcore_context_get_session_config_path(ctx, &value), VXCORE_OK);
+  const auto session = utf8_to_fs_path(value);
+  vxcore_string_free(value);
+  fs::remove(session);
+  ASSERT_TRUE(fs::create_directory(session));
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Not registered"})",
+                                   VXCORE_NOTEBOOK_BUNDLED, &id),
+            VXCORE_ERR_IO);
+  ASSERT_NULL(id);
+  ASSERT_TRUE(fs::is_regular_file(utf8_to_fs_path(root) / "vx_notebook" / "config.json"));
+  ASSERT_EQ(vxcore_notebook_list(ctx, &value), VXCORE_OK);
+  ASSERT_TRUE(nlohmann::json::parse(value).empty());
+  vxcore_string_free(value);
+  ASSERT_EQ(vxcore_context_get_session_config(ctx, &value), VXCORE_OK);
+  ASSERT_TRUE(nlohmann::json::parse(value)["notebooks"].empty());
+  vxcore_string_free(value);
+  ASSERT_TRUE(fs::remove(session));
+  vxcore_context_destroy(ctx);
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  ASSERT_EQ(vxcore_notebook_list(ctx, &value), VXCORE_OK);
+  ASSERT_TRUE(nlohmann::json::parse(value).empty());
+  vxcore_string_free(value);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
+  return 0;
+}
+
 int main() {
   std::cout << "Running session persistence tests..." << std::endl;
 
@@ -940,6 +976,7 @@ int main() {
   RUN_TEST(test_remove_buffer_not_orphaned);
   RUN_TEST(test_cancel_shutdown_resumes_mutations);
   RUN_TEST(test_prepare_shutdown_snapshots_before_buffer_close);
+  RUN_TEST(test_registration_write_failure_rolls_back);
 
   std::cout << "All session persistence tests passed!" << std::endl;
   return 0;

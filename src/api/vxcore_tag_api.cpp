@@ -284,6 +284,37 @@ VXCORE_API VxCoreError vxcore_tag_delete(VxCoreContextHandle context, const char
   }
 }
 
+VXCORE_API VxCoreError vxcore_tag_edit_checked(VxCoreContextHandle context, const char *notebook_id,
+                                               const char *tag_name, const char *file_path,
+                                               const char *file_id, int add,
+                                               const char *busy_paths_json) {
+  if (!context || !notebook_id || !tag_name || !busy_paths_json) return VXCORE_ERR_NULL_POINTER;
+  if ((file_path == nullptr) != (file_id == nullptr) || (add != 0 && add != 1) ||
+      (file_path && (!*file_path || !*file_id))) {
+    return VXCORE_ERR_INVALID_PARAM;
+  }
+  auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
+  try {
+    auto *notebook = ctx->notebook_manager->GetNotebook(notebook_id);
+    if (!notebook) return VXCORE_ERR_NOT_FOUND;
+    const auto busy = nlohmann::json::parse(busy_paths_json, nullptr, false);
+    if (!busy.is_array()) return VXCORE_ERR_INVALID_PARAM;
+    for (const auto &entry : busy) {
+      if (!entry.is_string()) return VXCORE_ERR_INVALID_PARAM;
+    }
+    return notebook->EditTagAssignments(tag_name, file_path ? file_path : "",
+                                        file_id ? file_id : "", add != 0,
+                                        busy.get<std::vector<std::string>>());
+  } catch (const std::bad_alloc &) {
+    return VXCORE_ERR_OUT_OF_MEMORY;
+  } catch (const nlohmann::json::exception &) {
+    return VXCORE_ERR_JSON_PARSE;
+  } catch (...) {
+    SetTagError(*ctx, "Failed to edit tags");
+    return VXCORE_ERR_UNKNOWN;
+  }
+}
+
 VXCORE_API VxCoreError vxcore_tag_list(VxCoreContextHandle context, const char *notebook_id,
                                        char **out_tags_json) {
   if (!context || !notebook_id || !out_tags_json) {

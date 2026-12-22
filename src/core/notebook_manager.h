@@ -34,6 +34,12 @@ class NotebookManager {
   VxCoreDavUrlNormalizer DavUrlNormalizer() const { return dav_url_normalizer_; }
   VxCoreError PrepareOfflineWrite(const std::string &notebook_id, std::string source,
                                   std::string target);
+  static constexpr size_t kOwnerIdLimit = 128;
+  VxCoreError PrepareOwnerMutation(const std::string &id);
+  VxCoreError RegisterOwnerNotebook(const std::string &root, const std::string &name,
+                                    NotebookType type, bool create, std::string &id, bool &created);
+  VxCoreError CheckOwnerClose(const std::string &id);
+  VxCoreError CheckTransferState(const std::string &id);
 
   VxCoreError CreateNotebook(const std::string &root_folder, NotebookType type,
                              const std::string &config_json, std::string &out_notebook_id);
@@ -145,6 +151,10 @@ class NotebookManager {
                                     bool ensure_attributes = false);
   VxCoreError ReserveRoot(const std::string &root_folder) const;
   VxCoreError LoadHeadlessNotebooks(const char *const *notebook_ids, size_t count);
+  VxCoreError CheckOwnerBinding(const NotebookRecord &target, const nlohmann::json &session,
+                                bool existing) const;
+  VxCoreError CheckOwnerState(const Notebook &notebook, bool closing) const;
+  VxCoreError CheckMoveReceipts(const std::string &id, const NotebookRecord &peer) const;
   Notebook *FindNotebookByRootFolder(const std::string &root_folder);
 
   NotebookRecord *FindNotebookRecord(const std::string &id);
@@ -163,6 +173,10 @@ class NotebookManager {
   // session owns setup tombstones and protected owners, not ordinary notebooks.
   mutable std::shared_ptr<EncryptionSession> encryption_session_;
   std::map<std::string, std::unique_ptr<Notebook>> notebooks_;
+  // Admitted but unavailable destinations may hold the only pending move receipt.
+  std::vector<NotebookRecord> unavailable_bundles_;
+  // For grant-filtered peers, check only the transfer boundary, never journal data.
+  std::vector<std::string> excluded_bundle_roots_;
   mutable std::mutex note_link_extractors_mutex_;
   NoteLinkExtractorMap note_link_extractors_;
 };

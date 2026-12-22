@@ -58,7 +58,11 @@ class RawFolderManager : public FolderManager {
                               std::string &out_metadata_json) override;
   VxCoreError RenameFile(const std::string &file_path, const std::string &new_name) override;
   VxCoreError MoveFile(const std::string &src_file_path,
-                       const std::string &dest_folder_path) override;
+                       const std::string &dest_folder_path) override {
+    return MoveFile(src_file_path, dest_folder_path, false);
+  }
+  VxCoreError MoveFile(const std::string &src_file_path, const std::string &dest_folder_path,
+                       bool managed);
   VxCoreError CopyFile(const std::string &src_file_path, const std::string &dest_folder_path,
                        const std::string &new_name, std::string &out_file_id) override;
   VxCoreError ImportFile(const std::string &folder_path, const std::string &external_file_path,

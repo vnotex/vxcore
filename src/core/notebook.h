@@ -128,6 +128,7 @@ class Notebook {
   const NotebookConfig &GetConfig() const { return config_; }
   virtual VxCoreError UpdateConfig(const NotebookConfig &config) = 0;
   std::string GetLocalDataFolder() const;
+  std::filesystem::path OfflineChangePath() const;
   virtual std::string GetMetadataFolder() const = 0;
 
   // Recycle bin operations (bundled notebooks only)
@@ -200,6 +201,10 @@ class Notebook {
   VxCoreError CreateTags(const std::vector<std::string> &names, const std::string &parent = "");
   virtual VxCoreError CreateTagPath(const std::string &tag_path);
   virtual VxCoreError DeleteTag(const std::string &tag_name);
+  // With no file, add creates a root definition and remove deletes a subtree.
+  VxCoreError EditTagAssignments(const std::string &tag_name, const std::string &file_path,
+                                 const std::string &file_id, bool add,
+                                 const std::vector<std::string> &busy_paths);
   virtual VxCoreError MoveTag(const std::string &tag_name, const std::string &parent_tag);
   // Internal synchronous view, like GetConfig(); typed C results copy what they own.
   virtual const std::vector<TagNode> &GetTags() const;
@@ -231,6 +236,9 @@ class Notebook {
 
   std::string GetAbsolutePath(const std::string &relative_path) const;
 
+  // Comparison key for notebook boundaries, including not-yet-created paths.
+  static std::string HeadlessPathKey(const std::string &path);
+
  protected:
   Notebook(const std::string &local_data_folder, const std::string &root_folder, NotebookType type);
 
@@ -243,6 +251,7 @@ class Notebook {
   // Syncs tags from NotebookConfig to MetadataStore if config is newer
   // Returns VXCORE_OK on success or if no sync needed
   VxCoreError SyncTagsToMetadataStore(bool force = false);
+  VxCoreError OnConfigPublished(bool tags_changed);
   void ResetTagIndex();
 
   std::string GetDbPath() const;
@@ -267,7 +276,6 @@ class Notebook {
   static const char *kConfigFileName;
 
  private:
-  static std::string HeadlessPathKey(const std::string &path);
   static bool IsHeadlessControlPath(const std::filesystem::path &path);
   static bool IsHeadlessAlias(const std::filesystem::path &existing);
   VxCoreError CheckHeadlessPath(const std::string &name,

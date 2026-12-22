@@ -10,13 +10,17 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <fstream>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 #include "bundled_folder_manager.h"
+#include "bundled_notebook.h"
 #include "content_processor/markdown_handler.h"
 #include "db/sqlite_metadata_store.h"
 #include "event_manager.h"
@@ -505,6 +509,17 @@ VxCoreError Notebook::SyncTagsToMetadataStore(bool force) {
   return VXCORE_OK;
 }
 
+VxCoreError Notebook::OnConfigPublished(bool tags_changed) {
+  // Two edits can share a millisecond. A changed definition always needs a sync.
+  const bool failed = tags_changed && SyncTagsToMetadataStore(true) != VXCORE_OK;
+  if (failed) VXCORE_LOG_WARN("Tag cache refresh failed after configuration publication");
+  // Creation precedes event manager registration. Publish notifications even
+  // when the derived index needs recovery: the configuration is authoritative.
+  if (event_manager_)
+    event_manager_->Emit(events::kNotebookConfigChanged, {{kJsonKeyNotebookId, config_.id}});
+  return failed ? VXCORE_ERR_MUTATION_RECOVERY_REQUIRED : VXCORE_OK;
+}
+
 void Notebook::SetLastSyncUtc(int64_t ts_millis) {
   if (!metadata_store_) {
     VXCORE_LOG_WARN(
@@ -706,6 +721,87 @@ TagNode *Notebook::FindTag(const std::string &tag_name) {
   return nullptr;
 }
 
+namespace {
+VxCoreError CheckTagStorage(const std::filesystem::path &path) {
+  FileIdentity identity;
+  if (GetFileIdentity(path, identity, FileAccess::kPrivate) != VXCORE_OK) return VXCORE_ERR_IO;
+  return identity.directory || identity.links != 1 ? VXCORE_ERR_UNSUPPORTED : VXCORE_OK;
+}
+
+// Keep the actual bytes, not a FolderConfig projection: rollback must also
+// preserve unknown fields, attachment spellings and the original line endings.
+VxCoreError ReadTagStorage(const std::filesystem::path &path, std::string &bytes) {
+  if (const auto error = CheckTagStorage(path); error != VXCORE_OK) return error;
+  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  const auto size = input.tellg();
+  if (size < 0) return VXCORE_ERR_IO;
+  bytes.resize(static_cast<size_t>(size));
+  input.seekg(0);
+  if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) return VXCORE_ERR_IO;
+  return VXCORE_OK;
+}
+
+// Compare the parsed values directly: serializing both copies of every tag and
+// metadata object for a single assignment is unnecessary.
+bool SameTagConfig(const NotebookConfig &disk, const NotebookConfig &live) {
+  return disk.id == live.id && disk.name == live.name && disk.description == live.description &&
+         disk.assets_folder == live.assets_folder &&
+         disk.recycle_bin_folder == live.recycle_bin_folder && disk.metadata == live.metadata &&
+         disk.ignored == live.ignored && disk.tags_modified_utc == live.tags_modified_utc &&
+         disk.sync_enabled == live.sync_enabled && disk.sync_backend == live.sync_backend &&
+         disk.sync_remote_url == live.sync_remote_url &&
+         disk.auto_sync_enabled == live.auto_sync_enabled &&
+         disk.sync_ignore_tls_errors == live.sync_ignore_tls_errors &&
+         disk.encryption_initialized == live.encryption_initialized &&
+         std::equal(disk.tags.begin(), disk.tags.end(), live.tags.begin(), live.tags.end(),
+                    [](const TagNode &a, const TagNode &b) {
+                      return a.name == b.name && a.parent == b.parent && a.metadata == b.metadata;
+                    });
+}
+
+struct TagStorageChange {
+  std::filesystem::path path;
+  std::string before, after;
+
+  VxCoreError Check(const std::string &expected) const {
+    std::string current;
+    const auto error = ReadTagStorage(path, current);
+    if (error != VXCORE_OK) return error;
+    return current == expected ? VXCORE_OK : VXCORE_ERR_FILE_CHANGED_OUTSIDE;
+  }
+
+  VxCoreError Publish(bool rollback, const TagStorageChange *definitions = nullptr) const {
+    const auto &bytes = rollback ? before : after;
+    AtomicFileWriter writer(path, FileAccess::kPrivate);
+    auto error = writer.Open();
+    if (error != VXCORE_OK) return error;
+    error = writer.Write(bytes.data(), bytes.size());
+    if (error != VXCORE_OK) return error;
+    error = writer.Commit([&] {
+      if (definitions) {
+        const auto check = definitions->Check(definitions->before);
+        if (check != VXCORE_OK) return check;
+      }
+      return Check(rollback ? after : before);
+    });
+    if (error != VXCORE_OK && !rollback) {
+      // Private publication may fail its directory flush after a successful
+      // rename. The destination's identity, not the error alone, decides that.
+      FileIdentity current;
+      if (GetFileIdentity(path, current, FileAccess::kPrivate) != VXCORE_OK ||
+          current.SameObject(writer.StagedIdentity()))
+        return VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
+    }
+    return error;
+  }
+};
+
+struct TagFolderChange : TagStorageChange {
+  std::string folder, parent_id;
+  std::vector<std::pair<std::string, std::vector<std::string>>> files;
+};
+}  // namespace
+
 VxCoreError Notebook::CreateTag(const std::string &tag_name, const std::string &parent_tag) {
   return CreateTags({tag_name}, parent_tag);
 }
@@ -724,6 +820,8 @@ VxCoreError Notebook::CreateTags(const std::vector<std::string> &names, const st
     }
   }
 
+  if (const auto error = CheckTagStorage(PathFromUtf8(GetConfigPath())); error != VXCORE_OK)
+    return error;
   // Publish only after the config write succeeds; callers may retry the entire selection.
   auto candidate = config_;
   candidate.tags.reserve(candidate.tags.size() + names.size());
@@ -764,77 +862,220 @@ VxCoreError Notebook::CreateTagPath(const std::string &tag_path) {
 }
 
 VxCoreError Notebook::DeleteTag(const std::string &tag_name) {
-  if (CheckWritable() != VXCORE_OK) {
-    return CheckWritable();
+  return EditTagAssignments(tag_name, {}, {}, false, {});
+}
+
+VxCoreError Notebook::EditTagAssignments(const std::string &tag_name, const std::string &file_path,
+                                         const std::string &file_id, bool add,
+                                         const std::vector<std::string> &busy_paths) {
+  if (type_ != NotebookType::Bundled) return VXCORE_ERR_UNSUPPORTED;
+  if (const auto error = CheckWritable(); error != VXCORE_OK) return error;
+  const bool definition = file_path.empty();
+  const bool create = definition && add;
+  const bool cascade = definition && !add;
+  if (tag_name.empty() || definition != file_id.empty()) return VXCORE_ERR_INVALID_PARAM;
+  if (create && FindTag(tag_name)) return VXCORE_ERR_ALREADY_EXISTS;
+  if (!create && (cascade || add) && !FindTag(tag_name)) return VXCORE_ERR_NOT_FOUND;
+  if (!definition) {
+    const auto error = ValidateOfflineFiles(file_path, {});
+    if (error != VXCORE_OK) return error;
   }
 
-  if (tag_name.empty()) {
-    return VXCORE_ERR_INVALID_PARAM;
-  }
-
-  if (!FindTag(tag_name)) {
-    return VXCORE_ERR_NOT_FOUND;
-  }
-
-  std::vector<std::string> tags_to_delete;
-  tags_to_delete.push_back(tag_name);
-
-  std::vector<std::string> to_process = {tag_name};
-  while (!to_process.empty()) {
-    std::string current = to_process.back();
-    to_process.pop_back();
-
-    for (const auto &tag : config_.tags) {
-      if (tag.parent == current) {
-        tags_to_delete.push_back(tag.name);
-        to_process.push_back(tag.name);
+  // Hierarchy is expressed by parent, not by separators in the tag name.
+  std::unordered_set<std::string_view> removed{tag_name};
+  if (cascade) {
+    std::unordered_multimap<std::string_view, std::string_view> children;
+    for (const auto &tag : config_.tags) children.emplace(tag.parent, tag.name);
+    std::vector<std::string_view> pending{tag_name};
+    while (!pending.empty()) {
+      const auto range = children.equal_range(pending.back());
+      pending.pop_back();
+      for (auto it = range.first; it != range.second; ++it) {
+        if (!removed.insert(it->second).second) return VXCORE_ERR_INVALID_STATE;
+        pending.push_back(it->second);
       }
     }
   }
+  std::unordered_set<std::string> busy;
+  for (const auto &path : busy_paths) busy.insert(HeadlessPathKey(path));
 
-  if (folder_manager_) {
-    folder_manager_->IterateAllFiles(
-        [this, &tags_to_delete](const std::string &folder_path, const FileRecord &file) {
-          auto tags = file.tags;
-          bool modified = false;
+  // IterateAllFiles ignores unreadable children and reads cached records. Walk
+  // the authoritative tree instead; a single assignment visits only its ancestors.
+  auto *folders = static_cast<BundledFolderManager *>(folder_manager_.get());
+  const auto target = SplitPath(file_path);
+  std::vector<std::pair<std::string, std::string>> pending;
+  if (!create) pending.emplace_back(".", "");
+  std::unordered_set<std::string> seen;
+  std::vector<TagFolderChange> changes;
+  const auto now = GetCurrentTimestampMillis();
+  while (!pending.empty()) {
+    TagFolderChange change;
+    change.folder = std::move(pending.back().first);
+    change.parent_id = std::move(pending.back().second);
+    pending.pop_back();
+    change.path = PathFromUtf8(folders->TransferGetConfigPath(change.folder));
+    auto error = ReadTagStorage(change.path, change.before);
+    if (error != VXCORE_OK) return error;
+    if (IsHeadlessAlias(change.path)) return VXCORE_ERR_UNSUPPORTED;
+    auto json = nlohmann::json::parse(change.before, nullptr, false);
+    if (!json.is_object() || !json[kJsonKeyFiles].is_array() || !json[kJsonKeyFolders].is_array())
+      return VXCORE_ERR_JSON_PARSE;
+    const auto id = json.value(kJsonKeyId, std::string());
+    if (id.empty() || !seen.insert(id).second) return VXCORE_ERR_INVALID_STATE;
+    for (const auto &child : json[kJsonKeyFolders]) {
+      const auto &name = child.get_ref<const std::string &>();
+      if (name.empty() || name == "." || name == ".." ||
+          name.find_first_of("/\\:\0", 0, 4) != std::string::npos)
+        return VXCORE_ERR_INVALID_STATE;
+      auto path = ConcatenatePaths(change.folder, name);
+      if (cascade || path == target.first || file_path.compare(0, path.size() + 1, path + "/") == 0)
+        pending.emplace_back(std::move(path), id);
+    }
+    // A cold notebook can lack the SQLite ancestors needed by a changed child.
+    if (metadata_store_ && !metadata_store_->GetFolder(id)) {
+      std::unique_ptr<FolderConfig> config;
+      error = folders->PrepareTagFolder(change.folder, change.parent_id, config);
+      if (error != VXCORE_OK) return error;
+    }
+    if (!cascade && change.folder != target.first) continue;
+    for (auto &entry : json[kJsonKeyFiles]) {
+      if (!entry.is_object() || (entry.contains(kJsonKeyTags) && !entry[kJsonKeyTags].is_array()))
+        return VXCORE_ERR_JSON_PARSE;
+      if (!cascade && entry.value(kJsonKeyName, std::string()) != target.second) continue;
+      if (cascade && !entry.contains(kJsonKeyTags)) continue;
+      if (cascade && std::none_of(entry[kJsonKeyTags].begin(), entry[kJsonKeyTags].end(),
+                                  [&](const nlohmann::json &tag) {
+                                    return removed.count(tag.get_ref<const std::string &>());
+                                  }))
+        continue;
+      auto record = FileRecord::FromJson(entry);
+      if (record.id.empty() || record.name.empty() ||
+          record.name.find_first_of("/\\:\0", 0, 4) != std::string::npos)
+        return VXCORE_ERR_INVALID_STATE;
+      if (!cascade && (record.id != file_id || !change.files.empty()))
+        return VXCORE_ERR_FILE_CHANGED_OUTSIDE;
+      if (const auto protection = record.CheckProtectionMetadata(); protection != VXCORE_OK)
+        return protection;
+      auto path = ConcatenatePaths(change.folder, record.name);
+      if (!busy.empty() &&
+          (busy.count(HeadlessPathKey(path)) || busy.count(HeadlessPathKey(record.id))))
+        return VXCORE_ERR_BUSY;
+      if (cascade) {
+        error = ValidateOfflineFiles(path, {});
+        if (error != VXCORE_OK) return error;
+      }
+      auto &tags = record.tags;
+      if (add) {
+        if (std::find(tags.begin(), tags.end(), tag_name) != tags.end())
+          return VXCORE_ERR_ALREADY_EXISTS;
+        tags.push_back(tag_name);
+      } else {
+        const auto end = std::remove_if(tags.begin(), tags.end(),
+                                        [&](const auto &name) { return removed.count(name); });
+        if (end == tags.end()) return VXCORE_ERR_NOT_FOUND;
+        tags.erase(end, tags.end());
+      }
+      entry[kJsonKeyTags] = tags;
+      entry[kJsonKeyModifiedUtc] = now;
+      change.files.emplace_back(std::move(path), std::move(tags));
+    }
+    if (change.files.empty()) continue;
+    json[kJsonKeyModifiedUtc] = now;
+    change.after = json.dump(2);
+    changes.push_back(std::move(change));
+  }
+  if (!definition && changes.empty()) return VXCORE_ERR_NOT_FOUND;
 
-          for (const auto &tag_to_delete : tags_to_delete) {
-            auto tag_it = std::find(tags.begin(), tags.end(), tag_to_delete);
-            if (tag_it != tags.end()) {
-              tags.erase(tag_it);
-              modified = true;
-            }
-          }
-
-          if (modified) {
-            nlohmann::json tags_json = nlohmann::json(tags);
-            std::string tags_str = tags_json.dump();
-            folder_manager_->UpdateFileTags(ConcatenatePaths(folder_path, file.name), tags_str);
-          }
-          return true;
-        });
+  // The desktop snapshot can predate an external edit or a before-hook. Check
+  // all modeled fields, not just the timestamp, and keep unknown fields intact.
+  TagStorageChange definitions;
+  definitions.path = PathFromUtf8(GetConfigPath());
+  if (const auto error = ReadTagStorage(definitions.path, definitions.before); error != VXCORE_OK)
+    return error;
+  auto persisted = nlohmann::json::parse(definitions.before, nullptr, false);
+  if (!persisted.is_object() ||
+      (persisted.contains(kJsonKeyTags) && !persisted[kJsonKeyTags].is_array()))
+    return VXCORE_ERR_JSON_PARSE;
+  auto candidate = NotebookConfig::FromJson(persisted);
+  if (candidate.id != config_.id) return VXCORE_ERR_INVALID_STATE;
+  if (!SameTagConfig(candidate, config_)) return VXCORE_ERR_FILE_CHANGED_OUTSIDE;
+  if (definition) {
+    auto &tags = persisted[kJsonKeyTags];
+    if (create) {
+      candidate.tags.emplace_back(tag_name);
+      tags.push_back(candidate.tags.back().ToJson());
+    } else {
+      candidate.tags.erase(std::remove_if(candidate.tags.begin(), candidate.tags.end(),
+                                          [&](const auto &tag) { return removed.count(tag.name); }),
+                           candidate.tags.end());
+      tags.erase(std::remove_if(tags.begin(), tags.end(),
+                                [&](const nlohmann::json &tag) {
+                                  return removed.count(
+                                      tag.at(kJsonKeyName).get_ref<const std::string &>());
+                                }),
+                 tags.end());
+    }
+    // A rolled-back index transaction must remain stale on the next open, even
+    // when two definition writes fall in the same millisecond.
+    if (candidate.tags_modified_utc == std::numeric_limits<int64_t>::max())
+      return VXCORE_ERR_INVALID_STATE;
+    candidate.tags_modified_utc = std::max(now, candidate.tags_modified_utc + 1);
+    persisted[kJsonKeyTagsModifiedUtc] = candidate.tags_modified_utc;
+    definitions.after = BundledNotebook::SerializeConfig(persisted);
   }
 
-  for (const auto &tag_to_delete : tags_to_delete) {
-    auto tag_it =
-        std::find_if(config_.tags.begin(), config_.tags.end(),
-                     [&tag_to_delete](const TagNode &tag) { return tag.name == tag_to_delete; });
-    if (tag_it != config_.tags.end()) {
-      config_.tags.erase(tag_it);
+  // Publish each affected folder once, definitions last. A single assignment
+  // checks the same definition snapshot at its own replacement boundary.
+  size_t published = 0;
+  auto error = VXCORE_OK;
+  try {
+    for (; published < changes.size(); ++published) {
+      folders->InvalidateFolderCache(changes[published].folder);
+      error = changes[published].Publish(false, published == 0 ? &definitions : nullptr);
+      if (error != VXCORE_OK) break;
+    }
+    if (error == VXCORE_OK && definition) {
+      error = definitions.Publish(false);
+      // A directory flush may fail after the rename. Never restore assignments
+      // when the new definition file might already be visible.
+      if (error == VXCORE_ERR_MUTATION_RECOVERY_REQUIRED) return error;
+    }
+  } catch (const std::bad_alloc &) {
+    error = VXCORE_ERR_OUT_OF_MEMORY;
+  } catch (const std::filesystem::filesystem_error &) {
+    error = VXCORE_ERR_IO;
+  }
+  if (error != VXCORE_OK) {
+    while (published) {
+      auto &change = changes[--published];
+      if (change.Publish(true) != VXCORE_OK) error = VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
+    }
+    return error;
+  }
+
+  // All authoritative writes committed. Index failures must not roll them back
+  // or prevent the remaining folders and observers from being refreshed.
+  if (definition) {
+    config_ = std::move(candidate);
+    error = OnConfigPublished(true);
+  }
+  for (const auto &change : changes) {
+    std::unique_ptr<FolderConfig> refreshed;
+    if (folders->PrepareTagFolder(change.folder, change.parent_id, refreshed, true) != VXCORE_OK)
+      error = VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
+    if (!event_manager_) continue;
+    event_manager_->Emit(events::kFolderConfigChanged,
+                         {{kJsonKeyNotebookId, GetId()}, {"path", change.folder}});
+    for (const auto &[path, tags] : change.files) {
+      if (cascade)
+        event_manager_->Emit(events::kFileTagsReplaced,
+                             {{kJsonKeyNotebookId, GetId()}, {"path", path}, {kJsonKeyTags, tags}});
+      else
+        event_manager_->Emit(add ? events::kFileTagged : events::kFileUntagged,
+                             {{kJsonKeyNotebookId, GetId()}, {"path", path}, {"tag", tag_name}});
     }
   }
-
-  config_.tags_modified_utc = GetCurrentTimestampMillis();
-  auto err = UpdateConfig(config_);
-  if (err != VXCORE_OK) {
-    VXCORE_LOG_ERROR(
-        "Failed to update notebook config after deleting tag: notebook_id=%s, tag_name=%s, "
-        "error=%d",
-        config_.id.c_str(), tag_name.c_str(), err);
-    return err;
-  }
-
-  return VXCORE_OK;
+  return error;
 }
 
 VxCoreError Notebook::MoveTag(const std::string &tag_name, const std::string &parent_tag) {

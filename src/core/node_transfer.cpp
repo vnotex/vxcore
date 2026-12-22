@@ -11,6 +11,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -42,6 +43,7 @@
 #include "notebook_manager.h"
 #include "utils/file_utils.h"
 #include "utils/logger.h"
+#include "utils/string_utils.h"
 #include "utils/utils.h"
 
 namespace vxcore {
@@ -114,6 +116,7 @@ struct PreparedNodeTransferImpl : PreparedNodeTransfer {
   std::string source_relative_path;
   std::string destination_notebook_id;
   std::string destination_folder_path;
+  std::string destination_folder_id;
   std::string operation;
   bool preserve_identity = false;
   nlohmann::json resume_token;
@@ -134,9 +137,16 @@ struct PreparedNodeTransferImpl : PreparedNodeTransfer {
   bool is_folder = false;
   std::string source_name;
   std::string destination_node_id;
+  std::string destination_root;
+  std::string source_assets_folder;
+  std::string destination_assets_folder;
   std::string staging_dir;
   std::string source_recovery_id;
+  FileIdentity staging_identity;
   std::string source_fingerprint;
+  std::string staged_fingerprint;
+  uint64_t staged_layout = 0;
+  nlohmann::json moved_file;
   std::set<std::string> skipped_content_links;
   std::vector<IndexedFile> files;
   std::vector<IndexedFolder> folders;
@@ -188,17 +198,25 @@ std::string HashString(uint64_t hash) {
   return output;
 }
 
+// A progress callback may run between any two staged files. Never open a
+// pre-existing name for truncation: it may alias another file or the source.
+using ExclusiveFile = std::unique_ptr<FILE, decltype(&std::fclose)>;
+ExclusiveFile CreateExclusive(const fs::path &path) {
+#ifdef _WIN32
+  return ExclusiveFile(_wfopen(path.c_str(), L"wbx"), &std::fclose);
+#else
+  return ExclusiveFile(std::fopen(path.c_str(), "wbx"), &std::fclose);
+#endif
+}
+
 bool WriteDurable(const fs::path &path, const std::string &data) {
   std::error_code ec;
   fs::create_directories(path.parent_path(), ec);
   if (ec) {
     return false;
   }
-#ifdef _WIN32
-  FILE *file = _wfopen(path.c_str(), L"wb");
-#else
-  FILE *file = std::fopen(path.c_str(), "wb");
-#endif
+  auto owner = CreateExclusive(path);
+  FILE *file = owner.get();
   if (!file) {
     return false;
   }
@@ -213,36 +231,31 @@ bool WriteDurable(const fs::path &path, const std::string &data) {
     ok = ::fsync(fileno(file)) == 0;
 #endif
   }
-  std::fclose(file);
-  return ok;
+  return std::fclose(owner.release()) == 0 && ok;
 }
 
 bool ReplaceDurable(const fs::path &path, const std::string &data) {
-  fs::path temporary = path;
-  temporary += PathFromUtf8(".transfer.tmp");
-  if (!WriteDurable(temporary, data)) {
-    return false;
-  }
-#ifdef _WIN32
-  if (!MoveFileExW(temporary.c_str(), path.c_str(),
-                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    std::error_code ec;
-    fs::remove(temporary, ec);
-    return false;
-  }
-#else
   std::error_code ec;
-  fs::rename(temporary, path, ec);
-  if (ec) {
-    fs::remove(temporary, ec);
-    return false;
-  }
-#endif
-  return true;
+  fs::create_directories(path.parent_path(), ec);
+  return !ec && WriteFileAtomic(path, data) == VXCORE_OK;
 }
 
 void RemoveQuietly(const fs::path &path) {
   std::error_code ec;
+#ifdef _WIN32
+  // A junction is not necessarily reported as a symlink. Never recurse into
+  // redirected staging entries during cleanup of a refused transfer.
+  for (fs::recursive_directory_iterator it(path, ec), end; !ec && it != end;) {
+    const auto entry = it->path();
+    const auto state = CheckReparsePoint(PathToUtf8(entry));
+    if (state == ReparseState::kError) return;
+    if (state == ReparseState::kYes) it.disable_recursion_pending();
+    it.increment(ec);
+    if (ec) return;
+    if (state == ReparseState::kYes && !fs::remove(entry, ec)) return;
+  }
+  if (ec) return;
+#endif
   fs::remove_all(path, ec);
   if (ec) {
     VXCORE_LOG_WARN("NodeTransfer: failed to remove %s: %s", PathToUtf8(path).c_str(),
@@ -438,11 +451,13 @@ PublishResult PublishPathNoReplace(const fs::path &from, const fs::path &to) {
 
 bool HasUnsafeComponent(const fs::path &root, const fs::path &path) {
   std::error_code ec;
-  fs::path current = root;
-  fs::path relative = fs::relative(path, root, ec);
-  if (ec || relative.empty()) {
-    return ec || CheckReparsePoint(PathToUtf8(root)) != ReparseState::kNo;
-  }
+  // fs::relative canonicalizes first, which hides an in-notebook link before
+  // we can reject it. Inspect the actual path components used by publication.
+  fs::path current = root.lexically_normal();
+  const auto relative = path.lexically_normal().lexically_relative(current);
+  if (relative.empty() || *relative.begin() == ".." ||
+      CheckReparsePoint(PathToUtf8(current)) != ReparseState::kNo)
+    return true;
   for (const auto &part : relative) {
     current /= part;
     const fs::file_status status = fs::symlink_status(current, ec);
@@ -564,8 +579,42 @@ VxCoreError RevalidateProtectedSources(const PreparedNodeTransferImpl &transfer)
   return VXCORE_OK;
 }
 
+// The enumerated spelling of a directory can differ from the configured
+// spelling, including in an ancestor. Do not fold distinct POSIX siblings.
+class AssetRoots {
+ public:
+  VxCoreError Add(const fs::path &path) {
+    if (!paths_.insert(CleanFsPath(path)).second) return VXCORE_OK;
+    bool exists = false;
+    if (!PathExistsChecked(path, exists)) return VXCORE_ERR_IO;
+    if (!exists) return VXCORE_OK;
+    FileIdentity identity;
+    const auto error = GetFileIdentity(path, identity);
+    if (error != VXCORE_OK) return error;
+    if (!identity.directory) return VXCORE_ERR_INVALID_STATE;
+    ids_.emplace(identity.device, identity.high, identity.low);
+    return VXCORE_OK;
+  }
+
+  VxCoreError Contains(const fs::path &path, bool &found) const {
+    found = false;
+    if (ids_.empty()) return VXCORE_OK;
+    FileIdentity identity;
+    const auto error = GetFileIdentity(path, identity);
+    if (error != VXCORE_OK) return error;
+    found = ids_.count({identity.device, identity.high, identity.low}) != 0;
+    return VXCORE_OK;
+  }
+
+ private:
+  std::set<std::string> paths_;
+  std::set<std::tuple<uint64_t, uint64_t, uint64_t>> ids_;
+};
+
 VxCoreError HashPath(const fs::path &path, const std::string &label, uint64_t &hash,
-                     const std::set<std::string> *excluded = nullptr) {
+                     const std::set<std::string> *excluded = nullptr,
+                     const AssetRoots *assets = nullptr, uint64_t *layout = nullptr,
+                     bool staged = false) {
   if (excluded && excluded->count(CleanFsPath(path))) return VXCORE_OK;
   std::error_code ec;
   const fs::file_status status = fs::symlink_status(path, ec);
@@ -575,8 +624,20 @@ VxCoreError HashPath(const fs::path &path, const std::string &label, uint64_t &h
   if (CheckReparsePoint(PathToUtf8(path)) != ReparseState::kNo) {
     return VXCORE_ERR_INVALID_PARAM;
   }
+  if (assets && fs::is_directory(status)) {
+    bool found = false;
+    const auto error = assets->Contains(path, found);
+    if (error != VXCORE_OK || found) return error;
+  }
+  // Keep this side proof in the prepared handle only. Existing durable
+  // receipts use the original byte fingerprint and must remain resumable.
+  if (layout) {
+    const char kind = fs::is_directory(status) ? 'd' : 'f';
+    *layout = FnvAppend(FnvAppend(*layout, label), &kind, 1);
+  }
   hash = FnvAppend(hash, label);
   if (fs::is_regular_file(status)) {
+    if (staged && fs::hard_link_count(path, ec) != 1) return VXCORE_ERR_INVALID_STATE;
     std::ifstream stream(path, std::ios::binary);
     if (!stream) {
       return VXCORE_ERR_IO;
@@ -606,7 +667,7 @@ VxCoreError HashPath(const fs::path &path, const std::string &label, uint64_t &h
   });
   for (const auto &entry : entries) {
     const std::string child_label = label + "/" + PathToGenericUtf8(entry.filename());
-    const VxCoreError error = HashPath(entry, child_label, hash, excluded);
+    const VxCoreError error = HashPath(entry, child_label, hash, excluded, assets, layout, staged);
     if (error != VXCORE_OK) {
       return error;
     }
@@ -615,9 +676,9 @@ VxCoreError HashPath(const fs::path &path, const std::string &label, uint64_t &h
 }
 
 VxCoreError ObjectFingerprint(const fs::path &path, std::string &out,
-                              const std::set<std::string> *excluded = nullptr) {
+                              const AssetRoots *assets = nullptr) {
   uint64_t hash = 1469598103934665603ULL;
-  const auto error = HashPath(path, "object", hash, excluded);
+  const auto error = HashPath(path, "object", hash, nullptr, assets);
   if (error == VXCORE_OK) out = HashString(hash);
   return error;
 }
@@ -641,7 +702,49 @@ VxCoreError CaptureOwnedObjects(nlohmann::json &journal, const fs::path &content
   return VXCORE_OK;
 }
 
-VxCoreError HashSource(const PreparedNodeTransferImpl &transfer, std::string &out_hash) {
+// Folder moves quarantine the entire tree, but CopyTree leaves these roots to
+// the per-note asset copier. Every entry must belong to a note in that parent.
+// Run with the source fingerprint so commit and resumed removal check it too.
+VxCoreError CheckFolderMoveAssets(const PreparedNodeTransferImpl &transfer,
+                                  const fs::path &content) {
+  std::map<fs::path, std::set<std::string>> owners;
+  for (const auto &file : transfer.files) {
+    owners[PathFromUtf8(file.source_assets_root)].insert(file.source_record.id);
+  }
+  for (const auto &[root, ids] : owners) {
+    const auto relative = root.lexically_relative(content);
+    if (relative.empty() || *relative.begin() == "..") continue;  // Not quarantined wholesale.
+    bool exists = false;
+    if (!PathExistsChecked(root, exists)) return VXCORE_ERR_IO;
+    if (!exists) continue;
+    std::error_code ec;
+    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+      if (!ids.count(PathToUtf8(it->path().filename())) || !it->is_directory(ec)) {
+        return ec ? VXCORE_ERR_IO : VXCORE_ERR_INVALID_STATE;
+      }
+    }
+    if (ec) return VXCORE_ERR_IO;
+  }
+  return VXCORE_OK;
+}
+
+// Never combine a fresh disk fingerprint with stale cached transfer records.
+VxCoreError CheckTransferFolder(BundledFolderManager *manager, const std::string &path,
+                                const FolderConfig &cached, nlohmann::json &document) {
+  const auto error = LoadJsonFile(PathFromUtf8(manager->TransferGetConfigPath(path)), document);
+  if (error != VXCORE_OK) return error;
+  if (!document.is_object()) return VXCORE_ERR_JSON_PARSE;
+  try {
+    if (FolderConfig::FromJson(document).ToJson() != cached.ToJson())
+      return VXCORE_ERR_FILE_CHANGED_OUTSIDE;
+  } catch (const nlohmann::json::exception &) {
+    return VXCORE_ERR_JSON_PARSE;
+  }
+  return VXCORE_OK;
+}
+
+VxCoreError HashSource(const PreparedNodeTransferImpl &transfer, std::string &out_hash,
+                       bool verify_staged_assets = false) {
   Notebook *source = transfer.source_override ? transfer.source_override
       : transfer.notebook_manager->GetNotebook(transfer.source_notebook_id);
   if (!source) {
@@ -684,6 +787,10 @@ VxCoreError HashSource(const PreparedNodeTransferImpl &transfer, std::string &ou
   if (error != VXCORE_OK) {
     return error;
   }
+  if (transfer.is_folder && transfer.operation == "move") {
+    error = CheckFolderMoveAssets(transfer, content);
+    if (error != VXCORE_OK) return error;
+  }
   const auto &skipped = transfer.skipped_content_links;
   error = HashPath(content, "content", hash, skipped.empty() ? nullptr : &skipped);
   if (error != VXCORE_OK) {
@@ -704,12 +811,27 @@ VxCoreError HashSource(const PreparedNodeTransferImpl &transfer, std::string &ou
   std::set<std::string> seen;
   for (const auto &file : transfer.files) {
     const std::string asset_path = ConcatenatePaths(file.source_assets_root, file.source_record.id);
-    if (!seen.insert(asset_path).second || !PathExists(asset_path)) {
-      continue;
+    if (!seen.insert(asset_path).second) continue;
+    bool exists = false;
+    if (!PathExistsChecked(PathFromUtf8(asset_path), exists)) return VXCORE_ERR_IO;
+    if (verify_staged_assets && exists == file.staged_assets_root.empty()) {
+      return VXCORE_ERR_INVALID_STATE;
     }
-    error = HashPath(PathFromUtf8(asset_path), "asset:" + file.relative_path, hash);
-    if (error != VXCORE_OK) {
-      return error;
+    if (!exists) continue;
+    const auto label = "asset:" + file.relative_path;
+    uint64_t staged_hash = hash;
+    uint64_t source_layout = 0, staged_layout = 0;
+    error = HashPath(PathFromUtf8(asset_path), label, hash, nullptr, nullptr,
+                     verify_staged_assets ? &source_layout : nullptr);
+    if (error != VXCORE_OK) return error;
+    if (verify_staged_assets) {
+      if (HasUnsafeComponent(PathFromUtf8(transfer.staging_dir),
+                             PathFromUtf8(file.staged_assets_root)))
+        return VXCORE_ERR_INVALID_STATE;
+      error = HashPath(PathFromUtf8(file.staged_assets_root), label, staged_hash, nullptr, nullptr,
+                       &staged_layout, true);
+      if (error != VXCORE_OK) return error;
+      if (staged_hash != hash || staged_layout != source_layout) return VXCORE_ERR_INVALID_STATE;
     }
   }
   if (!transfer.is_folder && !transfer.files.empty() &&
@@ -808,6 +930,14 @@ uint64_t CountBytes(const fs::path &path) {
   return total;
 }
 
+bool OwnsStaging(const PreparedNodeTransferImpl &transfer) {
+  const auto staging = PathFromUtf8(transfer.staging_dir);
+  FileIdentity current;
+  return !HasUnsafeComponent(PathFromUtf8(transfer.destination_root), staging) &&
+         GetFileIdentity(staging, current) == VXCORE_OK && current.directory &&
+         transfer.staging_identity.SameObject(current);
+}
+
 VxCoreError CopyFileWithProgress(const fs::path &source, const fs::path &destination,
                                  const NodeTransferProgress &progress, uint64_t &completed,
                                  uint64_t total) {
@@ -817,7 +947,7 @@ VxCoreError CopyFileWithProgress(const fs::path &source, const fs::path &destina
     return VXCORE_ERR_IO;
   }
   std::ifstream input(source, std::ios::binary);
-  std::ofstream output(destination, std::ios::binary | std::ios::trunc);
+  auto output = CreateExclusive(destination);
   if (!input || !output) {
     return VXCORE_ERR_IO;
   }
@@ -828,8 +958,8 @@ VxCoreError CopyFileWithProgress(const fs::path &source, const fs::path &destina
     if (count <= 0) {
       continue;
     }
-    output.write(buffer, count);
-    if (!output) {
+    const auto size = static_cast<size_t>(count);
+    if (std::fwrite(buffer, 1, size, output.get()) != size) {
       return VXCORE_ERR_IO;
     }
     completed += static_cast<uint64_t>(count);
@@ -837,17 +967,23 @@ VxCoreError CopyFileWithProgress(const fs::path &source, const fs::path &destina
       return VXCORE_ERR_CANCELLED;
     }
   }
-  return input.eof() ? VXCORE_OK : VXCORE_ERR_IO;
+  return input.eof() && std::fclose(output.release()) == 0 ? VXCORE_OK : VXCORE_ERR_IO;
 }
 
 bool IsExcluded(const fs::path &path, const std::set<std::string> &excluded) {
   return excluded.count(CleanFsPath(path)) > 0;
 }
 
-VxCoreError CopyTree(const fs::path &source, const fs::path &destination,
-                     const std::set<std::string> &excluded, const NodeTransferProgress &progress,
-                     uint64_t &completed, uint64_t total,
-                     const std::set<std::string> *protected_paths = nullptr) {
+VxCoreError CopyTree(const PreparedNodeTransferImpl &transfer, const fs::path &source,
+                     const fs::path &destination, const std::set<std::string> &excluded,
+                     const NodeTransferProgress &progress, uint64_t &completed, uint64_t total,
+                     const std::set<std::string> *protected_paths = nullptr,
+                     const AssetRoots *assets = nullptr) {
+  // A prior copy callback may have redirected a not-yet-visited child or
+  // replaced the staging directory. Check before creating directories/files.
+  if (progress && (!OwnsStaging(transfer) ||
+                   HasUnsafeComponent(PathFromUtf8(transfer.staging_dir), destination)))
+    return VXCORE_ERR_INVALID_STATE;
   if (CheckReparsePoint(PathToUtf8(source)) != ReparseState::kNo) {
     return VXCORE_ERR_INVALID_PARAM;
   }
@@ -870,10 +1006,13 @@ VxCoreError CopyTree(const fs::path &source, const fs::path &destination,
   if (!fs::is_directory(status)) {
     return VXCORE_ERR_INVALID_PARAM;
   }
-  fs::create_directories(destination, ec);
-  if (ec) {
-    return VXCORE_ERR_IO;
+  if (assets) {
+    bool found = false;
+    const auto error = assets->Contains(source, found);
+    if (error != VXCORE_OK || found) return error;
   }
+  if (!fs::create_directories(destination, ec))
+    return ec ? VXCORE_ERR_IO : VXCORE_ERR_INVALID_STATE;
   std::vector<fs::path> entries;
   for (fs::directory_iterator it(source, ec), end; !ec && it != end; it.increment(ec)) {
     entries.push_back(it->path());
@@ -888,9 +1027,8 @@ VxCoreError CopyTree(const fs::path &source, const fs::path &destination,
     if (IsExcluded(entry, excluded)) {
       continue;
     }
-    const VxCoreError error =
-        CopyTree(entry, destination / entry.filename(), excluded, progress, completed, total,
-                 protected_paths);
+    const VxCoreError error = CopyTree(transfer, entry, destination / entry.filename(), excluded,
+                                       progress, completed, total, protected_paths, assets);
     if (error != VXCORE_OK) {
       return error;
     }
@@ -917,20 +1055,17 @@ std::string TransferName(const std::string &name, int suffix, bool is_folder) {
   return name.substr(0, dot) + " (" + std::to_string(suffix) + ")" + name.substr(dot);
 }
 
-VxCoreError SelectDestinationName(BundledFolderManager *manager, const std::string &parent_path,
+VxCoreError SelectDestinationName(Notebook *destination, BundledFolderManager *manager,
+                                  const std::string &parent_path, const FolderConfig &parent,
                                   const std::string &desired, bool is_folder, bool allow_rename,
                                   std::string &out_name) {
   out_name.clear();
-  FolderConfig *parent = nullptr;
-  if (manager->TransferGetFolderConfig(parent_path, &parent) != VXCORE_OK || !parent) {
-    return VXCORE_ERR_NOT_FOUND;
-  }
   const fs::path content_parent = PathFromUtf8(manager->TransferGetContentPath(parent_path));
   std::vector<std::string> occupied;
-  for (const auto &folder : parent->folders) {
+  for (const auto &folder : parent.folders) {
     occupied.push_back(folder);
   }
-  for (const auto &file : parent->files) {
+  for (const auto &file : parent.files) {
     occupied.push_back(file.name);
   }
   std::error_code ec;
@@ -972,6 +1107,32 @@ VxCoreError SelectDestinationName(BundledFolderManager *manager, const std::stri
       return VXCORE_ERR_IO;
     }
     if (!candidate_exists) {
+      // Apply the volume's own alias rules even for names not yet on disk
+      // (e.g. a casefold-enabled directory on Linux). Probe only single
+      // components and refuse the chosen suffix rather than silently retrying.
+      const auto reserve = [&](const fs::path &relative) {
+        if (relative.empty() || relative.has_root_path()) return true;
+        const auto part = *relative.begin();
+        if (part == "." || part == "..") return true;
+        fs::create_directory(probe.path / part, ec);
+        return !ec || ec == std::errc::file_exists;
+      };
+      // Existing components need not use the spelling stored in config.
+      // Find the actual parent first, then probe its possibly absent child.
+      auto child = PathFromUtf8(destination->GetRecycleBinPath()).lexically_normal();
+      while (child.has_relative_path()) {
+        auto ancestor = child.parent_path();
+        if (fs::exists(ancestor, ec) && fs::equivalent(ancestor, content_parent, ec)) {
+          if (!reserve(child.filename())) return VXCORE_ERR_IO;
+          break;
+        }
+        if (ec) return VXCORE_ERR_IO;
+        child = std::move(ancestor);
+      }
+      if (!reserve(PathFromUtf8(destination->GetConfig().assets_folder).lexically_normal()) ||
+          !PathExistsChecked(probe.path / PathFromUtf8(candidate), candidate_exists))
+        return VXCORE_ERR_IO;
+      if (candidate_exists) return VXCORE_ERR_INVALID_STATE;
       out_name = candidate;
       return VXCORE_OK;
     }
@@ -1010,6 +1171,11 @@ VxCoreError CollectFolder(BundledFolderManager *manager, Notebook *source,
   VxCoreError error = manager->TransferGetFolderConfig(absolute_relative_path, &config);
   if (error != VXCORE_OK || !config) {
     return error;
+  }
+  if (transfer.preserve_identity && !transfer.preserve_timestamps) {
+    nlohmann::json disk;
+    error = CheckTransferFolder(manager, absolute_relative_path, *config, disk);
+    if (error != VXCORE_OK) return error;
   }
   IndexedFolder folder;
   folder.relative_path = inside_relative_path;
@@ -1129,14 +1295,32 @@ void ApplyIdentities(PreparedNodeTransferImpl &transfer,
                                                     : transfer.files.front().destination_record.id;
 }
 
-VxCoreError WriteStagedMetadata(const PreparedNodeTransferImpl &transfer) {
+VxCoreError WriteStagedMetadata(const PreparedNodeTransferImpl &transfer,
+                                bool rename_root = false) {
   const fs::path metadata_root = PathFromUtf8(transfer.staging_dir) / kMetadataName;
   for (const auto &folder : transfer.folders) {
     fs::path path = metadata_root;
     if (!folder.relative_path.empty() && folder.relative_path != ".") {
       path /= PathFromUtf8(folder.relative_path);
     }
-    if (!WriteDurable(path / "vx.json", folder.destination_config.ToJson().dump(2))) {
+    if (!rename_root) {
+      // Folders are collected parent first. Only this pass may create the tree.
+      std::error_code ec;
+      if (!fs::create_directory(path, ec)) return ec ? VXCORE_ERR_IO : VXCORE_ERR_INVALID_STATE;
+    }
+    nlohmann::json document;
+    if (transfer.preserve_identity && transfer.preserve_timestamps) {
+      auto *source = transfer.notebook_manager->GetNotebook(transfer.source_notebook_id);
+      auto *manager = static_cast<BundledFolderManager *>(source->GetFolderManager());
+      const auto relative = ManifestMemberPath(transfer.source_relative_path, folder.relative_path);
+      const auto error = CheckTransferFolder(manager, relative, folder.source_config, document);
+      if (error != VXCORE_OK) return error;
+      document[kJsonKeyName] = folder.destination_config.name;
+    } else {
+      document = folder.destination_config.ToJson();
+    }
+    if (rename_root) return WriteFileAtomic(path / "vx.json", document.dump(2));
+    if (!WriteDurable(path / "vx.json", document.dump(2))) {
       return VXCORE_ERR_IO;
     }
   }
@@ -1344,16 +1528,17 @@ VxCoreError FingerprintDestination(Notebook *notebook, BundledFolderManager *man
   uint64_t hash = 1469598103934665603ULL;
   // CopyTree stages owned assets separately. Do not hash those bytes once as
   // published content and again as assets when the target is a folder.
-  std::set<std::string> excluded;
+  AssetRoots excluded;
   if (is_folder) {
     for (const auto &file : files) {
       const auto destination_file = ManifestMemberPath(path, file.relative_path);
       const auto parent = PathFromUtf8(notebook->GetAbsolutePath(SplitPath(destination_file).first));
-      excluded.insert(CleanFsPath(parent / PathFromUtf8(notebook->GetConfig().assets_folder)));
+      const auto error = excluded.Add(parent / PathFromUtf8(notebook->GetConfig().assets_folder));
+      if (error != VXCORE_OK) return error;
     }
   }
   VxCoreError error = HashPath(PathFromUtf8(notebook->GetAbsolutePath(path)), "content", hash,
-                               is_folder ? &excluded : nullptr);
+                               nullptr, is_folder ? &excluded : nullptr);
   if (error != VXCORE_OK) {
     return error;
   }
@@ -1402,16 +1587,21 @@ VxCoreError FingerprintDestination(Notebook *notebook, BundledFolderManager *man
 }
 
 VxCoreError FingerprintStagedDestination(const PreparedNodeTransferImpl &transfer,
-                                         const std::string &destination_name,
-                                         std::string &out_hash) {
+                                         const std::string &destination_name, std::string &out_hash,
+                                         uint64_t *layout = nullptr) {
   uint64_t hash = 1469598103934665603ULL;
   const fs::path staging = PathFromUtf8(transfer.staging_dir);
-  VxCoreError error = HashPath(staging / kContentName, "content", hash);
+  if (layout) *layout = 1469598103934665603ULL;
+  const auto append = [&](const fs::path &path, const std::string &label) {
+    if (HasUnsafeComponent(staging, path)) return VXCORE_ERR_INVALID_STATE;
+    return HashPath(path, label, hash, nullptr, nullptr, layout, true);
+  };
+  VxCoreError error = append(staging / kContentName, "content");
   if (error != VXCORE_OK) {
     return error;
   }
   if (transfer.is_folder) {
-    error = HashPath(staging / kMetadataName, "metadata", hash);
+    error = append(staging / kMetadataName, "metadata");
   } else {
     FileRecord record = transfer.files.front().destination_record;
     record.name = destination_name;
@@ -1425,13 +1615,13 @@ VxCoreError FingerprintStagedDestination(const PreparedNodeTransferImpl &transfe
     if (file.staged_assets_root.empty()) {
       continue;
     }
-    error = HashPath(PathFromUtf8(file.staged_assets_root), "asset:" + file.relative_path, hash);
+    error = append(PathFromUtf8(file.staged_assets_root), "asset:" + file.relative_path);
     if (error != VXCORE_OK) {
       return error;
     }
   }
   if (!transfer.is_folder && !transfer.files.empty() && transfer.files.front().has_backup) {
-    error = HashPath(staging / kAssetsName / std::to_string(transfer.files.size()), "backup", hash);
+    error = append(staging / kAssetsName / std::to_string(transfer.files.size()), "backup");
     if (error != VXCORE_OK) return error;
   }
   out_hash = HashString(hash);
@@ -1757,12 +1947,14 @@ VxCoreError ValidateRemovedSource(Notebook *notebook, const nlohmann::json &jour
 VxCoreError ValidateOwnedObjects(const fs::path &entry, const nlohmann::json &journal,
                                  bool destination) {
   try {
-    std::set<std::string> excluded;
+    AssetRoots excluded;
     if (destination) {
       for (const auto &asset : journal.at("assets")) {
-        if (!asset.value("backup", false))
-          excluded.insert(
-              CleanFsPath(PathFromUtf8(asset.at("target").get<std::string>()).parent_path()));
+        if (!asset.value("backup", false)) {
+          const auto error =
+              excluded.Add(PathFromUtf8(asset.at("target").get<std::string>()).parent_path());
+          if (error != VXCORE_OK) return error;
+        }
       }
     }
     const auto check = [&](const fs::path &private_path, const fs::path &live_path,
@@ -1977,13 +2169,9 @@ SourceRemovalOutcome RemoveSource(PreparedNodeTransferImpl &transfer, std::strin
   }
 
   const auto split = SplitPath(transfer.source_relative_path);
-  FolderConfig *parent = nullptr;
-  error = manager->TransferGetFolderConfig(split.first, &parent);
-  if (error != VXCORE_OK || !parent) {
-    return recovery_required(error == VXCORE_OK ? VXCORE_ERR_INVALID_STATE : error,
-                             "Source parent is unavailable");
-  }
-  const FolderConfig original_parent = *parent;
+  FolderConfig original_parent;
+  error = manager->ReadFolderConfigDirect(split.first, original_parent);
+  if (error != VXCORE_OK) return recovery_required(error, "Source parent is unavailable");
   const fs::path source_parent_config_path =
       PathFromUtf8(manager->TransferGetConfigPath(split.first));
   std::string source_parent_bytes;
@@ -2050,25 +2238,23 @@ SourceRemovalOutcome RemoveSource(PreparedNodeTransferImpl &transfer, std::strin
       }
     }
   }
-  FolderConfig updated = original_parent;
-  if (transfer.is_folder) {
-    auto it = std::find(updated.folders.begin(), updated.folders.end(), split.second);
-    if (it == updated.folders.end())
-      return recovery_required(VXCORE_ERR_INVALID_STATE, "Source is no longer indexed");
-    updated.folders.erase(it);
-  } else {
-    auto it = std::find_if(updated.files.begin(), updated.files.end(), [&](const FileRecord &file) {
-      return file.id == transfer.files.front().source_record.id;
-    });
-    if (it == updated.files.end())
-      return recovery_required(VXCORE_ERR_INVALID_STATE, "Source is no longer indexed");
-    updated.files.erase(it);
-  }
-  updated.modified_utc = GetCurrentTimestampMillis();
+  auto updated = nlohmann::json::parse(source_parent_bytes, nullptr, false);
+  if (!updated.is_object() || FolderConfig::FromJson(updated).ToJson() != original_parent.ToJson())
+    return recovery_required(VXCORE_ERR_INVALID_STATE, "Source parent changed");
+  auto &entries = updated[transfer.is_folder ? kJsonKeyFolders : kJsonKeyFiles];
+  const auto it = std::find_if(entries.begin(), entries.end(), [&](const auto &entry) {
+    return transfer.is_folder ? entry == split.second
+                              : entry.at(kJsonKeyId) == transfer.files.front().source_record.id;
+  });
+  if (it == entries.end())
+    return recovery_required(VXCORE_ERR_INVALID_STATE, "Source is no longer indexed");
+  entries.erase(it);
+  updated[kJsonKeyModifiedUtc] = GetCurrentTimestampMillis();
+  const auto committed_source_bytes = updated.dump(2);
   if (transfer.preserve_identity) {
     journal["identityPolicy"] = kPreserveIdentity;
     journal["resumeToken"] = transfer.resume_token;
-    journal["committedSourceParentConfigBytes"] = updated.ToJson().dump(2);
+    journal["committedSourceParentConfigBytes"] = committed_source_bytes;
     error = CaptureOwnedObjects(journal, content_source, metadata_source, "source");
     if (error != VXCORE_OK)
       return recovery_required(error, "Source object proof could not be captured");
@@ -2137,7 +2323,7 @@ SourceRemovalOutcome RemoveSource(PreparedNodeTransferImpl &transfer, std::strin
     return prove_restored(VXCORE_ERR_IO);
   }
 
-  if (!ReplaceDurable(source_parent_config_path, updated.ToJson().dump(2))) {
+  if (!ReplaceDurable(source_parent_config_path, committed_source_bytes)) {
     restore_paths();
     return prove_restored(VXCORE_ERR_IO);
   }
@@ -2383,6 +2569,54 @@ char *NodeTransferCommitResult::ReleaseRecovery() noexcept {
   return result;
 }
 
+VxCoreError NodeTransfer::MoveManagedFileData(Notebook *notebook, const std::string &source_path,
+                                              const std::string &destination_folder,
+                                              const std::string &file_id) {
+  if (!IsSafeRelativePath(source_path, false) || !IsSafeRelativePath(destination_folder, true) ||
+      !IsSafeRelativePath(file_id, false) || file_id != SplitPath(file_id).second ||
+      HasEncryptedSuffix(source_path)) {
+    return VXCORE_ERR_INVALID_PARAM;
+  }
+  const auto path = ConcatenatePaths(destination_folder, SplitPath(source_path).second);
+  const auto source = PathFromUtf8(notebook->GetAbsolutePath(source_path));
+  const auto target = PathFromUtf8(notebook->GetAbsolutePath(path));
+  std::string source_root, target_root;
+  auto error = ResolveAssetsRoot(notebook, source_path, source_root);
+  if (error == VXCORE_OK) error = ResolveAssetsRoot(notebook, path, target_root);
+  if (error != VXCORE_OK) return error;
+  const auto assets = PathFromUtf8(source_root) / PathFromUtf8(file_id);
+  const auto new_assets = PathFromUtf8(target_root) / PathFromUtf8(file_id);
+  for (const auto *entry : {&source, &target, &assets, &new_assets}) {
+    if (ValidateContainedPath(notebook, *entry) != VXCORE_OK) return VXCORE_ERR_INVALID_PARAM;
+  }
+  bool exists = false;
+  for (const auto &entry : {target, new_assets, PathFromUtf8(PathToUtf8(source) + ".vswp"),
+                            PathFromUtf8(PathToUtf8(target) + ".vswp")}) {
+    if (!PathExistsChecked(entry, exists)) return VXCORE_ERR_IO;
+    if (exists) return VXCORE_ERR_ALREADY_EXISTS;
+  }
+  FileIdentity identity;
+  if (GetFileIdentity(source, identity) != VXCORE_OK || identity.directory || identity.links != 1)
+    return VXCORE_ERR_INVALID_PARAM;
+  if (!PathExistsChecked(assets, exists)) return VXCORE_ERR_IO;
+  if (!exists) return RenameNoReplace(source, target);
+  if (GetFileIdentity(assets, identity) != VXCORE_OK || !identity.directory)
+    return VXCORE_ERR_INVALID_PARAM;
+
+  std::error_code ec;
+  const bool created = fs::create_directories(new_assets.parent_path(), ec);
+  if (ec) return VXCORE_ERR_IO;
+  error = RenameNoReplace(source, target);
+  if (error == VXCORE_OK) {
+    error = RenameNoReplace(assets, new_assets);
+    if (error == VXCORE_OK) return VXCORE_OK;
+    if (RenameNoReplace(target, source) != VXCORE_OK) error = VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
+  }
+  if (created && !fs::remove(new_assets.parent_path(), ec))
+    return VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
+  return error;
+}
+
 VxCoreError NodeTransfer::Prepare(
     NotebookManager *notebook_manager, const std::string &source_notebook_id,
     const std::string &source_relative_path, const std::string &destination_notebook_id,
@@ -2434,6 +2668,13 @@ VxCoreError NodeTransfer::Prepare(
   if (clean_source.empty() || clean_source == "." || clean_destination.empty()) {
     return VXCORE_ERR_INVALID_PARAM;
   }
+  if (HasUnsafeComponent(PathFromUtf8(destination->GetRootFolder()),
+                         PathFromUtf8(destination->GetMetadataFolder()) / kTransferDirName) ||
+      (operation == "move" &&
+       HasUnsafeComponent(PathFromUtf8(source->GetRootFolder()),
+                          PathFromUtf8(source->GetMetadataFolder()) / kTransferDirName))) {
+    return VXCORE_ERR_INVALID_PARAM;
+  }
   FolderConfig *destination_parent = nullptr;
   VxCoreError error =
       destination_manager->TransferGetFolderConfig(clean_destination, &destination_parent);
@@ -2450,7 +2691,12 @@ VxCoreError NodeTransfer::Prepare(
   transfer->source_relative_path = clean_source;
   transfer->destination_notebook_id = destination_notebook_id;
   transfer->destination_folder_path = clean_destination;
+  transfer->destination_folder_id = destination_parent->id;
   transfer->operation = operation;
+  if (operation == "move") {
+    transfer->source_assets_folder = source->GetConfig().assets_folder;
+    transfer->destination_assets_folder = destination->GetConfig().assets_folder;
+  }
   transfer->preserve_identity = operation == "move";
   transfer->preserve_timestamps = timestamp_policy == "preserve";
   transfer->create_missing_tags = options.value("createMissingTags", true);
@@ -2490,13 +2736,32 @@ VxCoreError NodeTransfer::Prepare(
   transfer->test_fail_move_cleanup =
       ConfigManager::IsTestMode() && configured_test_fault == "moveCleanup";
   transfer->source_name = SplitPath(clean_source).second;
+  transfer->destination_root = destination->GetRootFolder();
   transfer->staging_dir = ConcatenatePaths(
       ConcatenatePaths(destination->GetMetadataFolder(), kTransferDirName), GenerateUUID());
 
+  if (transfer->preserve_identity) {
+    const auto parent_path = SplitPath(clean_source).first;
+    FolderConfig *parent = nullptr;
+    error = source_manager->TransferGetFolderConfig(parent_path, &parent);
+    if (error != VXCORE_OK) return error;
+    nlohmann::json disk;
+    error = CheckTransferFolder(source_manager, parent_path, *parent, disk);
+    if (error != VXCORE_OK) return error;
+    for (auto &entry : disk[kJsonKeyFiles]) {
+      if (entry.is_object() && entry.value(kJsonKeyName, std::string()) == transfer->source_name) {
+        transfer->moved_file = std::move(entry);
+        break;
+      }
+    }
+  }
   const FileRecord *source_file = nullptr;
   error = source_manager->GetFileInfo(clean_source, &source_file);
   std::unordered_map<std::string, std::string> ids;
   if (error == VXCORE_OK && source_file) {
+    if (transfer->preserve_identity &&
+        (transfer->moved_file.empty() || transfer->moved_file.at(kJsonKeyId) != source_file->id))
+      return VXCORE_ERR_FILE_CHANGED_OUTSIDE;
     transfer->is_folder = false;
     if (!IsRegularFile(source->GetAbsolutePath(clean_source))) {
       return VXCORE_ERR_NODE_NOT_EXISTS;
@@ -2613,11 +2878,16 @@ VxCoreError NodeTransfer::Prepare(
   }
 
   const fs::path staging = PathFromUtf8(transfer->staging_dir);
+  if (HasUnsafeComponent(PathFromUtf8(transfer->destination_root), staging))
+    return VXCORE_ERR_INVALID_PARAM;
   const fs::path staged_content = staging / kContentName;
-  auto excluded = transfer->skipped_content_links;
+  AssetRoots excluded;
   std::set<std::string> protected_paths;
   for (const auto &file : transfer->files) {
-    excluded.insert(CleanPath(file.source_assets_root));
+    if (transfer->is_folder) {
+      error = excluded.Add(PathFromUtf8(file.source_assets_root));
+      if (error != VXCORE_OK) return error;
+    }
     if (file.protection) {
       protected_paths.insert(CleanFsPath(file.protection->path));
       protected_paths.insert(CleanPath(PathToUtf8(file.protection->path) + ".vswp"));
@@ -2634,11 +2904,53 @@ VxCoreError NodeTransfer::Prepare(
     }
   }
   uint64_t completed = 0;
-  error = CopyTree(PathFromUtf8(source->GetAbsolutePath(clean_source)), staged_content, excluded,
-                   progress, completed, total, &protected_paths);
+  std::error_code staging_error;
+  if (!fs::create_directories(staging, staging_error) ||
+      GetFileIdentity(staging, transfer->staging_identity) != VXCORE_OK ||
+      !transfer->staging_identity.directory)
+    return VXCORE_ERR_IO;
+  error = CopyTree(*transfer, PathFromUtf8(source->GetAbsolutePath(clean_source)), staged_content,
+                   transfer->skipped_content_links, progress, completed, total, &protected_paths,
+                   &excluded);
   if (error != VXCORE_OK) {
-    RemoveQuietly(staging);
+    Discard(std::move(transfer));
     return error;
+  }
+  for (size_t i = 0; i < transfer->files.size(); ++i) {
+    auto &file = transfer->files[i];
+    const std::string source_assets =
+        ConcatenatePaths(file.source_assets_root, file.source_record.id);
+    if (PathExists(source_assets)) {
+      file.staged_assets_root = PathToUtf8(staging / kAssetsName / std::to_string(i));
+      if (HasUnsafeComponent(PathFromUtf8(transfer->destination_root),
+                             PathFromUtf8(file.staged_assets_root))) {
+        Discard(std::move(transfer));
+        return VXCORE_ERR_INVALID_STATE;
+      }
+      error = CopyTree(*transfer, PathFromUtf8(source_assets),
+                       PathFromUtf8(file.staged_assets_root), {}, progress, completed, total);
+      if (error != VXCORE_OK) {
+        Discard(std::move(transfer));
+        return error;
+      }
+    }
+  }
+
+  if (!OwnsStaging(*transfer)) return VXCORE_ERR_INVALID_STATE;
+  // Copy callbacks can run while a later sibling is staged. Compare the
+  // complete raw tree before adding metadata, creating asset ancestors or
+  // rewriting any note. The separate asset copies are checked by HashSource.
+  uint64_t source_hash = 1469598103934665603ULL, staged_hash = source_hash;
+  uint64_t source_layout = 0, staged_layout = 0;
+  const auto &skipped = transfer->skipped_content_links;
+  error = HashPath(PathFromUtf8(source->GetAbsolutePath(clean_source)), "content", source_hash,
+                   skipped.empty() ? nullptr : &skipped, &excluded, &source_layout);
+  if (error == VXCORE_OK)
+    error =
+        HashPath(staged_content, "content", staged_hash, nullptr, nullptr, &staged_layout, true);
+  if (error != VXCORE_OK || source_hash != staged_hash || source_layout != staged_layout) {
+    RemoveQuietly(staging);
+    return error == VXCORE_OK ? VXCORE_ERR_INVALID_STATE : error;
   }
   if (transfer->is_folder) {
     error = WriteStagedMetadata(*transfer);
@@ -2649,15 +2961,26 @@ VxCoreError NodeTransfer::Prepare(
   }
   for (size_t i = 0; i < transfer->files.size(); ++i) {
     auto &file = transfer->files[i];
-    const std::string source_assets =
-        ConcatenatePaths(file.source_assets_root, file.source_record.id);
-    if (PathExists(source_assets)) {
-      file.staged_assets_root = PathToUtf8(staging / kAssetsName / std::to_string(i));
-      error = CopyTree(PathFromUtf8(source_assets), PathFromUtf8(file.staged_assets_root), {},
-                       progress, completed, total);
-      if (error != VXCORE_OK) {
-        RemoveQuietly(staging);
-        return error;
+    if (!file.staged_assets_root.empty()) {
+      // Publication creates the asset root separately, but its ancestors
+      // participate in the content proof and must already exist in staging.
+      if (transfer->is_folder) {
+        const auto root = PathFromUtf8(destination->GetConfig().assets_folder);
+        const auto ancestors = (PathFromUtf8(file.relative_path).parent_path() / root)
+                                   .lexically_normal()
+                                   .parent_path();
+        if (!ancestors.empty() && *ancestors.begin() != ".." && !ancestors.has_root_path()) {
+          std::error_code ec;
+          const auto path = staged_content / ancestors;
+          if (!HasUnsafeComponent(staged_content, path))
+            fs::create_directories(path, ec);
+          else
+            ec = std::make_error_code(std::errc::invalid_argument);
+          if (ec) {
+            RemoveQuietly(staging);
+            return VXCORE_ERR_IO;
+          }
+        }
       }
     }
     if (file.source_record.CheckProtectionMetadata() != VXCORE_OK) {
@@ -2667,6 +2990,10 @@ VxCoreError NodeTransfer::Prepare(
       const auto backup_target = transfer->is_folder
           ? PathFromUtf8(PathToUtf8(target_path) + ".vswp")
           : staging / kAssetsName / std::to_string(transfer->files.size() + i);
+      if (HasUnsafeComponent(staging, backup_target)) {
+        Discard(std::move(transfer));
+        return VXCORE_ERR_INVALID_STATE;
+      }
       ContentProcessor processor;
       const auto old_assets = ConcatenatePaths(source->GetConfig().assets_folder, file.source_record.id);
       const auto new_assets = ConcatenatePaths(destination->GetConfig().assets_folder, file.destination_record.id);
@@ -2704,7 +3031,13 @@ VxCoreError NodeTransfer::Prepare(
     ContentProcessor processor;
     if (IFileTypeHandler *handler = processor.GetHandler(Extension(file.source_record.name))) {
       std::string content;
-      if (ReadFile(staged_file, content) != VXCORE_OK) {
+      // Text-mode streams on Windows translate newlines and treat Ctrl-Z as EOF.
+      // Rewriting an asset path must leave all other bytes untouched.
+      std::error_code size_error;
+      const auto size = fs::file_size(staged_file, size_error);
+      if (size_error || size > content.max_size() ||
+          ReadFileHead(staged_file, static_cast<size_t>(size), content) != VXCORE_OK ||
+          content.size() != size) {
         RemoveQuietly(staging);
         return VXCORE_ERR_IO;
       }
@@ -2713,7 +3046,7 @@ VxCoreError NodeTransfer::Prepare(
       const std::string new_assets =
           ConcatenatePaths(destination->GetConfig().assets_folder, file.destination_record.id);
       const std::string rewritten = handler->RewriteAssetLinks(content, old_assets, new_assets);
-      if (rewritten != content && WriteFile(staged_file, rewritten) != VXCORE_OK) {
+      if (rewritten != content && WriteFileAtomic(staged_file, rewritten) != VXCORE_OK) {
         RemoveQuietly(staging);
         return VXCORE_ERR_IO;
       }
@@ -2725,15 +3058,22 @@ VxCoreError NodeTransfer::Prepare(
     return error;
   }
   std::string verified;
-  error = HashSource(*transfer, verified);
+  error = HashSource(*transfer, verified, true);
   if (error != VXCORE_OK || verified != transfer->source_fingerprint) {
     RemoveQuietly(staging);
     return error == VXCORE_OK ? VXCORE_ERR_INVALID_STATE : error;
   }
-  if (progress && !progress("verify", total, total)) {
+  error = FingerprintStagedDestination(*transfer, transfer->source_name,
+                                       transfer->staged_fingerprint, &transfer->staged_layout);
+  if (error != VXCORE_OK) {
     RemoveQuietly(staging);
+    return error;
+  }
+  if (progress && !progress("verify", total, total)) {
+    Discard(std::move(transfer));
     return VXCORE_ERR_CANCELLED;
   }
+  if (!OwnsStaging(*transfer)) return VXCORE_ERR_INVALID_STATE;
   if (!WriteDurable(staging / kManifestName, ToManifest(*transfer).dump(2))) {
     RemoveQuietly(staging);
     return VXCORE_ERR_IO;
@@ -2767,6 +3107,13 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
     Discard(std::move(prepared));
     return VXCORE_ERR_NOT_FOUND;
   }
+  if (destination->GetRootFolder() != transfer->destination_root || !OwnsStaging(*transfer) ||
+      (transfer->operation == "move" &&
+       HasUnsafeComponent(PathFromUtf8(source->GetRootFolder()),
+                          PathFromUtf8(source->GetMetadataFolder()) / kTransferDirName))) {
+    Discard(std::move(prepared));
+    return VXCORE_ERR_INVALID_STATE;
+  }
   if (transfer->protected_keys) {
     const auto error = RevalidateProtectedSources(*transfer);
     if (error != VXCORE_OK) {
@@ -2788,16 +3135,55 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
     Discard(std::move(prepared));
     return VXCORE_ERR_UNSUPPORTED;
   }
-  FolderConfig *parent = nullptr;
-  VxCoreError error = manager->TransferGetFolderConfig(transfer->destination_folder_path, &parent);
-  if (error != VXCORE_OK || !parent) {
+  // The caller may have run reentrant hooks. Even a matching cached folder or
+  // SQLite path does not prove the on-disk parent still has the selected UUID.
+  FolderConfig original_parent;
+  VxCoreError error =
+      manager->ReadFolderConfigDirect(transfer->destination_folder_path, original_parent);
+  if (error != VXCORE_OK || original_parent.id != transfer->destination_folder_id) {
     Discard(std::move(prepared));
-    return error;
+    return error == VXCORE_OK ? VXCORE_ERR_INVALID_STATE : error;
   }
   std::string current_source_fingerprint;
+  if (transfer->preserve_identity) {
+    // The staged links and excluded roots use the configuration from prepare.
+    // A hook can change either the live notebook or its on-disk configuration.
+    const auto unchanged = [](Notebook *book, const std::string &expected) {
+      nlohmann::json config;
+      if (book->GetConfig().assets_folder != expected ||
+          LoadJsonFile(PathFromUtf8(book->GetMetadataFolder()) / "config.json", config) !=
+              VXCORE_OK) {
+        return false;
+      }
+      try {
+        const auto disk = NotebookConfig::FromJson(config);
+        return disk.id == book->GetId() && disk.assets_folder == expected &&
+               disk.recycle_bin_folder == book->GetConfig().recycle_bin_folder;
+      } catch (const nlohmann::json::exception &) {
+        return false;
+      }
+    };
+    if (!unchanged(source, transfer->source_assets_folder) ||
+        !unchanged(destination, transfer->destination_assets_folder)) {
+      Discard(std::move(prepared));
+      return VXCORE_ERR_INVALID_STATE;
+    }
+  }
   error = HashSource(*transfer, current_source_fingerprint);
   if (error != VXCORE_OK || current_source_fingerprint != transfer->source_fingerprint) {
     out_error = "Source changed after the transfer snapshot";
+    Discard(std::move(prepared));
+    return error == VXCORE_OK ? VXCORE_ERR_INVALID_STATE : error;
+  }
+  // Before-transfer hooks run without the gates. Verify the original staged
+  // body, metadata, backups and assets before applying a collision suffix.
+  std::string destination_fingerprint;
+  const auto &prepared_name = transfer->is_folder ? transfer->folders.front().source_config.name
+                                                  : transfer->files.front().source_record.name;
+  uint64_t layout;
+  error = FingerprintStagedDestination(*transfer, prepared_name, destination_fingerprint, &layout);
+  if (error != VXCORE_OK || destination_fingerprint != transfer->staged_fingerprint ||
+      layout != transfer->staged_layout) {
     Discard(std::move(prepared));
     return error == VXCORE_OK ? VXCORE_ERR_INVALID_STATE : error;
   }
@@ -2815,11 +3201,12 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
       return error;
     }
   }
-  const FolderConfig original_parent = *parent;
+  // Use that same disk snapshot for collision checks and publication.
   std::string name;
   // Only cross-notebook transfers may choose a suffixed name. Local copies require an exact name.
-  error = SelectDestinationName(manager, transfer->destination_folder_path, transfer->source_name,
-                                transfer->is_folder, source != destination, name);
+  error = SelectDestinationName(destination, manager, transfer->destination_folder_path,
+                                original_parent, transfer->source_name, transfer->is_folder,
+                                source != destination, name);
   if (error != VXCORE_OK) {
     Discard(std::move(prepared));
     return error;
@@ -2829,6 +3216,33 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
   const fs::path content_target = PathFromUtf8(destination->GetAbsolutePath(destination_path));
   const fs::path metadata_target =
       PathFromUtf8(manager->TransferGetConfigPath(destination_path)).parent_path();
+  // Collision resolution may select a name that was never seen by the
+  // caller. Never publish into (or over an ancestor of) a reserved tree.
+  const auto recycle = destination->GetRecycleBinPath();
+  const auto overlaps_recycle = [&](const fs::path &path) {
+    if (recycle.empty()) return false;
+    // The suffix may not exist yet. Canonicalization alone cannot recover
+    // its on-disk casing on a case-insensitive filesystem.
+    auto a = ToLowerString(Notebook::HeadlessPathKey(CleanFsPath(path)));
+    auto b = ToLowerString(Notebook::HeadlessPathKey(CleanPath(recycle)));
+    if (a.size() > b.size()) std::swap(a, b);
+    if (b.compare(0, a.size(), a) == 0 && (a.size() == b.size() || b[a.size()] == '/')) return true;
+    const auto content = PathToUtf8(path);
+    return IsPathWithin(recycle, content, true) || IsPathWithin(content, recycle, true);
+  };
+  const auto asset_parts = SplitPathComponents(CleanPath(destination->GetConfig().assets_folder));
+  const auto asset_key = asset_parts.empty()
+                             ? std::string()
+                             : ToLowerString(Notebook::HeadlessPathKey(asset_parts.front()));
+  const auto reserved = [&](const std::string &part) {
+    const auto key = ToLowerString(Notebook::HeadlessPathKey(part));
+    return key == "vx_notebook" || key == "vx_assets" || key == asset_key;
+  };
+  const auto parts = SplitPathComponents(destination_path);
+  if (std::any_of(parts.begin(), parts.end(), reserved) || overlaps_recycle(content_target)) {
+    Discard(std::move(prepared));
+    return VXCORE_ERR_INVALID_STATE;
+  }
   error = ValidateContainedPath(destination, content_target);
   if (error == VXCORE_OK) {
     error = ValidateContainedPath(destination, metadata_target);
@@ -2837,19 +3251,17 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
     Discard(std::move(prepared));
     return error;
   }
-  if (transfer->is_folder) {
-    transfer->folders.front().destination_config.name = name;
-    error = WriteStagedMetadata(*transfer);
+  if (name != prepared_name) {
+    if (transfer->is_folder) {
+      transfer->folders.front().destination_config.name = name;
+      error = WriteStagedMetadata(*transfer, true);
+    }
+    if (error == VXCORE_OK)
+      error = FingerprintStagedDestination(*transfer, name, destination_fingerprint);
     if (error != VXCORE_OK) {
       Discard(std::move(prepared));
       return error;
     }
-  }
-  std::string destination_fingerprint;
-  error = FingerprintStagedDestination(*transfer, name, destination_fingerprint);
-  if (error != VXCORE_OK) {
-    Discard(std::move(prepared));
-    return error;
   }
 
   NotebookConfig updated_notebook_config = destination->GetConfig();
@@ -2893,27 +3305,52 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
       Discard(std::move(prepared));
       return error;
     }
-    if (!file.staged_assets_root.empty()) {
+    if (transfer->is_folder) {
+      // With different root names, ordinary content can occupy the future
+      // assets root. Publication would hide it from the destination proof.
+      const auto relative = PathFromUtf8(assets_root).lexically_relative(content_target);
+      if (!relative.empty() && *relative.begin() != "..") {
+        bool occupied = false;
+        if (!PathExistsChecked(staging / kContentName / relative, occupied) || occupied) {
+          Discard(std::move(prepared));
+          return occupied ? VXCORE_ERR_ALREADY_EXISTS : VXCORE_ERR_IO;
+        }
+      }
+    }
     const fs::path target = PathFromUtf8(ConcatenatePaths(assets_root, file.destination_record.id));
-    std::error_code ec;
-    if (fs::exists(target, ec) || ec) {
+    bool occupied = false;
+    if (!PathExistsChecked(target, occupied)) {
       Discard(std::move(prepared));
-      return ec ? VXCORE_ERR_IO : VXCORE_ERR_ALREADY_EXISTS;
+      return VXCORE_ERR_IO;
     }
-    asset_targets.push_back({{"staged", file.staged_assets_root},
-                             {"target", PathToUtf8(target)},
-                             {"relativePath", file.relative_path},
-                             {"filePath", file_path},
-                             {"id", file.destination_record.id},
-                             {"slot", std::to_string(i)}});
+    if (occupied) {
+      Discard(std::move(prepared));
+      return VXCORE_ERR_ALREADY_EXISTS;
     }
-    if (!transfer->is_folder && file.has_backup) {
-      const auto slot = std::to_string(transfer->files.size() + i);
+    if (!file.staged_assets_root.empty()) {
+      if (overlaps_recycle(target)) {
+        Discard(std::move(prepared));
+        return VXCORE_ERR_INVALID_STATE;
+      }
+      asset_targets.push_back({{"staged", file.staged_assets_root},
+                               {"target", PathToUtf8(target)},
+                               {"relativePath", file.relative_path},
+                               {"filePath", file_path},
+                               {"id", file.destination_record.id},
+                               {"slot", std::to_string(i)}});
+    }
+    if (!transfer->is_folder) {
       const auto backup = PathFromUtf8(destination->GetAbsolutePath(file_path) + ".vswp");
-      if (PathExists(PathToUtf8(backup))) {
+      if (!PathExistsChecked(backup, occupied)) {
+        Discard(std::move(prepared));
+        return VXCORE_ERR_IO;
+      }
+      if (occupied) {
         Discard(std::move(prepared));
         return VXCORE_ERR_ALREADY_EXISTS;
       }
+      if (!file.has_backup) continue;
+      const auto slot = std::to_string(transfer->files.size() + i);
       asset_targets.push_back({{"staged", PathToUtf8(staging / kAssetsName / slot)},
           {"target", PathToUtf8(backup)}, {"relativePath", file.relative_path},
           {"filePath", file_path}, {"id", file.destination_record.id}, {"slot", slot},
@@ -2933,16 +3370,35 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
     Discard(std::move(prepared));
     return VXCORE_ERR_IO;
   }
-  FolderConfig updated_parent = original_parent;
-  if (transfer->is_folder) {
-    updated_parent.folders.push_back(name);
-  } else {
-    FileRecord record = transfer->files.front().destination_record;
-    record.name = name;
-    updated_parent.files.push_back(record);
+  auto updated_parent = nlohmann::json::parse(old_parent_bytes, nullptr, false);
+  if (!updated_parent.is_object() ||
+      FolderConfig::FromJson(updated_parent).ToJson() != original_parent.ToJson()) {
+    Discard(std::move(prepared));
+    return VXCORE_ERR_FILE_CHANGED_OUTSIDE;
   }
-  updated_parent.modified_utc = GetCurrentTimestampMillis();
-  const std::string committed_parent_bytes = updated_parent.ToJson().dump(2);
+  if (transfer->is_folder) {
+    updated_parent[kJsonKeyFolders].push_back(name);
+  } else {
+    auto record = transfer->preserve_identity && transfer->preserve_timestamps
+                      ? std::move(transfer->moved_file)
+                      : transfer->files.front().destination_record.ToJson();
+    record[kJsonKeyName] = name;
+    updated_parent[kJsonKeyFiles].push_back(std::move(record));
+  }
+  updated_parent[kJsonKeyModifiedUtc] = GetCurrentTimestampMillis();
+  const std::string committed_parent_bytes = updated_parent.dump(2);
+  std::string committed_notebook_bytes;
+  if (!created_tags.empty()) {
+    auto persisted = nlohmann::json::parse(old_notebook_bytes, nullptr, false);
+    if (!persisted.is_object() ||
+        NotebookConfig::FromJson(persisted).ToJson() != destination->GetConfig().ToJson()) {
+      Discard(std::move(prepared));
+      return VXCORE_ERR_FILE_CHANGED_OUTSIDE;
+    }
+    for (const auto &tag : created_tags) persisted[kJsonKeyTags].push_back(tag.ToJson());
+    persisted[kJsonKeyTagsModifiedUtc] = updated_notebook_config.tags_modified_utc;
+    committed_notebook_bytes = persisted.dump(2);
+  }
   nlohmann::json journal = {
       {"kind", kKindDestination},
       {"phase", kPhaseInit},
@@ -2954,7 +3410,8 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
       {"parentConfigBytes", old_parent_bytes},
       {"committedParentConfigBytes", committed_parent_bytes},
       {"notebookConfigBytes", old_notebook_bytes},
-      {"committedNotebookConfigBytes", updated_notebook_config.ToJson().dump(2)},
+      {"committedNotebookConfigBytes",
+       created_tags.empty() ? old_notebook_bytes : committed_notebook_bytes},
       {"createdTags", nlohmann::json::array()},
       {"destinationFingerprint", destination_fingerprint},
       {"assets", asset_targets},
@@ -3095,8 +3552,7 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
     }
     return rollback_error;
   };
-  if (!created_tags.empty() &&
-      !ReplaceDurable(notebook_config_path, updated_notebook_config.ToJson().dump(2))) {
+  if (!created_tags.empty() && !ReplaceDurable(notebook_config_path, committed_notebook_bytes)) {
     const VxCoreError rollback_error = rollback();
     return rollback_error == VXCORE_OK ? VXCORE_ERR_IO : rollback_error;
   }
@@ -3130,8 +3586,9 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
   metadata_published = transfer->is_folder;
   for (const auto &asset : asset_targets) {
     const fs::path target = PathFromUtf8(asset["target"].get<std::string>());
-    if (PublishPathNoReplace(PathFromUtf8(asset["staged"].get<std::string>()), target) !=
-        PublishResult::Published) {
+    const auto staged = PathFromUtf8(asset["staged"].get<std::string>());
+    if (HasUnsafeComponent(staging, staged) ||
+        PublishPathNoReplace(staged, target) != PublishResult::Published) {
       const VxCoreError rollback_error = rollback();
       return rollback_error == VXCORE_OK ? VXCORE_ERR_IO : rollback_error;
     }
@@ -3141,7 +3598,7 @@ VxCoreError NodeTransfer::Commit(NotebookManager *notebook_manager,
     const VxCoreError rollback_error = rollback();
     return rollback_error == VXCORE_OK ? VXCORE_ERR_IO : rollback_error;
   }
-  error = InsertDestinationStore(destination, *transfer, name, created_tags, parent->id);
+  error = InsertDestinationStore(destination, *transfer, name, created_tags, original_parent.id);
   if (error != VXCORE_OK) {
     const VxCoreError rollback_error = rollback();
     return rollback_error == VXCORE_OK ? error : rollback_error;
@@ -3819,7 +4276,7 @@ VxCoreError NodeTransfer::CollectPendingMoves(Notebook *notebook,
 void NodeTransfer::Discard(std::unique_ptr<PreparedNodeTransfer> transfer) {
   if (transfer) {
     const auto *prepared = static_cast<const PreparedNodeTransferImpl *>(transfer.get());
-    RemoveQuietly(PathFromUtf8(prepared->staging_dir));
+    if (OwnsStaging(*prepared)) RemoveQuietly(PathFromUtf8(prepared->staging_dir));
   }
 }
 

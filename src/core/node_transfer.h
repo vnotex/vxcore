@@ -88,6 +88,12 @@ class NodeTransfer {
 
   static void Discard(std::unique_ptr<PreparedNodeTransfer> transfer);
 
+  // Same-book management moves only the requested body and its own UUID assets.
+  // Never interpret ordinary links in the body as permission to move other files.
+  static VxCoreError MoveManagedFileData(Notebook *notebook, const std::string &source_path,
+                                         const std::string &destination_folder,
+                                         const std::string &file_id);
+
   static VxCoreError CopyWithinNotebook(Notebook *notebook, const std::string &source_path,
                                         const std::string &destination_folder,
                                         const std::string &new_name, std::string &out_id,

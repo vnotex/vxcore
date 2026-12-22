@@ -15,6 +15,7 @@
 #include "core/folder_manager.h"
 #include "core/node_transfer.h"
 #include "core/notebook_manager.h"
+#include "core/raw_folder_manager.h"
 #include "utils/file_utils.h"
 #include "utils/logger.h"
 #include "utils/utils.h"
@@ -718,8 +719,8 @@ VXCORE_API VxCoreError vxcore_node_rename(VxCoreContextHandle context, const cha
   }
 }
 
-VXCORE_API VxCoreError vxcore_node_move(VxCoreContextHandle context, const char *notebook_id,
-                                        const char *src_path, const char *dest_parent_path) {
+static VxCoreError MoveNode(VxCoreContextHandle context, const char *notebook_id,
+                            const char *src_path, const char *dest_parent_path, bool managed_file) {
   if (!context || !notebook_id || !src_path || !dest_parent_path) {
     return VXCORE_ERR_INVALID_PARAM;
   }
@@ -745,7 +746,6 @@ VXCORE_API VxCoreError vxcore_node_move(VxCoreContextHandle context, const char 
       return VXCORE_ERR_INVALID_STATE;
     }
 
-    // Detect node type
     // Detect node type without mutating cache/MetadataStore on bundled notebooks.
     vxcore::NodeType node_type;
     VxCoreError err = VXCORE_OK;
@@ -762,7 +762,16 @@ VXCORE_API VxCoreError vxcore_node_move(VxCoreContextHandle context, const char 
 
     // Move based on type
     VxCoreError move_err;
-    if (node_type == vxcore::NodeType::File) {
+    if (managed_file) {
+      if (node_type != vxcore::NodeType::File) return VXCORE_ERR_INVALID_STATE;
+      if (auto *bundled = dynamic_cast<vxcore::BundledFolderManager *>(folder_manager)) {
+        move_err = bundled->MoveFile(src_path, dest_path, true);
+      } else if (auto *raw = dynamic_cast<vxcore::RawFolderManager *>(folder_manager)) {
+        move_err = raw->MoveFile(src_path, dest_path, true);
+      } else {
+        return VXCORE_ERR_UNSUPPORTED;
+      }
+    } else if (node_type == vxcore::NodeType::File) {
       move_err = folder_manager->MoveFile(src_path, dest_path);
     } else {
       move_err = folder_manager->MoveFolder(src_path, dest_path);
@@ -785,6 +794,17 @@ VXCORE_API VxCoreError vxcore_node_move(VxCoreContextHandle context, const char 
     VXCORE_LOG_ERROR("Node API exception: %s", e.what());
     return VXCORE_ERR_UNKNOWN;
   }
+}
+
+VXCORE_API VxCoreError vxcore_node_move(VxCoreContextHandle context, const char *notebook_id,
+                                        const char *src_path, const char *dest_parent_path) {
+  return MoveNode(context, notebook_id, src_path, dest_parent_path, false);
+}
+
+VXCORE_API VxCoreError vxcore_node_move_managed(VxCoreContextHandle context,
+                                                const char *notebook_id, const char *src_path,
+                                                const char *dest_parent_path) {
+  return MoveNode(context, notebook_id, src_path, dest_parent_path, true);
 }
 
 VXCORE_API VxCoreError vxcore_node_copy(VxCoreContextHandle context, const char *notebook_id,

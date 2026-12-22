@@ -54,6 +54,14 @@ struct Local {
     ASSERT_EQ(vxcore_context_finish_headless_startup(context.handle, ids, count), VXCORE_OK);
     return 0;
   }
+
+  int StartOwner(bool registration) {
+    ASSERT_EQ(vxcore_context_begin_startup(&context.handle), VXCORE_OK);
+    ASSERT_EQ(vxcore_context_set_notebook_admission(context.handle, Admission::Reserve, &admission),
+              VXCORE_OK);
+    ASSERT_EQ(vxcore_context_finish_owner_startup(context.handle, registration), VXCORE_OK);
+    return 0;
+  }
 };
 
 struct Fixture {
@@ -995,6 +1003,337 @@ int OfflineSyncLifecycle() {
   ASSERT_FALSE(fs::exists(f.bundled / "vetoed.md"));
   return 0;
 }
+
+int OwnerModes() {
+  Fixture f;
+  ASSERT_EQ(f.Seed(), 0);
+  const auto book = f.book.c_str();
+  const auto target = fs_path_to_utf8(f.base / "new");
+  char *text = nullptr;
+  bool created = false, trashed = false, recovery = false;
+  {
+    Context unsecured;
+    ASSERT_EQ(vxcore_context_begin_startup(&unsecured.handle), VXCORE_OK);
+    ASSERT_EQ(vxcore_context_finish_owner_startup(unsecured.handle, true),
+              VXCORE_ERR_INVALID_STATE);
+  }
+  {
+    Local ordinary;
+    ASSERT_EQ(ordinary.Start(&book, 1), 0);
+    auto ctx = ordinary.context.handle;
+    ASSERT_EQ(vxcore_notebook_prepare_owner_mutation(ctx, book), VXCORE_ERR_INVALID_STATE);
+    ASSERT_EQ(vxcore_notebook_owner_register(ctx, target.c_str(), "New", VXCORE_NOTEBOOK_BUNDLED,
+                                             true, &text, &created),
+              VXCORE_ERR_READ_ONLY);
+    ASSERT_EQ(vxcore_notebook_check_owner_close(ctx, book), VXCORE_ERR_READ_ONLY);
+    ASSERT_EQ(vxcore_notebook_prepare_offline_write(ctx, book, "saved.md", ""), VXCORE_OK);
+    ASSERT_EQ(vxcore_node_trash(ctx, book, "saved.md", &trashed, &recovery), VXCORE_ERR_READ_ONLY);
+  }
+  for (bool registration : {true, false}) {
+    Local command;
+    ASSERT_EQ(command.StartOwner(registration), 0);
+    auto ctx = command.context.handle;
+    ASSERT_EQ(vxcore_buffer_list(ctx, &text), VXCORE_OK);
+    ASSERT_TRUE(Json::parse(Take(text)).empty());
+    ASSERT_EQ(vxcore_workspace_list(ctx, &text), VXCORE_OK);
+    ASSERT_TRUE(Json::parse(Take(text)).empty());
+    ASSERT_EQ(vxcore_notebook_prepare_offline_write(ctx, book, "saved.md", ""),
+              VXCORE_ERR_INVALID_STATE);
+    ASSERT_EQ(vxcore_folder_create(ctx, book, ".", "blocked", &text), VXCORE_ERR_READ_ONLY);
+    if (registration) {
+      ASSERT_EQ(vxcore_notebook_prepare_owner_mutation(ctx, book), VXCORE_ERR_INVALID_STATE);
+      command.admission.deny = command.admission.roots.size() + 1;
+      ASSERT_EQ(vxcore_notebook_owner_register(ctx, target.c_str(), "New", VXCORE_NOTEBOOK_BUNDLED,
+                                               true, &text, &created),
+                VXCORE_ERR_BUSY);
+    } else {
+      ASSERT_EQ(vxcore_notebook_prepare_owner_mutation(ctx, f.plain.c_str()), VXCORE_ERR_READ_ONLY);
+      ASSERT_EQ(vxcore_notebook_close(ctx, book), VXCORE_ERR_READ_ONLY);
+    }
+  }
+  ASSERT_FALSE(created || trashed || recovery || path_exists(target));
+  ASSERT_EQ(Read(f.bundled / "saved.md"), std::string("saved needle"));
+  return f.Unchanged();
+}
+
+int OwnerRegistration() {
+  Fixture f;
+  ASSERT_EQ(f.Seed(), 0);
+  const auto target = fs_path_to_utf8(f.base / "owner");
+  const auto missing = fs_path_to_utf8(f.base / "missing");
+  const auto raw = fs_path_to_utf8(f.base / "existing");
+  fs::create_directory(utf8_to_fs_path(raw));
+  write_file(fs_path_to_utf8(f.base / "existing" / "raw.md"), "raw content");
+  auto original = Json::parse(f.session_bytes);
+  original["notebooks"][0]["future"] = Json::array({1, "unchanged"});
+  original["notebooks"].push_back(
+      {{"id", "phantom"}, {"type", "bundled"}, {"rootFolder", missing}, {"future", true}});
+  write_file(fs_path_to_utf8(f.session), original.dump());
+  std::string id, plain;
+  char *text = nullptr;
+  bool created = false;
+  {
+    Local owner;
+    ASSERT_EQ(owner.StartOwner(true), 0);
+    auto ctx = owner.context.handle;
+    for (const auto &path : {missing, raw, fs_path_to_utf8(f.bundled / "nested")}) {
+      ASSERT_EQ(vxcore_notebook_owner_register(ctx, path.c_str(), "New", VXCORE_NOTEBOOK_BUNDLED,
+                                               true, &text, &created),
+                VXCORE_ERR_ALREADY_EXISTS);
+      ASSERT_NULL(text);
+      ASSERT_FALSE(created);
+    }
+    ASSERT_FALSE(path_exists(missing));
+    ASSERT_FALSE(fs::exists(f.bundled / "nested"));
+    ASSERT_EQ(vxcore_notebook_owner_register(ctx, target.c_str(), "New", VXCORE_NOTEBOOK_BUNDLED,
+                                             true, &text, &created),
+              VXCORE_OK);
+    id = Take(text);
+    ASSERT_TRUE(created);
+    ASSERT_EQ(vxcore_notebook_owner_register(ctx, raw.c_str(), "existing", VXCORE_NOTEBOOK_RAW,
+                                             false, &text, &created),
+              VXCORE_OK);
+    plain = Take(text);
+    ASSERT_FALSE(created);
+    bool trusted = true;
+    ASSERT_EQ(vxcore_notebook_is_trusted(ctx, id.c_str(), &trusted), VXCORE_OK);
+    ASSERT_FALSE(trusted);
+    ASSERT_EQ(vxcore_prepare_shutdown(ctx), VXCORE_OK);
+  }
+  const auto saved = Json::parse(Read(f.session));
+  auto expected = original;
+  for (const auto &key : {id, plain}) {
+    const auto &record = saved.at("notebooks").at(expected["notebooks"].size());
+    ASSERT_TRUE(record["id"] == key && record["trusted"] == false);
+    expected["notebooks"].push_back(record);
+  }
+  ASSERT_TRUE(saved == expected);
+  {
+    Local owner;
+    ASSERT_EQ(owner.StartOwner(true), 0);
+    auto ctx = owner.context.handle;
+    ASSERT_EQ(vxcore_notebook_list(ctx, &text), VXCORE_OK);
+    ASSERT_EQ(Json::parse(Take(text)).size(), 4u);
+    const auto backup = f.base / "existing" / "raw.md.vswp";
+    write_file(fs_path_to_utf8(backup), "unsaved");
+    ASSERT_EQ(vxcore_notebook_check_owner_close(ctx, plain.c_str()), VXCORE_ERR_BUSY);
+    ASSERT_EQ(vxcore_notebook_close(ctx, plain.c_str()), VXCORE_ERR_BUSY);
+    ASSERT_EQ(Read(backup), std::string("unsaved"));
+    ASSERT_TRUE(fs::remove(backup));
+    for (const auto &key : {id, plain}) {
+      ASSERT_EQ(vxcore_notebook_check_owner_close(ctx, key.c_str()), VXCORE_OK);
+      ASSERT_EQ(vxcore_notebook_close(ctx, key.c_str()), VXCORE_OK);
+      ASSERT_FALSE(fs::exists(f.local / "notebooks" / key));
+    }
+  }
+  ASSERT_TRUE(Json::parse(Read(f.session)) == original);
+  ASSERT_EQ(Read(f.base / "existing" / "raw.md"), std::string("raw content"));
+  const auto metadata = f.base / "owner" / "vx_notebook" / "config.json";
+  ASSERT_TRUE(Json::parse(Read(metadata))["id"] == id);
+  original["notebooks"].back()["id"] = id;
+  write_file(fs_path_to_utf8(f.session), original.dump());
+  {
+    Local owner;
+    ASSERT_EQ(owner.StartOwner(true), 0);
+    auto ctx = owner.context.handle;
+    ASSERT_EQ(vxcore_notebook_owner_register(ctx, target.c_str(), "", VXCORE_NOTEBOOK_BUNDLED,
+                                             false, &text, &created),
+              VXCORE_ERR_ALREADY_EXISTS);
+    ASSERT_EQ(vxcore_notebook_owner_register(ctx, target.c_str(), "owner", VXCORE_NOTEBOOK_RAW,
+                                             false, &text, &created),
+              VXCORE_ERR_ALREADY_EXISTS);
+    ASSERT_FALSE(fs::exists(f.local / "notebooks" / id));
+  }
+  ASSERT_TRUE(Json::parse(Read(f.session)) == original);
+  ASSERT_FALSE(fs::exists(f.local / "activity.db"));
+  return 0;
+}
+
+int OwnerMutationRestart() {
+  Fixture f;
+  ASSERT_EQ(f.Seed(true, true), 0);
+  const auto id = f.book.c_str();
+  char *text = nullptr;
+  std::string child;
+  {
+    Local offline;
+    ASSERT_EQ(offline.Start(), 0);
+    auto ctx = offline.context.handle;
+    ASSERT_EQ(vxcore_notebook_prepare_offline_write(ctx, id, "", "one/two/child.md"), VXCORE_OK);
+    ASSERT_EQ(vxcore_file_create(ctx, id, "one/two", "child.md", &text), VXCORE_OK);
+    child = Take(text);
+  }
+  {
+    Local owner;
+    ASSERT_EQ(owner.StartOwner(false), 0);
+    auto ctx = owner.context.handle;
+    ASSERT_EQ(vxcore_notebook_prepare_owner_mutation(ctx, id), VXCORE_OK);
+    ASSERT_EQ(vxcore_folder_create(ctx, f.plain.c_str(), ".", "blocked", &text),
+              VXCORE_ERR_READ_ONLY);
+    ASSERT_EQ(vxcore_node_get_path_by_id(ctx, id, child.c_str(), &text), VXCORE_OK);
+    ASSERT_EQ(Take(text), std::string("one/two/child.md"));
+    ASSERT_EQ(vxcore_node_rename(ctx, id, "one", "renamed"), VXCORE_OK);
+    ASSERT_EQ(vxcore_node_move_managed(ctx, id, "saved.md", "renamed/two"), VXCORE_OK);
+  }
+  ASSERT_EQ(Read(f.session), f.session_bytes);
+  ASSERT_FALSE(fs::exists(f.local / "activity.db"));
+  {
+    Context desktop;
+    ASSERT_EQ(vxcore_context_create(nullptr, &desktop.handle), VXCORE_OK);
+    ASSERT_EQ(vxcore_node_get_path_by_id(desktop.handle, id, child.c_str(), &text), VXCORE_OK);
+    ASSERT_EQ(Take(text), std::string("renamed/two/child.md"));
+    ASSERT_EQ(vxcore_node_get_path_by_id(desktop.handle, id, f.bundled_file.c_str(), &text),
+              VXCORE_OK);
+    ASSERT_EQ(Take(text), std::string("renamed/two/saved.md"));
+  }
+  {
+    Local owner;
+    ASSERT_EQ(owner.StartOwner(false), 0);
+    auto ctx = owner.context.handle;
+    bool trashed = false, recovery = false;
+    ASSERT_EQ(vxcore_notebook_prepare_owner_mutation(ctx, f.plain.c_str()), VXCORE_OK);
+    ASSERT_EQ(vxcore_node_trash(ctx, f.plain.c_str(), "saved.md", &trashed, &recovery),
+              VXCORE_ERR_UNSUPPORTED);
+    ASSERT_FALSE(trashed || recovery);
+    ASSERT_EQ(Read(f.raw / "saved.md"), std::string("saved needle"));
+    ASSERT_EQ(vxcore_notebook_prepare_owner_mutation(ctx, id), VXCORE_OK);
+    ASSERT_EQ(vxcore_node_trash(ctx, id, "renamed/two/saved.md", &trashed, &recovery), VXCORE_OK);
+    ASSERT_TRUE(trashed && !recovery);
+    ASSERT_FALSE(fs::exists(f.bundled / "renamed" / "two" / "saved.md"));
+    ASSERT_EQ(vxcore_notebook_get_recycle_bin_path(ctx, id, &text), VXCORE_OK);
+    bool payload = false;
+    for (const auto &entry : fs::recursive_directory_iterator(utf8_to_fs_path(Take(text)))) {
+      if (entry.is_regular_file() && Read(entry.path()) == "saved needle") payload = true;
+    }
+    ASSERT_TRUE(payload);
+  }
+  Context restart;
+  ASSERT_EQ(vxcore_context_create(nullptr, &restart.handle), VXCORE_OK);
+  ASSERT_NE(vxcore_node_get_path_by_id(restart.handle, id, f.bundled_file.c_str(), &text),
+            VXCORE_OK);
+  return 0;
+}
+
+int OwnerPendingSync() {
+  Fixture f;
+  ASSERT_EQ(f.Seed(), 0);
+  auto config = Json::parse(f.config_bytes);
+  config["syncEnabled"] = true;
+  config["syncBackend"] = "git";
+  config["syncRemoteUrl"] = "file:///unused";
+  write_file(fs_path_to_utf8(f.config), config.dump());
+  const auto id = f.book.c_str();
+  char *text = nullptr;
+  {
+    Local owner;
+    ASSERT_EQ(owner.StartOwner(false), 0);
+    auto ctx = owner.context.handle;
+    ASSERT_EQ(vxcore_notebook_prepare_owner_mutation(ctx, id), VXCORE_OK);
+    ASSERT_EQ(vxcore_notebook_get_pending_offline_sync(ctx, id, &text), VXCORE_OK);
+    ASSERT_NOT_NULL(text);
+    const auto generation = Take(text);
+    ASSERT_EQ(vxcore_notebook_ack_offline_sync(ctx, id, generation.c_str()), VXCORE_ERR_READ_ONLY);
+    ASSERT_EQ(vxcore_folder_create(ctx, id, ".", "created", &text), VXCORE_OK);
+    vxcore_string_free(text);
+  }
+  fs::path marker;
+  for (const auto &entry : fs::directory_iterator(f.local / "offline")) {
+    if (entry.path().extension() == ".json") marker = entry.path();
+  }
+  ASSERT_FALSE(marker.empty());
+  write_file(fs_path_to_utf8(marker), "malformed");
+  {
+    Local owner;
+    ASSERT_EQ(owner.StartOwner(false), 0);
+    auto ctx = owner.context.handle;
+    ASSERT_NE(vxcore_notebook_prepare_owner_mutation(ctx, id), VXCORE_OK);
+    ASSERT_EQ(vxcore_folder_create(ctx, id, ".", "rejected", &text), VXCORE_ERR_READ_ONLY);
+  }
+  config["syncEnabled"] = false;
+  write_file(fs_path_to_utf8(f.config), config.dump());
+  {
+    Local owner;
+    ASSERT_EQ(owner.StartOwner(true), 0);
+    ASSERT_EQ(vxcore_notebook_check_owner_close(owner.context.handle, id),
+              VXCORE_ERR_INVALID_STATE);
+    ASSERT_EQ(vxcore_notebook_close(owner.context.handle, id), VXCORE_ERR_INVALID_STATE);
+  }
+  ASSERT_EQ(Read(f.session), f.session_bytes);
+  ASSERT_EQ(Read(marker), std::string("malformed"));
+  ASSERT_TRUE(fs::is_directory(f.bundled / "created"));
+  ASSERT_FALSE(fs::exists(f.bundled / "rejected"));
+  return 0;
+}
+
+int OwnerTransferIntents() {
+  Fixture f;
+  ASSERT_EQ(f.Seed(true, true), 0);
+  const auto peer = f.base / "peer";
+  const auto root = fs_path_to_utf8(peer);
+  const auto config = peer / "vx_notebook" / "config.json";
+  fs::copy(f.bundled, peer, fs::copy_options::recursive);
+  char *text = nullptr;
+  bool created = false;
+  const std::string legacy = "legacy-Book_01";
+  auto metadata = Json::parse(Read(config));
+  {
+    Local registration;
+    ASSERT_EQ(registration.StartOwner(true), 0);
+    auto ctx = registration.context.handle;
+    ASSERT_EQ(vxcore_notebook_owner_register(ctx, root.c_str(), "", VXCORE_NOTEBOOK_BUNDLED, false,
+                                             &text, &created),
+              VXCORE_ERR_ALREADY_EXISTS);
+    metadata["id"] = "../outside";
+    write_file(fs_path_to_utf8(config), metadata.dump());
+    ASSERT_EQ(vxcore_notebook_owner_register(ctx, root.c_str(), "", VXCORE_NOTEBOOK_BUNDLED, false,
+                                             &text, &created),
+              VXCORE_ERR_INVALID_STATE);
+    ASSERT_FALSE(fs::exists(f.local / "outside"));
+    metadata["id"] = legacy;
+    write_file(fs_path_to_utf8(config), metadata.dump());
+    ASSERT_EQ(vxcore_notebook_owner_register(ctx, root.c_str(), "", VXCORE_NOTEBOOK_BUNDLED, false,
+                                             &text, &created),
+              VXCORE_OK);
+    ASSERT_EQ(Take(text), legacy);
+    ASSERT_FALSE(created);
+  }
+  const auto session = Read(f.session);
+  for (const auto &path : {f.config, config}) {
+    auto current = Json::parse(Read(path));
+    current["syncEnabled"] = true;
+    current["syncBackend"] = "git";
+    current["syncRemoteUrl"] = "file:///unused/" + current.at("id").get<std::string>();
+    write_file(fs_path_to_utf8(path), current.dump());
+  }
+  std::vector<std::string> intents;
+  {
+    Local mutation;
+    ASSERT_EQ(mutation.StartOwner(false), 0);
+    auto ctx = mutation.context.handle;
+    for (const auto &id : {f.book, legacy}) {
+      ASSERT_EQ(vxcore_notebook_prepare_owner_mutation(ctx, id.c_str()), VXCORE_OK);
+      ASSERT_EQ(vxcore_notebook_get_pending_offline_sync(ctx, id.c_str(), &text), VXCORE_OK);
+      ASSERT_NOT_NULL(text);
+      intents.push_back(Take(text));
+    }
+    ASSERT_NE(intents.front(), intents.back());
+    // A cancelled transfer must leave both durable generations, not replay work.
+  }
+  Local restart;
+  ASSERT_EQ(restart.StartOwner(true), 0);
+  size_t index = 0;
+  for (const auto &id : {f.book, legacy}) {
+    ASSERT_EQ(vxcore_notebook_get_pending_offline_sync(restart.context.handle, id.c_str(), &text),
+              VXCORE_OK);
+    ASSERT_NOT_NULL(text);
+    ASSERT_EQ(Take(text), intents.at(index++));
+    ASSERT_EQ(vxcore_notebook_check_owner_close(restart.context.handle, id.c_str()),
+              VXCORE_ERR_INVALID_STATE);
+  }
+  ASSERT_EQ(Read(f.session), session);
+  ASSERT_EQ(Read(peer / "saved.md"), Read(f.bundled / "saved.md"));
+  return 0;
+}
 }  // namespace
 
 int main() {
@@ -1020,5 +1359,10 @@ int main() {
   RUN_TEST(WriteRestart);
   RUN_TEST(UnsafeSyncState);
   RUN_TEST(OfflineSyncLifecycle);
+  RUN_TEST(OwnerModes);
+  RUN_TEST(OwnerRegistration);
+  RUN_TEST(OwnerMutationRestart);
+  RUN_TEST(OwnerPendingSync);
+  RUN_TEST(OwnerTransferIntents);
   return 0;
 }

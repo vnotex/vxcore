@@ -973,6 +973,82 @@ int test_bundled_file_change_reloads_authoritative_config() {
   return 0;
 }
 
+int test_bundled_folder_change_guards_authoritative_config() {
+  const auto root = get_test_path("change_bundled_folder_config");
+  cleanup_test_dir(root);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  char *book = nullptr;
+  ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Config"})",
+                                   VXCORE_NOTEBOOK_BUNDLED, &book),
+            VXCORE_OK);
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, book, ".", "source", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, book, ".", "sibling.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(ctx, book, "source", "inside.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  const auto contents = root + "/vx_notebook/contents/";
+  const auto parent_path = contents + "vx.json";
+  const auto child_path = contents + "source/vx.json";
+  auto parent = nlohmann::json::parse(ReadTestFile(parent_path));
+  auto child = nlohmann::json::parse(ReadTestFile(child_path));
+
+  // Keep identities, names and timestamps unchanged. The warmed cache must
+  // not authorize replacing another writer's tags or attachment assignments.
+  parent["files"][0]["tags"] = {"external"};
+  ASSERT(WriteTestFile(parent_path, parent.dump()));
+  char *created = nullptr;
+  ASSERT_EQ(vxcore_folder_create(ctx, book, ".", "new", &created), VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+  ASSERT_NULL(created);
+  ASSERT_FALSE(path_exists(root + "/new"));
+  ASSERT_FALSE(path_exists(contents + "new"));
+  ASSERT_EQ(ReadTestFile(parent_path), parent.dump());
+
+  ASSERT(RootListingContainsFolder(ctx, book, "source"));
+  parent["files"][0]["attachments"] = {"external.png"};
+  ASSERT(WriteTestFile(parent_path, parent.dump()));
+  ASSERT_EQ(vxcore_node_rename(ctx, book, "source", "target"), VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+  ASSERT_EQ(ReadTestFile(parent_path), parent.dump());
+  ASSERT(path_exists(root + "/source/inside.md"));
+  ASSERT_FALSE(path_exists(root + "/target"));
+
+  ASSERT(RootListingContainsFolder(ctx, book, "source"));
+  child["files"][0]["metadata"]["external"] = 42;
+  ASSERT(WriteTestFile(child_path, child.dump()));
+  ASSERT_EQ(vxcore_node_rename(ctx, book, "source", "target"), VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+  ASSERT_EQ(ReadTestFile(parent_path), parent.dump());
+  ASSERT_EQ(ReadTestFile(child_path), child.dump());
+  ASSERT(path_exists(root + "/source/inside.md"));
+  ASSERT_FALSE(path_exists(root + "/target"));
+  ASSERT_FALSE(path_exists(contents + "target"));
+
+  // After refreshing, only membership, name and modification times may change.
+  parent["future"] = "parent";
+  parent["files"][0]["future"] = 1;
+  child["future"] = "child";
+  child["files"][0]["future"] = 2;
+  ASSERT(WriteTestFile(parent_path, parent.dump()));
+  ASSERT(WriteTestFile(child_path, child.dump()));
+  ASSERT_EQ(vxcore_folder_create(ctx, book, ".", "new", &created), VXCORE_OK);
+  vxcore_string_free(created);
+  ASSERT_EQ(vxcore_node_rename(ctx, book, "source", "target"), VXCORE_OK);
+  const auto updated_parent = nlohmann::json::parse(ReadTestFile(parent_path));
+  const auto updated_child = nlohmann::json::parse(ReadTestFile(contents + "target/vx.json"));
+  parent["folders"] = {"target", "new"};
+  parent["modifiedUtc"] = updated_parent.at("modifiedUtc");
+  child["name"] = "target";
+  child["modifiedUtc"] = updated_child.at("modifiedUtc");
+  ASSERT_EQ(updated_parent, parent);
+  ASSERT_EQ(updated_child, child);
+  ASSERT(path_exists(root + "/target/inside.md"));
+  vxcore_string_free(book);
+  vxcore_context_destroy(ctx);
+  cleanup_test_dir(root);
+  return 0;
+}
+
 int test_folder_invalid_params() {
   std::cout << "  Running test_folder_invalid_params..." << std::endl;
   cleanup_test_dir(get_test_path("test_folder_invalid_nb"));
@@ -12491,6 +12567,7 @@ int main(int argc, char **argv) {
   RUN_TEST(test_exclusive_note_publication);
   RUN_TEST(test_note_identity_commit_rollback);
   RUN_TEST(test_bundled_file_change_reloads_authoritative_config);
+  RUN_TEST(test_bundled_folder_change_guards_authoritative_config);
   RUN_TEST(test_folder_invalid_params);
   RUN_TEST(test_file_invalid_params);
   RUN_TEST(test_folder_not_found);

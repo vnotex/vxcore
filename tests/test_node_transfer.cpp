@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "test_reparse_utils.h"
 #include "test_utils.h"
 #include "vxcore/vxcore.h"
 
@@ -41,7 +42,8 @@ struct Fixture {
   char *source_id = nullptr;
   char *destination_id = nullptr;
 
-  explicit Fixture(const std::string &name)
+  explicit Fixture(const std::string &name,
+                   const char *destination_config = R"({"name":"Destination"})")
       : source_path(get_test_path(name + "_source")),
         destination_path(get_test_path(name + "_destination")) {
     cleanup_test_dir(source_path);
@@ -51,7 +53,7 @@ struct Fixture {
     }
     vxcore_notebook_create(context, source_path.c_str(), "{\"name\":\"Source\"}",
                            VXCORE_NOTEBOOK_BUNDLED, &source_id);
-    vxcore_notebook_create(context, destination_path.c_str(), "{\"name\":\"Destination\"}",
+    vxcore_notebook_create(context, destination_path.c_str(), destination_config,
                            VXCORE_NOTEBOOK_BUNDLED, &destination_id);
   }
 
@@ -341,6 +343,93 @@ int check_recursive_folder_fidelity_and_assets(bool legacy) {
 int test_recursive_folder_fidelity_and_assets() {
   const int result = check_recursive_folder_fidelity_and_assets(false);
   return result == 0 ? check_recursive_folder_fidelity_and_assets(true) : result;
+}
+
+int test_folder_move_asset_ownership() {
+  Fixture fixture("node_transfer_asset_ownership",
+                  R"({"name":"Destination","assetsFolder":"images"})");
+  ASSERT(fixture.valid());
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create_path(fixture.context, fixture.source_id, "Project/Sub", &id),
+            VXCORE_OK);
+  vxcore_string_free(id);
+  ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, "Project/Sub", "note.md", &id),
+            VXCORE_OK);
+  const std::string owner(id);
+  vxcore_string_free(id);
+  const std::string source = fixture.source_path + "/Project/Sub";
+  const std::string assets = source + "/vx_assets";
+  create_directory(assets + "/" + owner);
+  write_file(assets + "/" + owner + "/owned.png", "owned");
+  const std::string tail =
+      "/owned.png)\nsecond line\r\n\x1a"
+      "after EOF\n";
+  write_file(source + "/note.md", "![image](vx_assets/" + owner + tail);
+
+  VxCoreNodeTransferHandle handle = nullptr;
+  ASSERT_EQ(vxcore_node_transfer_prepare(fixture.context, fixture.source_id, "Project",
+                                         fixture.destination_id, ".", kMoveOptions, nullptr,
+                                         nullptr, &handle),
+            VXCORE_OK);
+  write_file(assets + "/loose.png", "unclaimed");
+  char *result = nullptr;
+  ASSERT_EQ(vxcore_node_transfer_commit(fixture.context, handle, &result),
+            VXCORE_ERR_INVALID_STATE);
+  ASSERT_NULL(result);
+  VxCoreError error = VXCORE_ERR_UNKNOWN;
+  transfer(fixture, "Project", ".", kMoveOptions, &error);
+  ASSERT_EQ(error, VXCORE_ERR_INVALID_STATE);
+  ASSERT_FALSE(path_exists(fixture.destination_path + "/Project"));
+  ASSERT_EQ(read_file_bytes(assets + "/loose.png"), "unclaimed");
+  ASSERT_EQ(read_file_bytes(assets + "/" + owner + "/owned.png"), "owned");
+
+  const auto copy = transfer(fixture, "Project", ".", kCopyOptions, &error);
+  ASSERT_EQ(error, VXCORE_OK);
+  ASSERT_EQ(copy.at("status"), "copied");
+  ASSERT_EQ(read_file_bytes(assets + "/loose.png"), "unclaimed");
+  const auto copied_id = node_config(fixture.context, fixture.destination_id, "Project/Sub/note.md")
+                             .at("id")
+                             .get<std::string>();
+  ASSERT_EQ(
+      read_file_bytes(fixture.destination_path + "/Project/Sub/images/" + copied_id + "/owned.png"),
+      "owned");
+
+  // A destination-named assets directory in the regular content is not ours either.
+  create_directory(source + "/images");
+  std::filesystem::rename(utf8_to_fs_path(assets + "/loose.png"),
+                          utf8_to_fs_path(source + "/images/loose.png"));
+  transfer(fixture, "Project", ".", kMoveOptions, &error);
+  ASSERT_EQ(error, VXCORE_ERR_ALREADY_EXISTS);
+  ASSERT_EQ(read_file_bytes(source + "/images/loose.png"), "unclaimed");
+  ASSERT_FALSE(path_exists(fixture.destination_path + "/Project (2)"));
+  std::filesystem::rename(utf8_to_fs_path(source + "/images"), utf8_to_fs_path(source + "/extra"));
+
+  handle = nullptr;
+  ASSERT_EQ(vxcore_node_transfer_prepare(fixture.context, fixture.source_id, "Project",
+                                         fixture.destination_id, ".", kMoveOptions, nullptr,
+                                         nullptr, &handle),
+            VXCORE_OK);
+  const auto config_path = fixture.destination_path + "/vx_notebook/config.json";
+  const auto original = read_file_bytes(config_path);
+  auto changed = nlohmann::json::parse(original);
+  changed["assetsFolder"] = "new-images";
+  write_file(config_path, changed.dump());
+  ASSERT_EQ(vxcore_node_transfer_commit(fixture.context, handle, &result),
+            VXCORE_ERR_INVALID_STATE);
+  ASSERT_NULL(result);
+  ASSERT_FALSE(path_exists(fixture.destination_path + "/Project (2)"));
+  ASSERT_EQ(read_file_bytes(assets + "/" + owner + "/owned.png"), "owned");
+  write_file(config_path, original);
+
+  const auto moved = transfer(fixture, "Project", ".", kMoveOptions, &error);
+  ASSERT_EQ(error, VXCORE_OK);
+  ASSERT_EQ(moved.at("status"), "moved");
+  ASSERT_FALSE(path_exists(fixture.source_path + "/Project"));
+  const std::string destination = fixture.destination_path + "/Project (2)/Sub";
+  ASSERT_EQ(read_file_bytes(destination + "/images/" + owner + "/owned.png"), "owned");
+  ASSERT_EQ(read_file_bytes(destination + "/extra/loose.png"), "unclaimed");
+  ASSERT_EQ(read_file_bytes(destination + "/note.md"), "![image](images/" + owner + tail);
+  return 0;
 }
 
 int test_cancellation_and_rejections() {
@@ -789,6 +878,176 @@ int test_destination_case_comparer_and_no_replace_race() {
   return 0;
 }
 
+int test_transfer_rejects_redirected_staging() {
+  Fixture fixture("node_transfer_redirected_staging");
+  ASSERT(fixture.valid());
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, ".", "note.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  write_file(fixture.source_path + "/note.md", "keep\n");
+  const auto other = utf8_to_fs_path(fixture.destination_path + "/Unrelated");
+  const auto staging = utf8_to_fs_path(fixture.destination_path + "/vx_notebook/vx_transfer");
+  std::filesystem::create_directory(other);
+  std::filesystem::remove(staging);
+  std::error_code ec;
+  std::filesystem::create_directory_symlink(other, staging, ec);
+#ifdef _WIN32
+  if (ec == std::errc::operation_not_permitted || ec.value() == 1314) return 0;
+#endif
+  ASSERT(!ec);
+  VxCoreNodeTransferHandle handle = nullptr;
+  ASSERT_EQ(vxcore_node_transfer_prepare(fixture.context, fixture.source_id, "note.md",
+                                         fixture.destination_id, ".", kMoveOptions, nullptr,
+                                         nullptr, &handle),
+            VXCORE_ERR_INVALID_PARAM);
+  ASSERT_NULL(handle);
+  ASSERT(std::filesystem::is_empty(other));
+  ASSERT_EQ(read_file_bytes(fixture.source_path + "/note.md"), "keep\n");
+  return 0;
+}
+
+int test_transfer_rejects_redirected_asset_slots() {
+  Fixture fixture("node_transfer_redirected_slots");
+  ASSERT(fixture.valid());
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, ".", "note.md", &id), VXCORE_OK);
+  const auto assets = fixture.source_path + "/vx_assets/" + id;
+  vxcore_string_free(id);
+  create_directory(assets);
+  write_file(assets + "/owned.png", "same");
+  write_file(fixture.source_path + "/note.md", "body");
+  VxCoreNodeTransferHandle handle = nullptr;
+  ASSERT_EQ(vxcore_node_transfer_prepare(fixture.context, fixture.source_id, "note.md",
+                                         fixture.destination_id, ".", kMoveOptions, nullptr,
+                                         nullptr, &handle),
+            VXCORE_OK);
+  const auto root = utf8_to_fs_path(fixture.destination_path + "/vx_notebook/vx_transfer");
+  const auto slots = std::filesystem::directory_iterator(root)->path() / "assets";
+  const auto unrelated = utf8_to_fs_path(fixture.destination_path + "/Unrelated");
+  std::filesystem::create_directories(unrelated / "0");
+  write_file(fs_path_to_utf8(unrelated / "0/owned.png"), "same");
+  std::filesystem::remove_all(slots);
+  ASSERT(vxcore_test::create_junction(fs_path_to_utf8(unrelated), fs_path_to_utf8(slots)));
+  char *result = nullptr;
+  const auto error = vxcore_node_transfer_commit(fixture.context, handle, &result);
+  vxcore_test::remove_reparse_dir(fs_path_to_utf8(slots));
+  ASSERT_EQ(error, VXCORE_ERR_INVALID_STATE);
+  ASSERT_NULL(result);
+  ASSERT_EQ(read_file_bytes(fs_path_to_utf8(unrelated / "0/owned.png")), "same");
+  ASSERT_EQ(read_file_bytes(fixture.source_path + "/note.md"), "body");
+  ASSERT_EQ(read_file_bytes(assets + "/owned.png"), "same");
+  ASSERT_FALSE(path_exists(fixture.destination_path + "/note.md"));
+  return 0;
+}
+
+int test_progress_cannot_redirect_later_writes() {
+  Fixture fixture("node_transfer_progress_redirect");
+  ASSERT(fixture.valid());
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, ".", "note.md", &id), VXCORE_OK);
+  const auto assets = fixture.source_path + "/vx_assets/" + id;
+  vxcore_string_free(id);
+  create_directory(assets + "/later");
+  write_file(assets + "/first.png", "first");
+  write_file(assets + "/later/second.png", "second");
+  const auto unrelated = fixture.destination_path + "/Unrelated";
+  create_directory(unrelated);
+  struct Redirect {
+    std::filesystem::path root;
+    std::string other, link;
+    bool verify;
+    bool redirected = false;
+  };
+  const auto redirect = [](const char *phase, uint64_t, uint64_t, void *data) -> int {
+    auto &state = *static_cast<Redirect *>(data);
+    if (state.redirected || std::string(phase) != (state.verify ? "verify" : "copy")) return 0;
+    const auto dir = std::filesystem::directory_iterator(state.root)->path();
+    if (!std::filesystem::exists(dir / "assets/0/first.png")) return 0;
+    if (state.verify) {
+      std::filesystem::rename(dir, dir.parent_path() / "relocated");
+      state.link = fs_path_to_utf8(dir);
+    } else {
+#ifdef _WIN32
+      // Windows holds the currently written file open without delete sharing.
+      state.link = fs_path_to_utf8(dir / "assets/0/later");
+#else
+      std::filesystem::rename(dir / "assets", dir / "original");
+      state.link = fs_path_to_utf8(dir / "assets");
+#endif
+    }
+    state.redirected = vxcore_test::create_junction(state.other, state.link);
+    return 0;
+  };
+  for (bool verify : {false, true}) {
+    Redirect state{utf8_to_fs_path(fixture.destination_path + "/vx_notebook/vx_transfer"),
+                   unrelated,
+                   {},
+                   verify};
+    VxCoreNodeTransferHandle handle = nullptr;
+    const auto error = vxcore_node_transfer_prepare(fixture.context, fixture.source_id, "note.md",
+                                                    fixture.destination_id, ".", kMoveOptions,
+                                                    redirect, &state, &handle);
+    if (state.redirected) vxcore_test::remove_reparse_dir(state.link);
+    ASSERT(state.redirected);
+    ASSERT_EQ(error, VXCORE_ERR_INVALID_STATE);
+    ASSERT_NULL(handle);
+    ASSERT(std::filesystem::is_empty(utf8_to_fs_path(unrelated)));
+    ASSERT_EQ(read_file_bytes(assets + "/later/second.png"), "second");
+    ASSERT_FALSE(path_exists(fixture.destination_path + "/note.md"));
+  }
+  return 0;
+}
+
+int test_transfer_rejects_reserved_suffix() {
+  for (const auto *field : {"recycleBinFolder", "assetsFolder"}) {
+    for (const auto *reserved : {"Tree (2)", "Tree (2)/nested", "TREE (2)/nested"}) {
+      const auto config = nlohmann::json{{"name", "Destination"}, {field, reserved}}.dump();
+      Fixture fixture("node_transfer_reserved_suffix", config.c_str());
+      ASSERT(fixture.valid());
+      char *id = nullptr;
+      for (auto *book : {fixture.source_id, fixture.destination_id}) {
+        ASSERT_EQ(vxcore_folder_create(fixture.context, book, ".", "Tree", &id), VXCORE_OK);
+        vxcore_string_free(id);
+      }
+      write_file(fixture.source_path + "/Tree/keep.txt", "keep");
+      VxCoreError error;
+      transfer(fixture, "Tree", ".", kMoveOptions, &error);
+      ASSERT_EQ(error, VXCORE_ERR_INVALID_STATE);
+      ASSERT_EQ(read_file_bytes(fixture.source_path + "/Tree/keep.txt"), "keep");
+      ASSERT_FALSE(path_exists(fixture.destination_path + "/Tree (2)"));
+    }
+    for (const bool nested : {false, true}) {
+      const auto reserved = nested && std::string(field) == "recycleBinFolder"
+                                ? "inbox/Étage (2)/nested"
+                                : "Étage (2)/nested";
+      const auto config = nlohmann::json{{"name", "Destination"}, {field, reserved}}.dump();
+      Fixture fixture("node_transfer_unicode_suffix", config.c_str());
+      ASSERT(fixture.valid());
+      if (!filesystem_is_case_insensitive(fixture.destination_path)) continue;
+      char *id = nullptr;
+      const auto parent = nested ? "Inbox" : ".";
+      if (nested) {
+        ASSERT_EQ(vxcore_folder_create(fixture.context, fixture.destination_id, ".", parent, &id),
+                  VXCORE_OK);
+        vxcore_string_free(id);
+      }
+      ASSERT_EQ(vxcore_folder_create(fixture.context, fixture.source_id, ".", "étage", &id),
+                VXCORE_OK);
+      vxcore_string_free(id);
+      ASSERT_EQ(vxcore_folder_create(fixture.context, fixture.destination_id, parent, "étage", &id),
+                VXCORE_OK);
+      vxcore_string_free(id);
+      write_file(fixture.source_path + "/étage/keep.txt", "keep");
+      VxCoreError error;
+      transfer(fixture, "étage", parent, kMoveOptions, &error);
+      ASSERT_EQ(error, VXCORE_ERR_INVALID_STATE);
+      ASSERT_EQ(read_file_bytes(fixture.source_path + "/étage/keep.txt"), "keep");
+      ASSERT_FALSE(path_exists(fixture.destination_path + "/" + parent + "/étage (2)"));
+    }
+  }
+  return 0;
+}
+
 int test_recovery_fail_closed_and_committed_cleanup() {
   const std::string path = get_test_path("node_transfer_recovery");
   cleanup_test_dir(path);
@@ -1068,6 +1327,190 @@ int test_folder_move_ids_and_copy_link_mapping() {
   return 0;
 }
 
+int test_transfer_rejects_stale_source_metadata() {
+  Fixture fixture("node_transfer_stale_source");
+  ASSERT(fixture.valid());
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create_path(fixture.context, fixture.source_id, "Tree/Sub", &id),
+            VXCORE_OK);
+  vxcore_string_free(id);
+  for (const auto *dir : {".", "Tree/Sub"}) {
+    ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, dir, "note.md", &id),
+              VXCORE_OK);
+    vxcore_string_free(id);
+    ASSERT(!node_config(fixture.context, fixture.source_id, std::string(dir) + "/note.md").empty());
+  }
+  for (const auto *suffix : {"/vx.json", "/Tree/Sub/vx.json"}) {
+    const auto path = fixture.source_path + "/vx_notebook/contents" + suffix;
+    const auto before = read_file_bytes(path);
+    auto changed = nlohmann::json::parse(before);
+    changed["files"][0]["tags"] = {"external"};
+    write_file(path, changed.dump());
+    VxCoreError error;
+    transfer(fixture, "Tree", ".", kMoveOptions, &error);
+    ASSERT_EQ(error, VXCORE_ERR_FILE_CHANGED_OUTSIDE);
+    ASSERT_EQ(read_file_bytes(path), changed.dump());
+    ASSERT(path_exists(fixture.source_path + "/Tree/Sub/note.md"));
+    ASSERT_FALSE(path_exists(fixture.destination_path + "/Tree"));
+    write_file(path, before);
+  }
+  return 0;
+}
+
+int test_transfer_rejects_staged_changes() {
+  Fixture fixture("node_transfer_staged_change");
+  ASSERT(fixture.valid());
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, ".", "note.md", &id), VXCORE_OK);
+  const auto assets = fixture.source_path + "/vx_assets/" + id;
+  vxcore_string_free(id);
+  create_directory(assets);
+  for (bool change_kind : {false, true}) {
+    const std::string image = change_kind ? "" : "asset";
+    const std::string body = change_kind ? "" : "body";
+    write_file(assets + "/a.png", image);
+    write_file(fixture.source_path + "/note.md", body);
+    for (const auto *entry : {"content", "assets/0/a.png"}) {
+      VxCoreNodeTransferHandle handle = nullptr;
+      ASSERT_EQ(vxcore_node_transfer_prepare(fixture.context, fixture.source_id, "note.md",
+                                             fixture.destination_id, ".", kMoveOptions, nullptr,
+                                             nullptr, &handle),
+                VXCORE_OK);
+      const auto root = utf8_to_fs_path(fixture.destination_path + "/vx_notebook/vx_transfer");
+      const auto staged =
+          fs_path_to_utf8(std::filesystem::directory_iterator(root)->path() / entry);
+      ASSERT(path_exists(staged));
+      if (change_kind) {
+        ASSERT(std::filesystem::remove(utf8_to_fs_path(staged)));
+        ASSERT(std::filesystem::create_directory(utf8_to_fs_path(staged)));
+      } else {
+        write_file(staged, "replaced");
+      }
+      char *result = nullptr;
+      ASSERT_EQ(vxcore_node_transfer_commit(fixture.context, handle, &result),
+                VXCORE_ERR_INVALID_STATE);
+      ASSERT_NULL(result);
+      ASSERT(std::filesystem::is_regular_file(utf8_to_fs_path(fixture.source_path + "/note.md")));
+      ASSERT(std::filesystem::is_regular_file(utf8_to_fs_path(assets + "/a.png")));
+      ASSERT_EQ(read_file_bytes(fixture.source_path + "/note.md"), body);
+      ASSERT_EQ(read_file_bytes(assets + "/a.png"), image);
+      ASSERT_FALSE(path_exists(fixture.destination_path + "/note.md"));
+    }
+  }
+  return 0;
+}
+
+int test_transfer_rejects_substitution_during_copy() {
+  Fixture fixture("node_transfer_copy_callback");
+  ASSERT(fixture.valid());
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, ".", "note.md", &id), VXCORE_OK);
+  const auto assets = fixture.source_path + "/vx_assets/" + id;
+  vxcore_string_free(id);
+  create_directory(assets);
+  write_file(assets + "/a.png", "");
+  write_file(assets + "/b.png", "later");
+  struct Change {
+    std::filesystem::path root;
+    const char *entry;
+    bool replaced = false;
+  };
+  const auto replace = [](const char *phase, uint64_t, uint64_t, void *data) -> int {
+    auto &change = *static_cast<Change *>(data);
+    if (change.replaced || std::string(phase) != "copy") return 0;
+    const auto dir = std::filesystem::directory_iterator(change.root)->path();
+    if (!std::filesystem::exists(dir / "assets/0/b.png")) return 0;
+    const auto path = dir / change.entry;
+    change.replaced = std::filesystem::remove(path) && std::filesystem::create_directory(path);
+    return 0;
+  };
+  for (const auto *entry : {"content", "assets/0/a.png"}) {
+    Change change{utf8_to_fs_path(fixture.destination_path + "/vx_notebook/vx_transfer"), entry};
+    VxCoreNodeTransferHandle handle = nullptr;
+    ASSERT_EQ(vxcore_node_transfer_prepare(fixture.context, fixture.source_id, "note.md",
+                                           fixture.destination_id, ".", kMoveOptions, replace,
+                                           &change, &handle),
+              VXCORE_ERR_INVALID_STATE);
+    ASSERT(change.replaced);
+    ASSERT_NULL(handle);
+    ASSERT(std::filesystem::is_regular_file(utf8_to_fs_path(fixture.source_path + "/note.md")));
+    ASSERT(std::filesystem::is_regular_file(utf8_to_fs_path(assets + "/a.png")));
+    ASSERT_EQ(read_file_bytes(assets + "/b.png"), "later");
+    ASSERT_FALSE(path_exists(fixture.destination_path + "/note.md"));
+    ASSERT(std::filesystem::is_empty(change.root));
+  }
+  return 0;
+}
+
+int test_transfer_rejects_staged_metadata_alias() {
+  Fixture fixture("node_transfer_metadata_alias");
+  ASSERT(fixture.valid());
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_folder_create(fixture.context, fixture.source_id, ".", "Tree", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  for (const auto *name : {"note.md", "second.md"}) {
+    ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, "Tree", name, &id), VXCORE_OK);
+    vxcore_string_free(id);
+    write_file(fixture.source_path + "/Tree/" + name, name);
+  }
+  struct Alias {
+    std::filesystem::path root;
+    bool linked = false;
+  } alias{utf8_to_fs_path(fixture.destination_path + "/vx_notebook/vx_transfer")};
+  const auto link = [](const char *phase, uint64_t, uint64_t, void *data) -> int {
+    auto &state = *static_cast<Alias *>(data);
+    if (state.linked || std::string(phase) != "copy") return 0;
+    const auto dir = std::filesystem::directory_iterator(state.root)->path();
+    if (!std::filesystem::exists(dir / "content/second.md")) return 0;
+    std::filesystem::create_directory(dir / "metadata");
+    std::filesystem::create_hard_link(dir / "content/note.md", dir / "metadata/vx.json");
+    state.linked = true;
+    return 0;
+  };
+  VxCoreNodeTransferHandle handle = nullptr;
+  ASSERT_EQ(vxcore_node_transfer_prepare(fixture.context, fixture.source_id, "Tree",
+                                         fixture.destination_id, ".", kMoveOptions, link, &alias,
+                                         &handle),
+            VXCORE_ERR_INVALID_STATE);
+  ASSERT(alias.linked);
+  ASSERT_NULL(handle);
+  ASSERT_EQ(read_file_bytes(fixture.source_path + "/Tree/note.md"), "note.md");
+  ASSERT_EQ(read_file_bytes(fixture.source_path + "/Tree/second.md"), "second.md");
+  ASSERT_FALSE(path_exists(fixture.destination_path + "/Tree"));
+  ASSERT(std::filesystem::is_empty(alias.root));
+  return 0;
+}
+
+int test_move_rejects_replaced_cached_destination() {
+  Fixture fixture("node_transfer_replaced_parent");
+  ASSERT(fixture.valid());
+  char *id = nullptr;
+  ASSERT_EQ(vxcore_file_create(fixture.context, fixture.source_id, ".", "keep.md", &id), VXCORE_OK);
+  vxcore_string_free(id);
+  write_file(fixture.source_path + "/keep.md", "source\n");
+  ASSERT_EQ(vxcore_folder_create(fixture.context, fixture.destination_id, ".", "Target", &id),
+            VXCORE_OK);
+  vxcore_string_free(id);
+  VxCoreNodeTransferHandle handle = nullptr;
+  ASSERT_EQ(vxcore_node_transfer_prepare(fixture.context, fixture.source_id, "keep.md",
+                                         fixture.destination_id, "Target", kMoveOptions, nullptr,
+                                         nullptr, &handle),
+            VXCORE_OK);
+  const auto path = fixture.destination_path + "/vx_notebook/contents/Target/vx.json";
+  auto config = nlohmann::json::parse(read_file_bytes(path));
+  config["id"] = "300ca3ca-2bdb-445f-9338-02d273704286";
+  const auto replacement = config.dump(2);
+  write_file(path, replacement);
+  char *result = nullptr;
+  ASSERT_EQ(vxcore_node_transfer_commit(fixture.context, handle, &result),
+            VXCORE_ERR_INVALID_STATE);
+  ASSERT_NULL(result);
+  ASSERT_EQ(read_file_bytes(path), replacement);
+  ASSERT_EQ(read_file_bytes(fixture.source_path + "/keep.md"), "source\n");
+  ASSERT_FALSE(path_exists(fixture.destination_path + "/Target/keep.md"));
+  return 0;
+}
+
 int test_authoritative_uuid_collisions_preflight_and_commit() {
   for (bool after_prepare : {false, true}) {
     Fixture fixture(after_prepare ? "node_transfer_commit_uuid_collision"
@@ -1186,7 +1629,8 @@ int test_pending_destination_restart_without_clipboard() {
 }
 
 int test_pending_folder_root_and_descendants_survive_restart() {
-  Fixture fixture("node_transfer_pending_folder_root");
+  Fixture fixture("node_transfer_pending_folder_root",
+                  R"({"name":"Destination","assetsFolder":"resources/images"})");
   ASSERT(fixture.valid());
   char *id = nullptr;
   ASSERT_EQ(vxcore_folder_create_path(fixture.context, fixture.source_id, "Tree/Sub", &id),
@@ -1200,6 +1644,11 @@ int test_pending_folder_root_and_descendants_survive_restart() {
   vxcore_string_free(id);
   const std::string body = "[ordinary](../../external.md#part)\n";
   write_file(fixture.source_path + "/Tree/Sub/note.md", body);
+  const auto assets = fixture.source_path + "/Tree/Sub/vx_assets/" + file_id;
+  create_directory(assets);
+  write_file(assets + "/owned.png", "image");
+  create_directory(fixture.source_path + "/Tree/Sub/Resources");
+  write_file(fixture.source_path + "/Tree/Sub/Resources/keep.txt", "ordinary");
   ASSERT_EQ(vxcore_folder_create_path(fixture.context, fixture.destination_id, "Tree", &id),
             VXCORE_OK);
   vxcore_string_free(id);
@@ -1252,6 +1701,11 @@ int test_pending_folder_root_and_descendants_survive_restart() {
   }
   ASSERT_FALSE(path_exists(fixture.source_path + "/Tree"));
   ASSERT_EQ(read_file_bytes(fixture.destination_path + "/Tree (2)/Sub/note.md"), body);
+  ASSERT_EQ(read_file_bytes(fixture.destination_path + "/Tree (2)/Sub/resources/images/" + file_id +
+                            "/owned.png"),
+            "image");
+  ASSERT_EQ(read_file_bytes(fixture.destination_path + "/Tree (2)/Sub/Resources/keep.txt"),
+            "ordinary");
   ASSERT_FALSE(path_exists(fixture.destination_path + "/Tree (3)"));
   return 0;
 }
@@ -1516,6 +1970,7 @@ int main() {
   std::cout << "Running node transfer tests..." << std::endl;
   RUN_TEST(test_file_copy_move_unicode_and_conflicts);
   RUN_TEST(test_recursive_folder_fidelity_and_assets);
+  RUN_TEST(test_folder_move_asset_ownership);
   RUN_TEST(test_cancellation_and_rejections);
   RUN_TEST(test_prepare_fingerprint_free_and_events);
   RUN_TEST(test_events_are_explicitly_deferred_and_one_shot);
@@ -1526,6 +1981,15 @@ int main() {
   RUN_TEST(test_uncertain_source_rollback_never_reports_retained);
   RUN_TEST(test_exception_after_source_quarantine_requires_recovery);
   RUN_TEST(test_destination_case_comparer_and_no_replace_race);
+  RUN_TEST(test_transfer_rejects_redirected_staging);
+  RUN_TEST(test_transfer_rejects_redirected_asset_slots);
+  RUN_TEST(test_progress_cannot_redirect_later_writes);
+  RUN_TEST(test_transfer_rejects_reserved_suffix);
+  RUN_TEST(test_move_rejects_replaced_cached_destination);
+  RUN_TEST(test_transfer_rejects_stale_source_metadata);
+  RUN_TEST(test_transfer_rejects_staged_changes);
+  RUN_TEST(test_transfer_rejects_substitution_during_copy);
+  RUN_TEST(test_transfer_rejects_staged_metadata_alias);
   RUN_TEST(test_recovery_fail_closed_and_committed_cleanup);
   RUN_TEST(test_recovery_rejects_malicious_paths_without_mutation);
   RUN_TEST(test_context_destruction_discards_prepared_handles);

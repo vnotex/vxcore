@@ -2,6 +2,7 @@
 #include <string.h>
 #include <vxcore/notebook_json_keys.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -79,7 +80,7 @@ VxCoreError OfflineSync(vxcore::VxCoreContext &ctx, const char *id, std::string 
                         const char *acknowledge) {
   auto *notebook = ctx.notebook_manager->GetNotebook(id);
   if (!notebook) return VXCORE_ERR_NOT_FOUND;
-  if (acknowledge && notebook->IsHeadless()) return VXCORE_ERR_READ_ONLY;
+  if (acknowledge && ctx.config_manager->IsHeadless()) return VXCORE_ERR_READ_ONLY;
   if (notebook->GetType() != vxcore::NotebookType::Bundled)
     return acknowledge ? VXCORE_ERR_UNSUPPORTED : VXCORE_OK;
   const auto &config = notebook->GetConfig();
@@ -114,6 +115,69 @@ VXCORE_API VxCoreError vxcore_notebook_prepare_offline_write(VxCoreContextHandle
   if (!source || !target) return VXCORE_ERR_NULL_POINTER;
   return OfflineApiResult(context, notebook_id, [&](vxcore::VxCoreContext &ctx) {
     return ctx.notebook_manager->PrepareOfflineWrite(notebook_id, source, target);
+  });
+}
+
+VXCORE_API VxCoreError vxcore_notebook_prepare_owner_mutation(VxCoreContextHandle context,
+                                                              const char *notebook_id) {
+  return OfflineApiResult(context, notebook_id, [&](vxcore::VxCoreContext &ctx) {
+    if (ctx.config_manager->GetOwnerMode() != vxcore::ConfigManager::OwnerMode::Mutation)
+      return VXCORE_ERR_INVALID_STATE;
+    if (!ctx.buffer_manager->ListBuffers().empty()) return VXCORE_ERR_BUFFER_ALREADY_OPEN;
+    return ctx.notebook_manager->PrepareOwnerMutation(notebook_id);
+  });
+}
+
+VXCORE_API VxCoreError vxcore_notebook_owner_register(VxCoreContextHandle context, const char *root,
+                                                      const char *name, VxCoreNotebookType type,
+                                                      bool create, char **out_id,
+                                                      bool *out_created) {
+  if (out_id) *out_id = nullptr;
+  if (out_created) *out_created = false;
+  if (!name || !out_id || !out_created) return VXCORE_ERR_NULL_POINTER;
+  return OfflineApiResult(context, root, [&](vxcore::VxCoreContext &ctx) {
+    if (!ctx.config_manager->CanRegister()) return VXCORE_ERR_READ_ONLY;
+    if (type != VXCORE_NOTEBOOK_RAW && type != VXCORE_NOTEBOOK_BUNDLED)
+      return VXCORE_ERR_INVALID_PARAM;
+    const auto kind =
+        type == VXCORE_NOTEBOOK_RAW ? vxcore::NotebookType::Raw : vxcore::NotebookType::Bundled;
+    // Reserve the ABI result before publication, including legacy notebook IDs.
+    std::unique_ptr<char, decltype(&std::free)> result(
+        static_cast<char *>(std::malloc(vxcore::NotebookManager::kOwnerIdLimit + 1)), &std::free);
+    if (!result) return VXCORE_ERR_OUT_OF_MEMORY;
+    std::string id;
+    const auto error =
+        ctx.notebook_manager->RegisterOwnerNotebook(root, name, kind, create, id, *out_created);
+    if (error != VXCORE_OK) return error;
+    std::memcpy(result.get(), id.c_str(), id.size() + 1);
+    *out_id = result.release();
+    return VXCORE_OK;
+  });
+}
+
+VXCORE_API VxCoreError vxcore_notebook_check_transfer_state(VxCoreContextHandle context,
+                                                            const char *notebook_id) {
+  return OfflineApiResult(context, notebook_id, [&](vxcore::VxCoreContext &ctx) {
+    return ctx.notebook_manager->CheckTransferState(notebook_id);
+  });
+}
+
+VXCORE_API VxCoreError vxcore_notebook_check_owner_close(VxCoreContextHandle context,
+                                                         const char *notebook_id) {
+  return OfflineApiResult(context, notebook_id, [&](vxcore::VxCoreContext &ctx) {
+    if (!ctx.config_manager->CanRegister()) return VXCORE_ERR_READ_ONLY;
+    for (const auto *buffer : ctx.buffer_manager->ListBuffers()) {
+      if (buffer->GetNotebookId() == notebook_id) return VXCORE_ERR_BUFFER_ALREADY_OPEN;
+    }
+    if (ctx.sync_manager->HasLifecycleLease(notebook_id)) return VXCORE_ERR_BUSY;
+    const auto *book = ctx.notebook_manager->GetNotebook(notebook_id);
+    if (book && book->GetConfig().sync_enabled) {
+      if (ctx.config_manager->IsHeadless()) return VXCORE_ERR_INVALID_STATE;
+      const auto dirty = ctx.sync_manager->GetDirtyNotebooks();
+      if (std::find(dirty.begin(), dirty.end(), notebook_id) != dirty.end())
+        return VXCORE_ERR_INVALID_STATE;
+    }
+    return ctx.notebook_manager->CheckOwnerClose(notebook_id);
   });
 }
 
@@ -582,8 +646,12 @@ VXCORE_API VxCoreError vxcore_notebook_close(VxCoreContextHandle context, const 
   auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
 
   try {
-    // Close all buffers associated with this notebook first
-    if (ctx->buffer_manager) {
+    if (ctx->config_manager->IsHeadless()) {
+      // No implicit buffer close or teardown on a restricted context. Repeat
+      // the inspection after any caller hooks and immediately before removal.
+      const auto error = vxcore_notebook_check_owner_close(context, notebook_id);
+      if (error != VXCORE_OK) return error;
+    } else if (ctx->buffer_manager) {
       ctx->buffer_manager->CloseBuffersForNotebook(notebook_id);
     }
 

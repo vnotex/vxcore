@@ -345,6 +345,55 @@ int test_node_rename_case_only() {
 }
 #endif
 
+int test_managed_note_move_owns_only_uuid_assets() {
+  for (const auto type : {VXCORE_NOTEBOOK_BUNDLED, VXCORE_NOTEBOOK_RAW}) {
+    const auto root = get_test_path(type == VXCORE_NOTEBOOK_RAW ? "managed_raw" : "managed_bundle");
+    cleanup_test_dir(root);
+    VxCoreContextHandle ctx = nullptr;
+    ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+    char *book = nullptr, *folder = nullptr, *file = nullptr;
+    ASSERT_EQ(vxcore_notebook_create(ctx, root.c_str(), R"({"name":"Managed"})", type, &book),
+              VXCORE_OK);
+    ASSERT_EQ(vxcore_folder_create(ctx, book, ".", "Dest", &folder), VXCORE_OK);
+    ASSERT_EQ(vxcore_file_create(ctx, book, ".", "note.md", &file), VXCORE_OK);
+    write_file(root + "/note.md", "![unrelated](other.png)");
+    write_file(root + "/other.png", "unrelated");
+    const auto assets = root + "/vx_assets/" + file;
+    const auto target = root + "/Dest/vx_assets/" + file;
+    std::filesystem::create_directories(utf8_to_fs_path(assets));
+    std::filesystem::create_directories(utf8_to_fs_path(target));
+    write_file(assets + "/owned.png", "owned");
+    write_file(target + "/owned.png", "collision");
+    ASSERT_EQ(vxcore_node_move_managed(ctx, book, "note.md", "Dest"), VXCORE_ERR_ALREADY_EXISTS);
+    ASSERT(path_exists(root + "/note.md"));
+    ASSERT_FALSE(path_exists(root + "/Dest/note.md"));
+    std::string bytes;
+    std::ifstream(utf8_to_fs_path(target + "/owned.png")) >> bytes;
+    ASSERT_EQ(bytes, "collision");
+    cleanup_test_dir(target);
+    write_file(root + "/note.md.vswp", "draft");
+    ASSERT_EQ(vxcore_node_move_managed(ctx, book, "note.md", "Dest"), VXCORE_ERR_ALREADY_EXISTS);
+    ASSERT(path_exists(assets + "/owned.png"));
+    std::filesystem::remove(utf8_to_fs_path(root + "/note.md.vswp"));
+    ASSERT_EQ(vxcore_node_move_managed(ctx, book, "note.md", "Dest"), VXCORE_OK);
+    ASSERT(path_exists(root + "/other.png"));
+    ASSERT_FALSE(path_exists(root + "/Dest/other.png"));
+    ASSERT_FALSE(path_exists(assets));
+    std::ifstream(utf8_to_fs_path(target + "/owned.png")) >> bytes;
+    ASSERT_EQ(bytes, "owned");
+    char *path = nullptr;
+    ASSERT_EQ(vxcore_node_get_path_by_id(ctx, book, file, &path), VXCORE_OK);
+    ASSERT_EQ(std::string(path), "Dest/note.md");
+    vxcore_string_free(path);
+    vxcore_string_free(file);
+    vxcore_string_free(folder);
+    vxcore_string_free(book);
+    vxcore_context_destroy(ctx);
+    cleanup_test_dir(root);
+  }
+  return 0;
+}
+
 int test_node_move_file() {
   std::cout << "  Running test_node_move_file..." << std::endl;
   cleanup_test_dir(get_test_path("test_node_move_file_nb"));
@@ -1075,6 +1124,7 @@ int main() {
   RUN_TEST(test_node_rename_case_only);
 #endif
   RUN_TEST(test_node_move_file);
+  RUN_TEST(test_managed_note_move_owns_only_uuid_assets);
   RUN_TEST(test_node_move_folder);
   RUN_TEST(test_node_copy_file);
   RUN_TEST(test_node_copy_folder);

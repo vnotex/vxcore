@@ -33,6 +33,16 @@ namespace {
 
 namespace fs = std::filesystem;
 
+constexpr const char *kStructuralChange = "structure.dirty";
+
+bool ValidCacheEntry(const fs::path &entry, const std::string &path) {
+  if (entry.filename() == kStructuralChange) return path == "1";
+  return !path.empty() && entry.stem() == webdav::HashBytes(path) &&
+         !PathFromUtf8(path).has_root_path() &&
+         path.find_first_of(":\\\0", 0, 3) == std::string::npos && path == CleanPath(path) &&
+         path != ".." && path.rfind("../", 0) != 0;
+}
+
 // Transfers, note-link saves, encryption and imports leave private transaction
 // directories. Only the desktop may resolve them. The shared encryption parent
 // can legitimately remain empty after the last transaction completes.
@@ -40,14 +50,7 @@ bool RecoveryPending(const fs::path &metadata) {
   const auto imports = metadata / "vx_import";
   const auto status = private_io::Status(imports);
   if (status.exists && (!status.directory || !private_io::IsEmpty(imports))) return true;
-  const auto transfers = metadata / "vx_transfer";
-  if (!private_io::Exists(transfers)) return false;
-  for (const auto &entry : fs::directory_iterator(transfers)) {
-    if (entry.path().filename() != "encryption" || !private_io::IsDirectory(entry.path()) ||
-        !private_io::IsEmpty(entry.path()))
-      return true;
-  }
-  return false;
+  return BundledNotebook::TransferPending(metadata);
 }
 
 // The local profile already exists. Flush the directory entry as well as the
@@ -208,6 +211,17 @@ VxCoreError RemoveRecycleBinEntry(const fs::path &path, const std::atomic_bool &
 }  // namespace
 
 const char *BundledNotebook::kMetadataFolderName = "vx_notebook";
+
+bool BundledNotebook::TransferPending(const fs::path &metadata) {
+  const auto transfers = metadata / "vx_transfer";
+  if (!private_io::Exists(transfers)) return false;
+  for (const auto &entry : fs::directory_iterator(transfers)) {
+    if (entry.path().filename() != "encryption" || !private_io::IsDirectory(entry.path()) ||
+        !private_io::IsEmpty(entry.path()))
+      return true;
+  }
+  return false;
+}
 
 BundledNotebook::BundledNotebook(const std::string &local_data_folder,
                                  const std::string &root_folder)
@@ -377,10 +391,11 @@ VxCoreError BundledNotebook::Open(const std::string &local_data_folder,
     // Continue anyway - tags will be synced on next open or RebuildCache
   }
 
-  // Headless writes use a private in-memory index. Refresh only touched folders
-  // before desktop buffer restoration or a first UUID lookup can see stale rows.
+  // Refresh the persistent index before restoring buffers or serving UUIDs.
+  // Structural changes can invalidate every path in a moved subtree.
+  bool structural = false;
   try {
-    err = notebook->RefreshOfflineCache();
+    err = notebook->RefreshOfflineCache(structural);
   } catch (const webdav::Failure &failure) {
     err = failure.error;
   } catch (const fs::filesystem_error &) {
@@ -388,6 +403,7 @@ VxCoreError BundledNotebook::Open(const std::string &local_data_folder,
   }
   if (err != VXCORE_OK) {
     VXCORE_LOG_WARN("Offline metadata refresh pending: error=%d", err);
+    if (structural) return err;
   }
 
   out_notebook = std::move(notebook);
@@ -449,6 +465,56 @@ VxCoreError BundledNotebook::PendingOfflineSync(std::string &generation, const c
   return FlushDirectory(path.parent_path(), FileAccess::kPrivate);
 }
 
+VxCoreError BundledNotebook::CheckOwnerState(bool closing) const {
+  if (RecoveryPending(PathFromUtf8(GetMetadataFolder()))) return VXCORE_ERR_INVALID_STATE;
+  if ((closing || !config_.sync_enabled) && private_io::Exists(OfflineSyncPath()))
+    return VXCORE_ERR_INVALID_STATE;
+  const auto cache = OfflineCacheDirectory();
+  bool valid = true;
+  if (private_io::Exists(cache)) {
+    private_io::VisitDirectory(cache, [&](const fs::path &entry) {
+      if (entry.extension() == ".dirty" &&
+          !ValidCacheEntry(entry, webdav::ReadBytes(entry, 128 * 1024, FileAccess::kPrivate)))
+        valid = false;
+    });
+  }
+  if (!valid) return VXCORE_ERR_INVALID_STATE;
+  return closing ? CheckNotebookSyncReconfiguration(GetMetadataFolder()) : VXCORE_OK;
+}
+
+VxCoreError BundledNotebook::ValidateIndex() {
+  // Validate all authoritative metadata paths and IDs before a recursive load.
+  std::vector<std::string> ids;
+  return static_cast<BundledFolderManager *>(GetFolderManager())->CollectAllNodeIds(ids);
+}
+
+VxCoreError BundledNotebook::PrepareOwnerMutation(VxCoreDavUrlNormalizer normalize) {
+  auto error = ValidateIndex();
+  if (error != VXCORE_OK) return error;
+  error = RecordOfflineWrite({}, normalize);
+  if (error != VXCORE_OK) return error;
+
+  // Discovery's filtered folder objects must never be written back. Warm the
+  // private DB from complete authoritative configs, including any M6 edits.
+  // Keep legacy tag timestamp backfill disabled until preparation is complete.
+  auto *folders = static_cast<BundledFolderManager *>(GetFolderManager());
+  folders->ClearCache();
+  struct RestoreDiscovery {
+    bool &flag;
+    ~RestoreDiscovery() { flag = true; }
+  };
+  {
+    RestoreDiscovery restore{headless_};
+    headless_ = false;
+    error = folders->SyncMetadataStoreFromConfigs();
+  }
+  if (error != VXCORE_OK) return error;
+  ResetTagIndex();
+  error = SyncTagsToMetadataStore(true);
+  if (error != VXCORE_OK) folders->ClearCache();
+  return error;
+}
+
 VxCoreError BundledNotebook::RecordOfflineWrite(const std::string &path,
                                                 VxCoreDavUrlNormalizer normalize) {
   if (RecoveryPending(PathFromUtf8(GetMetadataFolder()))) return VXCORE_ERR_BUSY;
@@ -458,13 +524,14 @@ VxCoreError BundledNotebook::RecordOfflineWrite(const std::string &path,
       SyncRouteIdentity(config_.sync_backend, config_.sync_remote_url, normalize);
   error = CheckOfflineRoute(destination, normalize);
   if (error != VXCORE_OK) return error;
-  const auto parent = SplitPath(path).first;
-  const auto *folders = static_cast<BundledFolderManager *>(GetFolderManager());
-  FileIdentity config;
-  error = GetFileIdentity(PathFromUtf8(folders->TransferGetConfigPath(parent)), config,
-                          FileAccess::kPrivate);
-  if (error != VXCORE_OK) return error;
-  if (config.directory || config.links != 1) return VXCORE_ERR_UNSUPPORTED;
+  if (!path.empty()) {
+    const auto *folders = static_cast<BundledFolderManager *>(GetFolderManager());
+    FileIdentity config;
+    error = GetFileIdentity(PathFromUtf8(folders->TransferGetConfigPath(SplitPath(path).first)),
+                            config, FileAccess::kPrivate);
+    if (error != VXCORE_OK) return error;
+    if (config.directory || config.links != 1) return VXCORE_ERR_UNSUPPORTED;
+  }
 
   const auto cache = OfflineCacheDirectory();
   error = EnsureOfflineDirectory(cache.parent_path());
@@ -480,25 +547,40 @@ VxCoreError BundledNotebook::RecordOfflineWrite(const std::string &path,
   }
   error = EnsureOfflineDirectory(cache);
   if (error != VXCORE_OK) return error;
+  if (path.empty()) return WriteFileAtomic(cache / kStructuralChange, "1", FileAccess::kPrivate);
   return WriteFileAtomic(cache / (webdav::HashBytes(path) + ".dirty"), path, FileAccess::kPrivate);
 }
 
-VxCoreError BundledNotebook::RefreshOfflineCache() {
+VxCoreError BundledNotebook::RefreshOfflineCache(bool &structural_change) {
   const auto directory = OfflineCacheDirectory();
   if (!private_io::Exists(directory)) return VXCORE_OK;
   auto *folders = static_cast<BundledFolderManager *>(GetFolderManager());
   std::unordered_set<std::string> refreshed;
   std::vector<fs::path> entries;
   private_io::VisitDirectory(directory, [&](const fs::path &entry) {
+    if (entry.filename() == kStructuralChange) structural_change = true;
     if (entry.extension() == ".dirty") entries.push_back(entry);
   });
+  const auto structural = directory / kStructuralChange;
+  if (structural_change) {
+    if (!ValidCacheEntry(structural, webdav::ReadBytes(structural, 1, FileAccess::kPrivate)))
+      return VXCORE_ERR_INVALID_STATE;
+    auto error = ValidateIndex();
+    if (error != VXCORE_OK) return error;
+    error = RebuildCache();
+    if (error != VXCORE_OK) return error;
+    // This generation supersedes file intents even when their old parents
+    // no longer exist. Remove the full invalidation last for crash safety.
+    for (const auto &entry : entries) {
+      if (entry.filename() != kStructuralChange) private_io::Remove(entry);
+    }
+    private_io::Remove(structural);
+    if (private_io::IsEmpty(directory)) private_io::Remove(directory);
+    return VXCORE_OK;
+  }
   for (const auto &entry : entries) {
     const auto path = webdav::ReadBytes(entry, 128 * 1024, FileAccess::kPrivate);
-    if (entry.stem() != webdav::HashBytes(path) || path.empty() ||
-        PathFromUtf8(path).has_root_path() ||
-        path.find_first_of(":\\\0", 0, 3) != std::string::npos || path != CleanPath(path) ||
-        path == ".." || path.rfind("../", 0) == 0)
-      return VXCORE_ERR_INVALID_STATE;
+    if (!ValidCacheEntry(entry, path)) return VXCORE_ERR_INVALID_STATE;
     const auto parent = SplitPath(path).first;
     if (refreshed.insert(parent).second) {
       // A cold cache needs the ancestor UUID chain, but not unrelated subtrees.
@@ -575,6 +657,24 @@ VxCoreError BundledNotebook::UpdateConfig(const NotebookConfig &config) {
   return PersistConfig(config, false);
 }
 
+std::string BundledNotebook::SerializeConfig(const nlohmann::json &persisted) {
+  auto serialized = persisted.dump(2);
+#ifdef _WIN32
+  // Preserve the previous text-mode stream's formatting newlines on Windows.
+  // JSON string newlines are escaped and must remain untouched.
+  std::string windows_serialized;
+  windows_serialized.reserve(serialized.size() +
+                             std::count(serialized.cbegin(), serialized.cend(), '\n'));
+  for (const char ch : serialized) {
+    if (ch == '\n') windows_serialized += '\r';
+    windows_serialized += ch;
+  }
+  return windows_serialized;
+#else
+  return serialized;
+#endif
+}
+
 VxCoreError BundledNotebook::PersistConfig(const NotebookConfig &config,
                                            bool update_encryption_marker) {
   if (CheckWritable() != VXCORE_OK) { return CheckWritable(); }
@@ -610,34 +710,11 @@ VxCoreError BundledNotebook::PersistConfig(const NotebookConfig &config,
     const auto fields = candidate.ToJson();
     const bool tags_changed = metadata_store_ && persisted[kJsonKeyTags] != fields.at(kJsonKeyTags);
     persisted.update(fields);
-    auto serialized = persisted.dump(2);
-#ifdef _WIN32
-    // Preserve the previous text-mode stream's formatting newlines on Windows.
-    // JSON string newlines are escaped and must remain untouched.
-    std::string windows_serialized;
-    windows_serialized.reserve(serialized.size() +
-                               std::count(serialized.cbegin(), serialized.cend(), '\n'));
-    for (const char ch : serialized) {
-      if (ch == '\n') windows_serialized += '\r';
-      windows_serialized += ch;
-    }
-    serialized = std::move(windows_serialized);
-#endif
-    const auto error = WriteFileAtomic(PathFromUtf8(GetConfigPath()), serialized);
+    const auto error = WriteFileAtomic(PathFromUtf8(GetConfigPath()), SerializeConfig(persisted));
     if (error != VXCORE_OK) return error;
     config_ = std::move(candidate);
-    // Two edits can share a millisecond. Compare the actual definitions, not just the stamp.
-    if (tags_changed && SyncTagsToMetadataStore(true) != VXCORE_OK) {
-      VXCORE_LOG_WARN("Tag cache refresh failed after configuration publication");
-    }
-
-    // Nullptr guard: event_manager_ is inherited from Notebook (T2). It is
-    // nullptr during BundledNotebook::Create's InitOnCreation pass (before
-    // NotebookManager wires it via SetEventManager), so calling Emit
-    // unconditionally would crash on notebook creation.
-    if (event_manager_ != nullptr) {
-      event_manager_->Emit(events::kNotebookConfigChanged, {{kJsonKeyNotebookId, config_.id}});
-    }
+    // Ordinary config edits retain their best-effort cache policy.
+    OnConfigPublished(tags_changed);
     return VXCORE_OK;
   } catch (const nlohmann::json::exception &) {
     return VXCORE_ERR_JSON_SERIALIZE;

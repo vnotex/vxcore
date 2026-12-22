@@ -159,16 +159,18 @@ VXCORE_API const char *vxcore_error_message(VxCoreError error) {
 namespace vxcore {
 
 static VxCoreError FinishStartup(VxCoreContext *ctx, bool headless = false,
-                                 const char *const *notebook_ids = nullptr, size_t count = 0) {
+                                 const char *const *notebook_ids = nullptr, size_t count = 0,
+                                 ConfigManager::OwnerMode owner = ConfigManager::OwnerMode::None) {
   if (ctx->startup != VxCoreContext::Startup::Pending) return VXCORE_ERR_INVALID_STATE;
   ctx->startup = VxCoreContext::Startup::Starting;
+  if (owner != ConfigManager::OwnerMode::None && !ctx->admission) return VXCORE_ERR_INVALID_STATE;
   // One-shot explicit registration of built-in sync backends. Idempotent
   // (first-wins inside SyncBackendRegistry::Register) so safe to call on
   // every context_create. Replaces the previous static-init token in
   // git_sync_backend.cpp which MSVC /OPT:REF dead-stripped from vnote.exe.
   vxcore::RegisterBuiltinBackends(vxcore::SyncBackendRegistry::Instance());
 
-  VxCoreError err = ctx->config_manager->LoadConfigs(headless);
+  VxCoreError err = ctx->config_manager->LoadConfigs(headless, owner);
   if (err != VXCORE_OK) {
     return err;
   }
@@ -273,8 +275,9 @@ VXCORE_API VxCoreError vxcore_context_set_notebook_admission(VxCoreContextHandle
   return VXCORE_OK;
 }
 
-static VxCoreError FinishContextStartup(VxCoreContextHandle context, bool headless,
-                                        const char *const *notebook_ids, size_t count) {
+static VxCoreError FinishContextStartup(
+    VxCoreContextHandle context, bool headless, const char *const *notebook_ids, size_t count,
+    vxcore::ConfigManager::OwnerMode owner = vxcore::ConfigManager::OwnerMode::None) {
   if (!context) return VXCORE_ERR_NULL_POINTER;
   auto *ctx = reinterpret_cast<vxcore::VxCoreContext *>(context);
   if (!notebook_ids && count) return VXCORE_ERR_NULL_POINTER;
@@ -283,9 +286,11 @@ static VxCoreError FinishContextStartup(VxCoreContextHandle context, bool headle
     if (!*notebook_ids[i]) return VXCORE_ERR_INVALID_PARAM;
   }
   try {
-    return vxcore::FinishStartup(ctx, headless, notebook_ids, count);
+    return vxcore::FinishStartup(ctx, headless, notebook_ids, count, owner);
   } catch (const std::bad_alloc &) {
     return VXCORE_ERR_OUT_OF_MEMORY;
+  } catch (const std::filesystem::filesystem_error &) {
+    return VXCORE_ERR_IO;
   } catch (...) {
     return VXCORE_ERR_UNKNOWN;
   }
@@ -299,6 +304,13 @@ VXCORE_API VxCoreError vxcore_context_finish_headless_startup(VxCoreContextHandl
                                                               const char *const *notebook_ids,
                                                               size_t count) {
   return FinishContextStartup(context, true, notebook_ids, count);
+}
+
+VXCORE_API VxCoreError vxcore_context_finish_owner_startup(VxCoreContextHandle context,
+                                                           bool registration) {
+  using Mode = vxcore::ConfigManager::OwnerMode;
+  return FinishContextStartup(context, true, nullptr, 0,
+                              registration ? Mode::Registration : Mode::Mutation);
 }
 
 VXCORE_API void vxcore_context_destroy(VxCoreContextHandle context) {

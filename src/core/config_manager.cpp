@@ -53,7 +53,8 @@ std::string ConfigManager::GetDataPathInTestMode() {
   return PathToUtf8(std::filesystem::temp_directory_path() / kTestConfigFolderName);
 }
 
-VxCoreError ConfigManager::LoadConfigs(bool headless) {
+VxCoreError ConfigManager::LoadConfigs(bool headless, OwnerMode owner) {
+  owner_mode_ = owner;
   headless_ = headless;
   VXCORE_LOG_DEBUG("Loading configs");
 
@@ -78,7 +79,10 @@ VxCoreError ConfigManager::LoadConfigs(bool headless) {
 
   nlohmann::json session_json = nlohmann::json::object();
   auto session_config_path = local_data_path_ / kSessionConfigFileName;
-  if (load_session_config_ && std::filesystem::exists(session_config_path)) {
+  if (owner != OwnerMode::None) {
+    err = ReadRegistrationSession(session_json);
+    if (err != VXCORE_OK) return err;
+  } else if (load_session_config_ && std::filesystem::exists(session_config_path)) {
     VXCORE_LOG_DEBUG("Loading session config: %s", PathToUtf8(session_config_path).c_str());
     err = LoadJsonFile(session_config_path, session_json);
     if (err != VXCORE_OK) {
@@ -155,6 +159,43 @@ VxCoreError ConfigManager::SaveConfig() {
     return VXCORE_ERR_JSON_SERIALIZE;
   } catch (...) {
     VXCORE_LOG_ERROR("Unknown error while saving config");
+    return VXCORE_ERR_IO;
+  }
+}
+
+VxCoreError ConfigManager::ReadRegistrationSession(nlohmann::json &session) const {
+  if (!load_session_config_ || local_data_path_.empty()) return VXCORE_ERR_INVALID_STATE;
+  const auto path = local_data_path_ / kSessionConfigFileName;
+  const auto status = private_io::Status(path);
+  if (!status.exists) {
+    if (!session_config_.notebooks.empty()) return VXCORE_ERR_IO;
+    session = nlohmann::json::object();
+  } else {
+    if (!status.regular) return VXCORE_ERR_IO;
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return VXCORE_ERR_IO;
+    session = nlohmann::json::parse(stream, nullptr, false);
+    if (stream.bad()) return VXCORE_ERR_IO;
+    if (!session.is_object()) return VXCORE_ERR_JSON_PARSE;
+  }
+  if (!session.contains("notebooks")) session["notebooks"] = nlohmann::json::array();
+  return session.at("notebooks").is_array() ? VXCORE_OK : VXCORE_ERR_JSON_PARSE;
+}
+
+VxCoreError ConfigManager::SaveRegistrationSession(const nlohmann::json &session) {
+  if (!CanRegister()) return VXCORE_ERR_READ_ONLY;
+  try {
+    // Match SaveSessionConfig's atomic replacement contract: an error cannot
+    // mean a published registration whose metadata the caller should discard.
+    const auto path = local_data_path_ / kSessionConfigFileName;
+    private_io::Validate(path, true);
+    const auto error = WriteFileAtomic(path, session.dump(2));
+    return error == VXCORE_ERR_PERMISSION_DENIED ? VXCORE_ERR_IO : error;
+  } catch (const std::bad_alloc &) {
+    return VXCORE_ERR_OUT_OF_MEMORY;
+  } catch (const nlohmann::json::exception &) {
+    return VXCORE_ERR_JSON_SERIALIZE;
+  } catch (const std::filesystem::filesystem_error &) {
     return VXCORE_ERR_IO;
   }
 }

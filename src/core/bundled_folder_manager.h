@@ -87,7 +87,11 @@ class BundledFolderManager : public FolderManager {
   VxCoreError RenameFile(const std::string &file_path, const std::string &new_name) override;
 
   VxCoreError MoveFile(const std::string &src_file_path,
-                       const std::string &dest_folder_path) override;
+                       const std::string &dest_folder_path) override {
+    return MoveFile(src_file_path, dest_folder_path, false);
+  }
+  VxCoreError MoveFile(const std::string &src_file_path, const std::string &dest_folder_path,
+                       bool managed);
 
   VxCoreError CopyFile(const std::string &src_file_path, const std::string &dest_folder_path,
                        const std::string &new_name, std::string &out_file_id) override;
@@ -158,6 +162,8 @@ class BundledFolderManager : public FolderManager {
   // Never calls SyncFolderToStore or traverses unrelated folders.
   VxCoreError ReadFileRecordDirect(const std::string &file_path, FileRecord &out_record,
                                    std::string *out_parent_id = nullptr) const;
+  VxCoreError ReadFolderConfigDirect(const std::string &folder_path,
+                                     FolderConfig &out_config) const;
   // Side-effect-free, disk-authoritative node type detection for bundled paths.
   // Reads only the parent/target vx.json directly without cache or MetadataStore mutation.
   VxCoreError DetectNodeTypeDirect(const std::string &path, NodeType &out_type) const;
@@ -228,6 +234,8 @@ class BundledFolderManager : public FolderManager {
                                      bool allow_missing_config);
 
  private:
+  struct FolderEdit;
+  VxCoreError PrepareFolderEdit(const std::string &folder_path, FolderEdit &edit);
   VxCoreError ChangeFile(const std::string &folder, const std::string &old_name,
                          const std::string &name, std::string *out_id);
   VxCoreError RecycleProtectedNode(const std::string &path, bool folder);

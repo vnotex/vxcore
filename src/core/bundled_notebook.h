@@ -23,6 +23,8 @@ class BundledNotebook : public Notebook {
                           const std::string *downloaded_id = nullptr);
 
   VxCoreError UpdateConfig(const NotebookConfig &config) override;
+  static std::string SerializeConfig(const nlohmann::json &persisted);
+  static bool TransferPending(const std::filesystem::path &metadata);
   VxCoreError RebuildCache() override;
   // Caller owns the apply reservation and metadata DB thread; never rewrites config files.
   VxCoreError ReloadAfterSync();
@@ -40,8 +42,12 @@ class BundledNotebook : public Notebook {
 
  private:
   friend class NotebookManager;
+  VxCoreError PrepareOwnerMutation(VxCoreDavUrlNormalizer normalize);
+  VxCoreError CheckOwnerState(bool closing) const;
+  VxCoreError ValidateIndex();
+  // An empty path denotes a structural change, invalidating the entire derived index.
   VxCoreError RecordOfflineWrite(const std::string &path, VxCoreDavUrlNormalizer normalize);
-  VxCoreError RefreshOfflineCache();
+  VxCoreError RefreshOfflineCache(bool &structural);
   VxCoreError CheckOfflineRoute(const std::string &destination,
                                 VxCoreDavUrlNormalizer normalize) const;
   std::filesystem::path OfflineCacheDirectory() const;
