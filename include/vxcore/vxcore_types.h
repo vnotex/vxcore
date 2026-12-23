@@ -80,6 +80,12 @@ typedef enum {
 // repeat for a root and can run on worker threads; do not reenter the context.
 typedef int (*VxCoreNotebookAdmission)(const char *root, void *userdata);
 
+// All arguments are borrowed for this call only. Pass the canonical UTF-8 URL to
+// set_url synchronously, or omit the call for an invalid URL. No credentials or
+// Git remotes are supplied. This never changes notebook or transport settings.
+typedef void (*VxCoreDavUrlNormalizer)(const char *backend, const char *url,
+                                       void (*set_url)(const char *, void *), void *data);
+
 // Runtime-only, leaf-first bounded DER chain (16 certificates / 1 MiB total).
 // Only VXCORE_OK accepts trust. Hostname checks remain independently enabled.
 // Pointers are borrowed only during this callback, which must not reenter core.

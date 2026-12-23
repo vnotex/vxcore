@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "vxcore/vxcore.h"
+#include "vxcore/vxcore_types.h"
 
 namespace vxcore {
 

@@ -63,11 +63,6 @@ VXCORE_API VxCoreError vxcore_notebook_prepare_owner_mutation(VxCoreContextHandl
 // Optional DAV destination spelling policy for offline sync. Install the same
 // policy on the ready CLI and desktop contexts before any writes or registration.
 // The function must outlive the context and be safe on owner and worker threads.
-// All arguments are borrowed for this call only. Pass the canonical UTF-8 URL to
-// set_url synchronously, or omit the call for an invalid URL. No credentials or
-// Git remotes are supplied. This never changes notebook or transport settings.
-typedef void (*VxCoreDavUrlNormalizer)(const char *backend, const char *url,
-                                       void (*set_url)(const char *, void *), void *data);
 VXCORE_API VxCoreError vxcore_context_set_dav_url_normalizer(VxCoreContextHandle context,
                                                              VxCoreDavUrlNormalizer normalize);
 
