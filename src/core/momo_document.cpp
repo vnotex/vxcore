@@ -323,9 +323,13 @@ std::string ParseCreatedAtFromHeading(const std::string &heading) {
 
 std::string FormatEntry(const std::string &heading, const std::string &id, bool is_draft,
                         const std::string &sanitized_body, const std::string &line_ending,
-                        const std::string &modified_at = "") {
+                        const std::string &modified_at = "",
+                        const std::string &fallback_created_at = "") {
   nlohmann::json meta = nlohmann::json::object();
   meta["id"] = id;
+  if (!fallback_created_at.empty()) {
+    meta["createdAt"] = fallback_created_at;
+  }
   if (!modified_at.empty()) {
     meta["modifiedAt"] = modified_at;
   }
@@ -895,6 +899,136 @@ std::string MomoDocument::AppendMemo(const std::string &source, const std::strin
   const std::string sanitized = SanitizeMemoBody(body, line_ending);
   const std::string entry = FormatEntry(heading, use_id, false, sanitized, line_ending);
   return JoinWithEntry(prefix, entry, line_ending);
+}
+
+namespace {
+
+bool HasAmbiguousReservedBoundary(const std::string &source, size_t start_offset,
+                                  size_t end_offset) {
+  if (start_offset >= end_offset || end_offset > source.size()) {
+    return false;
+  }
+  const std::string range = source.substr(start_offset, end_offset - start_offset);
+  const auto lines = SplitLines(range);
+  FenceState fence;
+  bool saw_marker_in_fence = false;
+  // Lines 0 and 1 are this entry's own heading and metadata comment.
+  for (size_t i = 2; i < lines.size(); ++i) {
+    const std::string line = range.substr(lines[i].start, lines[i].end - lines[i].start);
+    const bool was_in_fence = fence.active;
+    UpdateFenceState(line, fence);
+    if (!was_in_fence && fence.active) {
+      saw_marker_in_fence = false;
+      continue;
+    }
+    if (was_in_fence && !fence.active) {
+      // Properly closed fence: any markers inside were legitimate code examples.
+      saw_marker_in_fence = false;
+      continue;
+    }
+    const std::string trimmed = TrimAscii(line);
+    const bool is_reserved =
+        trimmed.rfind("<!-- momo-item:", 0) == 0 || trimmed.rfind("<!-- momo-draft-end", 0) == 0;
+    if (is_reserved) {
+      if (fence.active) {
+        saw_marker_in_fence = true;
+      } else {
+        return true;
+      }
+    }
+  }
+  return fence.active && saw_marker_in_fence;
+}
+
+const MomoItem *FindUniqueFinalizedTarget(const MomoDocument &doc, const std::string &source,
+                                          const std::string &id,
+                                          const std::optional<TrailingDraftSpan> &trailing_draft) {
+  if (trailing_draft.has_value() && trailing_draft->item.id == id) {
+    return nullptr;
+  }
+  const MomoItem *target = nullptr;
+  size_t match_count = 0;
+  for (const auto &item : doc.items) {
+    if (item.id == id) {
+      target = &item;
+      ++match_count;
+    }
+  }
+  if (match_count != 1 || !target || target->is_draft ||
+      target->start_offset > target->end_offset || target->end_offset > source.size()) {
+    return nullptr;
+  }
+  if (trailing_draft.has_value() && target->end_offset > trailing_draft->item.start_offset) {
+    return nullptr;
+  }
+  if (HasAmbiguousReservedBoundary(source, target->start_offset, target->end_offset)) {
+    return nullptr;
+  }
+  return target;
+}
+
+}  // namespace
+
+std::optional<std::string> MomoDocument::UpdateMemo(const std::string &source,
+                                                    const std::string &id, const std::string &body,
+                                                    const std::string &modified_at) {
+  if (id.empty() || TrimAscii(body).empty()) {
+    return std::nullopt;
+  }
+  const MomoDocument doc = Parse(source);
+  const auto trailing_draft = FindTrailingDraftSpan(source);
+
+  const MomoItem *target = FindUniqueFinalizedTarget(doc, source, id, trailing_draft);
+  if (!target) {
+    return std::nullopt;
+  }
+
+  const std::string line_ending = doc.line_ending;
+  const std::string use_modified_at =
+      !modified_at.empty() ? modified_at : FormatCurrentTimestampUtc();
+  const std::string sanitized = SanitizeMemoBody(body, line_ending);
+  const std::string fallback_created_at =
+      ParseCreatedAtFromHeading(target->heading).empty() ? target->created_at : std::string();
+  const std::string replacement = FormatEntry(target->heading, target->id, false, sanitized,
+                                              line_ending, use_modified_at, fallback_created_at);
+
+  // Half-open [start_offset, end_offset) preserves suffix starting at end_offset.
+  const std::string prefix = source.substr(0, target->start_offset);
+  const std::string suffix = source.substr(target->end_offset);
+  std::string result = prefix + replacement;
+  if (!suffix.empty()) {
+    result += line_ending;
+    result += suffix;
+  }
+  return result;
+}
+
+std::optional<std::string> MomoDocument::DeleteMemo(const std::string &source,
+                                                    const std::string &id) {
+  if (id.empty()) {
+    return std::nullopt;
+  }
+  const MomoDocument doc = Parse(source);
+  const auto trailing_draft = FindTrailingDraftSpan(source);
+
+  const MomoItem *target = FindUniqueFinalizedTarget(doc, source, id, trailing_draft);
+  if (!target) {
+    return std::nullopt;
+  }
+
+  const std::string prefix = source.substr(0, target->start_offset);
+  const std::string suffix = source.substr(target->end_offset);
+  if (prefix.empty()) {
+    return suffix;
+  }
+  if (suffix.empty()) {
+    const std::string trimmed = TrimTrailingNewlines(prefix);
+    if (trimmed.empty()) {
+      return std::string();
+    }
+    return trimmed + doc.line_ending;
+  }
+  return prefix + suffix;
 }
 
 }  // namespace vxcore

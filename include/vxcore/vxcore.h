@@ -2328,6 +2328,20 @@ VXCORE_API VxCoreError vxcore_momo_append_memo(const char *source, size_t source
                                                const char *created_at, const char *id,
                                                char **out_content);
 
+// Updates a finalized (non-draft) memo identified by unique |id| in place, preserving
+// its UTC heading and surrounding memos/trailing draft, and recording |modified_at|
+// (or current UTC when NULL/empty). Returns VXCORE_ERR_NOT_FOUND if |id| is absent,
+// ambiguous, a draft, or overlaps a trailing draft.
+VXCORE_API VxCoreError vxcore_momo_update_memo(const char *source, size_t source_len,
+                                               const char *id, size_t id_len, const char *body,
+                                               size_t body_len, const char *modified_at,
+                                               char **out_content);
+
+// Deletes a finalized (non-draft) memo identified by unique |id| cleanly while
+// preserving surrounding memos and any trailing draft.
+VXCORE_API VxCoreError vxcore_momo_delete_memo(const char *source, size_t source_len,
+                                               const char *id, size_t id_len, char **out_content);
+
 VXCORE_API void vxcore_string_free(char *str);
 
 #ifdef __cplusplus

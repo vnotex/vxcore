@@ -50,6 +50,18 @@ struct MomoDocument {
   // finalized memo, or appends a new finalized memo at the end of |source|.
   static std::string AppendMemo(const std::string &source, const std::string &body,
                                 const std::string &created_at = "", const std::string &id = "");
+
+  // Updates a finalized (non-draft) memo identified by unique |id| in place,
+  // preserving its UTC heading and surrounding content/trailing draft, and
+  // recording |modified_at| (or current UTC when empty). Returns nullopt if
+  // |id| is missing, ambiguous (duplicate), a draft, or overlaps a trailing draft.
+  static std::optional<std::string> UpdateMemo(const std::string &source, const std::string &id,
+                                               const std::string &body,
+                                               const std::string &modified_at = "");
+
+  // Deletes a finalized (non-draft) memo identified by unique |id| cleanly,
+  // preserving surrounding memos and any trailing draft byte-for-byte.
+  static std::optional<std::string> DeleteMemo(const std::string &source, const std::string &id);
 };
 
 }  // namespace vxcore

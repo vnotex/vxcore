@@ -301,6 +301,177 @@ int test_draft_survives_lf_to_crlf_conversion() {
   return 0;
 }
 
+int test_update_and_delete_memo() {
+  std::string doc = CallAppendMemo("", "First #a", "2026-12-28T08:00:00Z", "m-1");
+  doc = CallAppendMemo(doc, "Second #b", "2026-12-28T09:00:00Z", "m-2");
+  doc = CallAppendMemo(doc, "Third #c", "2026-12-28T10:00:00Z", "m-3");
+  doc = CallSaveDraft(doc, "Active draft #wip", "2026-12-28T11:00:00Z", "d-1");
+
+  // Update middle memo: preserves heading/createdAt, sets modifiedAt, keeps draft intact.
+  char *out = nullptr;
+  ASSERT_EQ(vxcore_momo_update_memo(doc.data(), doc.size(), "m-2", 3, "Second edited #b2", 17,
+                                    "2026-12-28T12:00:00Z", &out),
+            VXCORE_OK);
+  ASSERT_NOT_NULL(out);
+  doc = std::string(out);
+  vxcore_string_free(out);
+
+  const json after_update = CallParse(doc);
+  ASSERT_EQ(after_update["items"].size(), static_cast<size_t>(4));
+  ASSERT_EQ(after_update["items"][0]["body"], "First #a");
+  ASSERT_EQ(after_update["items"][1]["id"], "m-2");
+  ASSERT_EQ(after_update["items"][1]["createdAt"], "2026-12-28T09:00:00Z");
+  ASSERT_EQ(after_update["items"][1]["modifiedAt"], "2026-12-28T12:00:00Z");
+  ASSERT_EQ(after_update["items"][1]["body"], "Second edited #b2");
+  ASSERT_EQ(after_update["items"][1]["tags"], json::array({"b2"}));
+  ASSERT_EQ(after_update["items"][2]["body"], "Third #c");
+  const json draft_after_update = CallReadDraft(doc);
+  ASSERT_TRUE(draft_after_update.is_object());
+  ASSERT_EQ(draft_after_update["id"], "d-1");
+  ASSERT_EQ(draft_after_update["body"], "Active draft #wip");
+
+  // Reject updating/deleting a draft, unknown id, or embedded NUL in id.
+  const char nul_id[] = {'m', '\0', '1'};
+  out = reinterpret_cast<char *>(0x1);
+  ASSERT_EQ(vxcore_momo_update_memo(doc.data(), doc.size(), nul_id, sizeof(nul_id), "X", 1, nullptr,
+                                    &out),
+            VXCORE_ERR_INVALID_PARAM);
+  ASSERT_NULL(out);
+  ASSERT_EQ(vxcore_momo_delete_memo(doc.data(), doc.size(), nul_id, sizeof(nul_id), &out),
+            VXCORE_ERR_INVALID_PARAM);
+  ASSERT_NULL(out);
+  ASSERT_EQ(vxcore_momo_update_memo(doc.data(), doc.size(), "d-1", 3, "Nope", 4, nullptr, &out),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_NULL(out);
+  ASSERT_EQ(vxcore_momo_delete_memo(doc.data(), doc.size(), "d-1", 3, &out), VXCORE_ERR_NOT_FOUND);
+  ASSERT_NULL(out);
+  ASSERT_EQ(vxcore_momo_delete_memo(doc.data(), doc.size(), "missing", 7, &out),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_NULL(out);
+
+  // Delete first, then last finalized memo; draft stays valid throughout.
+  ASSERT_EQ(vxcore_momo_delete_memo(doc.data(), doc.size(), "m-1", 3, &out), VXCORE_OK);
+  doc = std::string(out);
+  vxcore_string_free(out);
+  ASSERT_EQ(vxcore_momo_delete_memo(doc.data(), doc.size(), "m-3", 3, &out), VXCORE_OK);
+  doc = std::string(out);
+  vxcore_string_free(out);
+
+  const json after_delete = CallParse(doc);
+  ASSERT_EQ(after_delete["items"].size(), static_cast<size_t>(2));
+  ASSERT_EQ(after_delete["items"][0]["id"], "m-2");
+  ASSERT_EQ(after_delete["items"][1]["id"], "d-1");
+  ASSERT_TRUE(after_delete["items"][1]["isDraft"].get<bool>());
+  ASSERT_EQ(CallReadDraft(doc)["body"], "Active draft #wip");
+
+  // Reject duplicate finalized IDs (fail closed).
+  const std::string dup =
+      "## 2026-12-28 08:00:00\n<!-- momo-item: {\"id\":\"dup\"} -->\n\nOne\n\n"
+      "## 2026-12-28 09:00:00\n<!-- momo-item: {\"id\":\"dup\"} -->\n\nTwo\n";
+  ASSERT_EQ(vxcore_momo_update_memo(dup.data(), dup.size(), "dup", 3, "X", 1, nullptr, &out),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_EQ(vxcore_momo_delete_memo(dup.data(), dup.size(), "dup", 3, &out), VXCORE_ERR_NOT_FOUND);
+
+  // Reject mutating a memo whose unclosed manual fence swallows a validated trailing draft.
+  const std::string unclosed_with_draft = CallSaveDraft(
+      "## 2026-12-28 08:00:00\n<!-- momo-item: {\"id\":\"open\"} -->\n\n```txt\nunclosed\n",
+      "Draft text", "2026-12-28T09:00:00Z", "d-safe");
+  ASSERT_EQ(vxcore_momo_delete_memo(unclosed_with_draft.data(), unclosed_with_draft.size(), "open",
+                                    4, &out),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_EQ(vxcore_momo_update_memo(unclosed_with_draft.data(), unclosed_with_draft.size(), "open",
+                                    4, "New", 3, nullptr, &out),
+            VXCORE_ERR_NOT_FOUND);
+
+  // Reject finalized + draft duplicate ID collision (ambiguity across all entries).
+  const std::string dup_with_draft =
+      CallSaveDraft("## 2026-12-28 08:00:00\n<!-- momo-item: {\"id\":\"same\"} -->\n\nFinalized\n",
+                    "Draft text", "2026-12-28T09:00:00Z", "same");
+  ASSERT_EQ(vxcore_momo_update_memo(dup_with_draft.data(), dup_with_draft.size(), "same", 4,
+                                    "Updated", 7, nullptr, &out),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_EQ(vxcore_momo_delete_memo(dup_with_draft.data(), dup_with_draft.size(), "same", 4, &out),
+            VXCORE_ERR_NOT_FOUND);
+
+  // Reject mutating a memo whose unclosed fence swallows a subsequent finalized memo (no draft).
+  const std::string unclosed_swallows_memo =
+      "## 2026-12-28 08:00:00\n<!-- momo-item: {\"id\":\"m-open\"} -->\n\n```txt\nunclosed\n\n"
+      "## 2026-12-28 09:00:00\n<!-- momo-item: {\"id\":\"m-next\"} -->\n\nSecond memo\n";
+  ASSERT_EQ(vxcore_momo_update_memo(unclosed_swallows_memo.data(), unclosed_swallows_memo.size(),
+                                    "m-open", 6, "Fixed", 5, nullptr, &out),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_EQ(vxcore_momo_delete_memo(unclosed_swallows_memo.data(), unclosed_swallows_memo.size(),
+                                    "m-open", 6, &out),
+            VXCORE_ERR_NOT_FOUND);
+
+  // Reject mutating a memo containing a malformed metadata comment boundary.
+  const std::string malformed_boundary =
+      "## 2026-12-28 08:00:00\n<!-- momo-item: {\"id\":\"m-bad\"} -->\n\nBody\n\n"
+      "## 2026-12-28 09:00:00\n<!-- momo-item: {broken json -->\n\nLater text\n";
+  ASSERT_EQ(vxcore_momo_update_memo(malformed_boundary.data(), malformed_boundary.size(), "m-bad",
+                                    5, "Fixed", 5, nullptr, &out),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_EQ(vxcore_momo_delete_memo(malformed_boundary.data(), malformed_boundary.size(), "m-bad",
+                                    5, &out),
+            VXCORE_ERR_NOT_FOUND);
+
+  // Properly closed code fence containing an example momo-item marker remains safely mutable.
+  const std::string closed_fence_example =
+      "## 2026-12-28 08:00:00\n<!-- momo-item: {\"id\":\"m-ok\"} -->\n\n```md\n"
+      "## 2026-12-28 09:00:00\n<!-- momo-item: {\"id\":\"example\"} -->\n```\n";
+  ASSERT_EQ(vxcore_momo_update_memo(closed_fence_example.data(), closed_fence_example.size(),
+                                    "m-ok", 4, "Updated body", 12, "2026-12-28T10:00:00Z", &out),
+            VXCORE_OK);
+  ASSERT_NOT_NULL(out);
+  const std::string updated_example(out);
+  vxcore_string_free(out);
+  ASSERT_EQ(CallParse(updated_example)["items"][0]["body"], "Updated body");
+  ASSERT_EQ(vxcore_momo_delete_memo(closed_fence_example.data(), closed_fence_example.size(),
+                                    "m-ok", 4, &out),
+            VXCORE_OK);
+  ASSERT_NOT_NULL(out);
+  const std::string deleted_example(out);
+  vxcore_string_free(out);
+  ASSERT_TRUE(deleted_example.empty());
+  // Mixed fence markers inside an unclosed backtick fence must NOT bypass boundary rejection.
+  const std::string mixed_unclosed =
+      "## 2026-12-28 08:00:00\n<!-- momo-item: {\"id\":\"m-mix\"} -->\n\n```txt\nunfinished\n"
+      "~~~md\n## 2026-12-28 09:00:00\n<!-- momo-item: {\"id\":\"m-next\"} -->\n\nSecond\n~~~\n";
+  ASSERT_EQ(vxcore_momo_update_memo(mixed_unclosed.data(), mixed_unclosed.size(), "m-mix", 5,
+                                    "Fixed", 5, nullptr, &out),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_EQ(vxcore_momo_delete_memo(mixed_unclosed.data(), mixed_unclosed.size(), "m-mix", 5, &out),
+            VXCORE_ERR_NOT_FOUND);
+
+  // Validated trailing draft sharing ID with an earlier finalized memo must reject even if an
+  // intervening unclosed fence hid the trailing draft from Parse().
+  const std::string hidden_dup_draft = CallSaveDraft(
+      "## 2026-12-28 08:00:00\n<!-- momo-item: {\"id\":\"same\"} -->\n\nMemo A\n\n"
+      "## 2026-12-28 08:30:00\n<!-- momo-item: {\"id\":\"other\"} -->\n\n```txt\nunclosed\n",
+      "Draft text", "2026-12-28T09:00:00Z", "same");
+  ASSERT_EQ(vxcore_momo_update_memo(hidden_dup_draft.data(), hidden_dup_draft.size(), "same", 4,
+                                    "Updated", 7, nullptr, &out),
+            VXCORE_ERR_NOT_FOUND);
+  ASSERT_EQ(
+      vxcore_momo_delete_memo(hidden_dup_draft.data(), hidden_dup_draft.size(), "same", 4, &out),
+      VXCORE_ERR_NOT_FOUND);
+  // Updating a memo with a descriptive heading preserves its metadata createdAt fallback.
+  const std::string custom_heading =
+      "## Custom Title\n<!-- momo-item: {\"id\":\"m-cust\",\"createdAt\":\"2026-01-02T03:04:05Z\"} "
+      "-->\n\nOriginal\n";
+  ASSERT_EQ(vxcore_momo_update_memo(custom_heading.data(), custom_heading.size(), "m-cust", 6,
+                                    "Edited", 6, "2026-12-28T10:00:00Z", &out),
+            VXCORE_OK);
+  ASSERT_NOT_NULL(out);
+  const std::string updated_custom(out);
+  vxcore_string_free(out);
+  const json parsed_custom = CallParse(updated_custom);
+  ASSERT_EQ(parsed_custom["items"][0]["createdAt"], "2026-01-02T03:04:05Z");
+  ASSERT_EQ(parsed_custom["items"][0]["modifiedAt"], "2026-12-28T10:00:00Z");
+  ASSERT_EQ(parsed_custom["items"][0]["body"], "Edited");
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -311,6 +482,7 @@ int main() {
   RUN_TEST(test_unclosed_fences_and_spoofed_markers);
   RUN_TEST(test_crlf_preservation_and_json_escaping);
   RUN_TEST(test_draft_survives_lf_to_crlf_conversion);
+  RUN_TEST(test_update_and_delete_memo);
   std::cout << "All momo tests passed" << std::endl;
   return 0;
 }
