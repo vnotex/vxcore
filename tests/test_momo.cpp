@@ -104,6 +104,10 @@ int test_append_and_parse_round_trip() {
   doc = CallAppendMemo(doc, "## Subheading inside memo\n\nSecond memo #中文标签 #2026",
                        "2026-12-28T11:30:45Z", "id-2");
 
+  // Heading is the single source of truth for UTC createdAt; JSON comment must not duplicate it
+  // or emit modifiedAt for unmodified memos.
+  ASSERT_EQ(doc.find("createdAt"), std::string::npos);
+  ASSERT_EQ(doc.find("modifiedAt"), std::string::npos);
   ASSERT_TRUE(CallReadDraft(doc).is_null());
 
   const json parsed = CallParse(doc);
@@ -122,6 +126,18 @@ int test_append_and_parse_round_trip() {
   ASSERT_EQ(second["createdAt"], "2026-12-28T11:30:45Z");
   ASSERT_EQ(second["heading"], "2026-12-28 11:30:45");
   ASSERT_EQ(second["body"], "## Subheading inside memo\n\nSecond memo #中文标签 #2026");
+  ASSERT_FALSE(first.contains("modifiedAt"));
+  ASSERT_FALSE(second.contains("modifiedAt"));
+
+  // Optional modifiedAt in JSON comment is parsed when present.
+  const std::string edited =
+      "## 2026-12-28 10:00:00\n"
+      "<!-- momo-item: {\"id\":\"id-edited\",\"modifiedAt\":\"2026-12-28T12:00:00Z\"} -->\n\n"
+      "Edited body\n";
+  const json parsed_edited = CallParse(edited);
+  ASSERT_EQ(parsed_edited["items"].size(), static_cast<size_t>(1));
+  ASSERT_EQ(parsed_edited["items"][0]["createdAt"], "2026-12-28T10:00:00Z");
+  ASSERT_EQ(parsed_edited["items"][0]["modifiedAt"], "2026-12-28T12:00:00Z");
   ASSERT_FALSE(second["isDraft"].get<bool>());
   ASSERT_EQ(second["tags"], json::array({"中文标签", "2026"}));
   return 0;

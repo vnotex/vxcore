@@ -11,6 +11,7 @@ namespace vxcore {
 
 struct MomoItem {
   std::string id;
+  std::string modified_at;  // Optional UTC ISO-8601; omitted from file JSON when empty.
   std::string created_at;
   std::string heading;
   std::string body;

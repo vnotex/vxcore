@@ -302,16 +302,36 @@ std::string ExtractBodySlice(const std::string &raw) {
   return TrimTrailingNewlines(raw.substr(pos));
 }
 
-std::string FormatEntry(const std::string &heading, const std::string &id,
-                        const std::string &created_at, bool is_draft,
-                        const std::string &sanitized_body, const std::string &line_ending) {
+bool IsDigit(char ch) { return ch >= '0' && ch <= '9'; }
+
+// Derives canonical ISO-8601 UTC ("YYYY-MM-DDTHH:MM:SSZ") from a UTC heading
+// timestamp ("YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DDTHH:MM:SSZ").
+std::string ParseCreatedAtFromHeading(const std::string &heading) {
+  if (heading.size() >= 19 && IsDigit(heading[0]) && IsDigit(heading[1]) && IsDigit(heading[2]) &&
+      IsDigit(heading[3]) && heading[4] == '-' && IsDigit(heading[5]) && IsDigit(heading[6]) &&
+      heading[7] == '-' && IsDigit(heading[8]) && IsDigit(heading[9]) &&
+      (heading[10] == ' ' || heading[10] == 'T') && IsDigit(heading[11]) && IsDigit(heading[12]) &&
+      heading[13] == ':' && IsDigit(heading[14]) && IsDigit(heading[15]) && heading[16] == ':' &&
+      IsDigit(heading[17]) && IsDigit(heading[18])) {
+    std::string iso = heading.substr(0, 19);
+    iso[10] = 'T';
+    iso += 'Z';
+    return iso;
+  }
+  return "";
+}
+
+std::string FormatEntry(const std::string &heading, const std::string &id, bool is_draft,
+                        const std::string &sanitized_body, const std::string &line_ending,
+                        const std::string &modified_at = "") {
   nlohmann::json meta = nlohmann::json::object();
   meta["id"] = id;
-  meta["createdAt"] = created_at;
+  if (!modified_at.empty()) {
+    meta["modifiedAt"] = modified_at;
+  }
   if (is_draft) {
     meta["draft"] = true;
   }
-
   std::string entry =
       "## " + heading + line_ending + EncodeMetadataComment("momo-item", meta) + line_ending;
   size_t line_count = 2;
@@ -428,7 +448,9 @@ std::optional<TrailingDraftSpan> FindTrailingDraftSpan(const std::string &source
 
   TrailingDraftSpan result;
   result.item.id = trailer_id;
-  result.item.created_at = GetStringField(item_meta, "createdAt");
+  const std::string parsed_ts = ParseCreatedAtFromHeading(heading);
+  result.item.created_at = parsed_ts.empty() ? GetStringField(item_meta, "createdAt") : parsed_ts;
+  result.item.modified_at = GetStringField(item_meta, "modifiedAt");
   result.item.heading = heading;
   result.item.body = ExtractBodySlice(source.substr(body_start, line_start - body_start));
   result.item.tags = MomoDocument::ExtractInlineTags(result.item.body);
@@ -514,14 +536,18 @@ bool IsValidTag(const std::string &tag) {
 }  // namespace
 
 nlohmann::json MomoItem::ToJson() const {
-  return nlohmann::json{{"id", id},
-                        {"createdAt", created_at},
-                        {"heading", heading},
-                        {"body", body},
-                        {"tags", tags},
-                        {"isDraft", is_draft},
-                        {"startOffset", start_offset},
-                        {"endOffset", end_offset}};
+  nlohmann::json obj{{"id", id},
+                     {"createdAt", created_at},
+                     {"heading", heading},
+                     {"body", body},
+                     {"tags", tags},
+                     {"isDraft", is_draft},
+                     {"startOffset", start_offset},
+                     {"endOffset", end_offset}};
+  if (!modified_at.empty()) {
+    obj["modifiedAt"] = modified_at;
+  }
+  return obj;
 }
 
 nlohmann::json MomoDocument::ToJson() const {
@@ -769,7 +795,9 @@ MomoDocument MomoDocument::Parse(const std::string &source) {
         }
         RawEntry entry;
         entry.item.id = GetStringField(meta, "id");
-        entry.item.created_at = GetStringField(meta, "createdAt");
+        const std::string parsed_ts = ParseCreatedAtFromHeading(heading);
+        entry.item.created_at = parsed_ts.empty() ? GetStringField(meta, "createdAt") : parsed_ts;
+        entry.item.modified_at = GetStringField(meta, "modifiedAt");
         entry.item.heading = std::move(heading);
         entry.item.is_draft = GetBoolField(meta, "draft");
         entry.item.start_offset = lines[i].start;
@@ -848,8 +876,7 @@ std::string MomoDocument::SaveTrailingDraft(const std::string &source, const std
                                  : FormatCurrentTimestampUtc());
   const std::string heading = FormatHeadingTimestamp(use_created_at);
   const std::string sanitized = SanitizeMemoBody(body, line_ending);
-  const std::string entry =
-      FormatEntry(heading, use_id, use_created_at, true, sanitized, line_ending);
+  const std::string entry = FormatEntry(heading, use_id, true, sanitized, line_ending);
   return JoinWithEntry(prefix, entry, line_ending);
 }
 
@@ -866,8 +893,7 @@ std::string MomoDocument::AppendMemo(const std::string &source, const std::strin
   const std::string use_created_at = !created_at.empty() ? created_at : FormatCurrentTimestampUtc();
   const std::string heading = FormatHeadingTimestamp(use_created_at);
   const std::string sanitized = SanitizeMemoBody(body, line_ending);
-  const std::string entry =
-      FormatEntry(heading, use_id, use_created_at, false, sanitized, line_ending);
+  const std::string entry = FormatEntry(heading, use_id, false, sanitized, line_ending);
   return JoinWithEntry(prefix, entry, line_ending);
 }
 
