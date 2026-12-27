@@ -54,7 +54,7 @@ FileTypeEntry FileTypeEntry::FromJson(const nlohmann::json &json) {
     entry.is_searchable = lower_name == "markdown" || lower_name == "text" ||
                           lower_name == "mindmap" || lower_name == "typst" ||
                           lower_name == "todo" || lower_name == "richtext" ||
-                          lower_name == "asciidoc";
+                          lower_name == "asciidoc" || lower_name == "momo";
   }
 
   if (json.contains("displayName") && json["displayName"].is_string()) {
@@ -121,6 +121,7 @@ FileTypesConfig::FileTypesConfig() {
   types.push_back(FileTypeEntry("TODO", {"todo"}, true, "TODO", true));
   types.push_back(FileTypeEntry("RichText", {"vhtml"}, true, "Rich Text", true));
   types.push_back(FileTypeEntry("AsciiDoc", {"adoc", "asciidoc", "asc"}, true, "AsciiDoc", true));
+  types.push_back(FileTypeEntry("Momo", {"momo"}, true, "Momo", true));
   types.push_back(FileTypeEntry("Others", {}, true, "Others", false));
 }
 
@@ -213,7 +214,8 @@ FileTypesConfig FileTypesConfig::FromJson(const nlohmann::json &json) {
         const bool introduced = (input_version < 1 && entry.name == "Typst") ||
                                 (input_version < 2 && entry.name == "TODO") ||
                                 (input_version < 3 && entry.name == "RichText") ||
-                                (input_version < 4 && entry.name == "AsciiDoc");
+                                (input_version < 4 && entry.name == "AsciiDoc") ||
+                                (input_version < 5 && entry.name == "Momo");
         if (!introduced || config.GetByName(entry.name)) {
           continue;
         }

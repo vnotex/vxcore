@@ -17,7 +17,7 @@ int test_filetype_defaults() {
   ASSERT_NOT_NULL(ctx);
 
   for (const auto *name :
-       {"Markdown", "Text", "MindMap", "Typst", "TODO", "RichText", "AsciiDoc", "Others"}) {
+       {"Markdown", "Text", "MindMap", "Typst", "TODO", "RichText", "AsciiDoc", "Momo", "Others"}) {
     char *json_str = nullptr;
     err = vxcore_filetype_get_by_name(ctx, name, &json_str);
     ASSERT_EQ(err, VXCORE_OK);
@@ -176,6 +176,32 @@ int test_filetype_asciidoc_routing() {
   ASSERT_TRUE(type["isNewable"]);
   ASSERT_TRUE(type["isSearchable"]);
   for (const auto *suffix : {"adoc", "AdOc", "asciidoc", "ASCIIDOC", "asc", "AsC"}) {
+    raw = nullptr;
+    ASSERT_EQ(vxcore_filetype_get_by_suffix(ctx, suffix, &raw), VXCORE_OK);
+    ASSERT_NOT_NULL(raw);
+    ASSERT_EQ(nlohmann::json::parse(raw), type);
+    vxcore_string_free(raw);
+  }
+  vxcore_context_destroy(ctx);
+  return 0;
+}
+
+int test_filetype_momo_routing() {
+  vxcore_set_test_mode(1);
+  VxCoreContextHandle ctx = nullptr;
+  ASSERT_EQ(vxcore_context_create(nullptr, &ctx), VXCORE_OK);
+  ASSERT_NOT_NULL(ctx);
+  char *raw = nullptr;
+  ASSERT_EQ(vxcore_filetype_get_by_name(ctx, "mOmO", &raw), VXCORE_OK);
+  ASSERT_NOT_NULL(raw);
+  const auto type = nlohmann::json::parse(raw);
+  vxcore_string_free(raw);
+  ASSERT_EQ(type["name"], "Momo");
+  ASSERT_EQ(type["displayName"], "Momo");
+  ASSERT_EQ(type["suffixes"], nlohmann::json::array({"momo"}));
+  ASSERT_TRUE(type["isNewable"]);
+  ASSERT_TRUE(type["isSearchable"]);
+  for (const auto *suffix : {"momo", "MOMO", "MoMo"}) {
     raw = nullptr;
     ASSERT_EQ(vxcore_filetype_get_by_suffix(ctx, suffix, &raw), VXCORE_OK);
     ASSERT_NOT_NULL(raw);
@@ -706,7 +732,7 @@ int test_filetype_saved_registry_migrations() {
         {"isNewable", true},
         {"isSearchable", false}}});
   json registries = json::array({json{{"fileTypes", rows}}});
-  for (const auto &version : json::array({nullptr, false, "invalid", -1, 0, 1, 2, 3, 4, 17})) {
+  for (const auto &version : json::array({nullptr, false, "invalid", -1, 0, 1, 2, 3, 4, 5, 17})) {
     registries.push_back({{"fileTypes", rows}, {"schemaVersion", version}});
   }
   for (const auto &registry : registries) {
@@ -758,8 +784,15 @@ int test_filetype_saved_registry_migrations() {
                                {"isNewable", true},
                                {"isSearchable", true}});
     }
+    if (input_version < 5) {
+      expected_rows.push_back({{"name", "Momo"},
+                               {"suffixes", {"momo"}},
+                               {"displayName", "Momo"},
+                               {"isNewable", true},
+                               {"isSearchable", true}});
+    }
     ASSERT_EQ(loaded["fileTypes"], expected_rows);
-    ASSERT_EQ(loaded["schemaVersion"], input_version > 4 ? input_version : 4);
+    ASSERT_EQ(loaded["schemaVersion"], input_version > 5 ? input_version : 5);
 
     // A disk restart must retain the upgraded schema before and after deletion.
     ASSERT_EQ(vxcore_filetype_set(ctx, expected_rows.dump().c_str()), VXCORE_OK);
@@ -774,7 +807,8 @@ int test_filetype_saved_registry_migrations() {
 
     json retained = json::array();
     for (const auto &row : expected_rows) {
-      if (row["name"] != "TODO" && row["name"] != "RichText" && row["name"] != "AsciiDoc") {
+      if (row["name"] != "TODO" && row["name"] != "RichText" && row["name"] != "AsciiDoc" &&
+          row["name"] != "Momo") {
         retained.push_back(row);
       }
     }
@@ -814,6 +848,13 @@ int test_filetype_saved_registry_migrations() {
         ASSERT_EQ(json::parse(raw)["name"], "Others");
         vxcore_string_free(raw);
       }
+      raw = nullptr;
+      ASSERT_EQ(vxcore_filetype_get_by_name(ctx, "Momo", &raw), VXCORE_ERR_NOT_FOUND);
+      ASSERT_NULL(raw);
+      ASSERT_EQ(vxcore_filetype_get_by_suffix(ctx, "MoMo", &raw), VXCORE_OK);
+      ASSERT_NOT_NULL(raw);
+      ASSERT_EQ(json::parse(raw)["name"], "Others");
+      vxcore_string_free(raw);
       ASSERT_EQ(vxcore_filetype_set(ctx, retained.dump().c_str()), VXCORE_OK);
     }
     vxcore_context_destroy(ctx);
@@ -838,6 +879,7 @@ int main() {
   RUN_TEST(test_filetype_todo_routing);
   RUN_TEST(test_filetype_richtext_routing);
   RUN_TEST(test_filetype_asciidoc_routing);
+  RUN_TEST(test_filetype_momo_routing);
   RUN_TEST(test_filetype_get_by_suffix_md);
   RUN_TEST(test_filetype_get_by_suffix_unknown);
   RUN_TEST(test_filetype_case_insensitive);

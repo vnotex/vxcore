@@ -2299,6 +2299,35 @@ VXCORE_API VxCoreError vxcore_activity_get_file_history(VxCoreContextHandle cont
                                                         const char *notebook_id,
                                                         const char *file_id, char **out_json);
 
+// Stateless Momo (.momo) Markdown document parser and tail-only draft/append APIs.
+// Length-aware UTF-8 inputs reject embedded NUL bytes with VXCORE_ERR_INVALID_PARAM.
+// Every output pointer is initialized to NULL on entry and freed via vxcore_string_free.
+//
+// vxcore_momo_parse output JSON:
+//   {"lineEnding":"\n","items":[{"id","createdAt","heading","body","tags":[...],
+//    "isDraft":false,"startOffset":0,"endOffset":42}]}
+VXCORE_API VxCoreError vxcore_momo_parse(const char *source, size_t source_len, char **out_json);
+
+// Tail-only read of a validated trailing draft entry without parsing historical memos.
+// Output JSON is a MomoItem object or "null" when no valid trailing draft exists.
+VXCORE_API VxCoreError vxcore_momo_read_draft(const char *source, size_t source_len,
+                                              char **out_json);
+
+// Tail-only draft write: updates/appends a trailing draft when |body| has non-whitespace
+// content, or removes an existing trailing draft when |body| is blank. Optional |created_at|
+// and |id| may be NULL/empty to preserve existing draft identity or generate fresh values.
+VXCORE_API VxCoreError vxcore_momo_save_draft(const char *source, size_t source_len,
+                                              const char *body, size_t body_len,
+                                              const char *created_at, const char *id,
+                                              char **out_content);
+
+// Tail-only memo append: finalizes any existing trailing draft in place or appends a new
+// memo at EOF. Optional |created_at| and |id| may be NULL/empty.
+VXCORE_API VxCoreError vxcore_momo_append_memo(const char *source, size_t source_len,
+                                               const char *body, size_t body_len,
+                                               const char *created_at, const char *id,
+                                               char **out_content);
+
 VXCORE_API void vxcore_string_free(char *str);
 
 #ifdef __cplusplus
