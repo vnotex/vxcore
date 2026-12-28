@@ -29,6 +29,7 @@ set(VXCORE_SOURCES
     api/vxcore_work_queue_api.cpp
     api/vxcore_event_api.cpp
     api/vxcore_momo_api.cpp
+    api/vxcore_todo_api.cpp
     api/handle_manager.cpp
     api/error_handler.cpp
     core/config_manager.cpp
@@ -65,6 +66,7 @@ set(VXCORE_SOURCES
     core/event_manager.cpp
     core/activity_manager.cpp
     core/momo_document.cpp
+    core/todo_document.cpp
     db/db_manager.cpp
     db/file_db.cpp
     db/tag_db.cpp

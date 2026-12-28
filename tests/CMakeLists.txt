@@ -156,6 +156,8 @@ add_test(NAME test_filetype_config COMMAND test_filetype_config)
 
 add_vxcore_test(test_momo)
 target_link_libraries(test_momo PRIVATE nlohmann_json)
+add_vxcore_test(test_todo)
+target_link_libraries(test_todo PRIVATE nlohmann_json)
 add_vxcore_test(test_workspace)
 add_vxcore_test(test_buffer_save_read_only)
 add_vxcore_test(test_notebook_mutators_read_only)

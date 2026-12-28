@@ -2342,6 +2342,44 @@ VXCORE_API VxCoreError vxcore_momo_update_memo(const char *source, size_t source
 VXCORE_API VxCoreError vxcore_momo_delete_memo(const char *source, size_t source_len,
                                                const char *id, size_t id_len, char **out_content);
 
+// --- Todo (.todo) Markdown task document API ---
+// Stateless UTF-8 parser, semantic mutation engine, and archive builder.
+// All output strings must be freed with vxcore_string_free().
+// Embedded NUL bytes in bounded inputs are rejected with VXCORE_ERR_INVALID_PARAM.
+
+// Parses a .todo Markdown document into a JSON snapshot containing:
+// {lineEnding, properties, diagnostics:[{line,code,message}],
+//  groups:[{key,id,title,properties,firstList,listCount,setext,implicit,isDefault,line}],
+//  lists:[{key,id,title,description,properties,groupIndex,setext,line,items:[...]}]}.
+VXCORE_API VxCoreError vxcore_todo_parse(const char *source, size_t source_len, char **out_json);
+
+// Applies a semantic TODO operation described by |op_json| (e.g. add_group, rename_group,
+// ungroup_lists, move_group, add_list, rename_list, set_list_description, set_list_icon,
+// remove_list, duplicate_list, move_list, add_task, update_task, set_task_in_my_day,
+// remove_task, duplicate_task, move_task, add_step, update_step, remove_step, promote_step,
+// move_step) and returns a JSON result:
+//   {"ok":true,"changed":bool,"content":"...","createdKey":"...","selectKey":"...",
+//    "expandGroupKey":"...","typing":bool,"keyMap":{...},"document":{...}}
+// or {"ok":false,"errorCode":"...","error":"...",...}.
+VXCORE_API VxCoreError vxcore_todo_apply_operation(const char *source, size_t source_len,
+                                                   const char *op_json, size_t op_json_len,
+                                                   char **out_result_json);
+
+// Extracts completed root tasks with their containing hierarchy into an archive document
+// and computes the remaining source document and keyMap:
+//   {"ok":true,"hasCompleted":bool,"archiveContent":"...","remainingContent":"...",
+//    "keyMap":{...},"document":{...}}.
+VXCORE_API VxCoreError vxcore_todo_build_archive(const char *source, size_t source_len,
+                                                 char **out_result_json);
+
+// Encodes a single-line TODO metadata HTML comment ("<!-- <kind>: <escaped-json> -->").
+VXCORE_API VxCoreError vxcore_todo_encode_metadata(const char *kind, const char *properties_json,
+                                                   size_t properties_json_len, char **out_comment);
+
+// Adds one outer Markdown blockquote level with optional |indent| and |line_ending|.
+VXCORE_API VxCoreError vxcore_todo_quote_markdown(const char *markdown, size_t markdown_len,
+                                                  const char *indent, const char *line_ending,
+                                                  char **out_quoted);
 VXCORE_API void vxcore_string_free(char *str);
 
 #ifdef __cplusplus
