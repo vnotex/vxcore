@@ -184,6 +184,451 @@ VxCoreError DriveRebaseLoop(git_repository *repo, git_rebase **rebase_out, git_s
   }
 }
 
+// Check whether the repository index currently has any unresolved conflicts.
+VxCoreError IndexHasConflicts(git_repository *repo, bool *out_has_conflicts) {
+  *out_has_conflicts = false;
+  git_index *raw_idx = nullptr;
+  int rc = git_repository_index(&raw_idx, repo);
+  git_indexPtr idx(raw_idx);
+  if (rc != 0) {
+    return TranslateGitError(rc);
+  }
+  *out_has_conflicts = (git_index_has_conflicts(idx.get()) != 0);
+  return VXCORE_OK;
+}
+
+// Check whether tracked workdir files differ from the index (same condition as
+// libgit2's rebase_ensure_not_dirty(..., /*check_workdir=*/true, ...)).
+VxCoreError WorkdirHasUnstagedChanges(git_repository *repo, bool *out_dirty) {
+  *out_dirty = false;
+  git_diff_options diff_opts = GIT_DIFF_OPTIONS_INIT;
+  diff_opts.ignore_submodules = GIT_SUBMODULE_IGNORE_UNTRACKED;
+  git_diff *raw_diff = nullptr;
+  int rc = git_diff_index_to_workdir(&raw_diff, repo, /*index=*/nullptr, &diff_opts);
+  if (rc != 0) {
+    return TranslateGitError(rc);
+  }
+  *out_dirty = (git_diff_num_deltas(raw_diff) > 0);
+  git_diff_free(raw_diff);
+  return VXCORE_OK;
+}
+
+// Check whether the index tree differs from HEAD's tree.
+VxCoreError IndexTreeMatchesHead(git_repository *repo, bool *out_matches) {
+  *out_matches = false;
+  git_index *raw_idx = nullptr;
+  int rc = git_repository_index(&raw_idx, repo);
+  git_indexPtr idx(raw_idx);
+  if (rc != 0) {
+    return TranslateGitError(rc);
+  }
+  git_oid idx_tree_oid;
+  rc = git_index_write_tree(&idx_tree_oid, idx.get());
+  if (rc != 0) {
+    return TranslateGitError(rc);
+  }
+  git_object *raw_head_obj = nullptr;
+  rc = git_revparse_single(&raw_head_obj, repo, "HEAD");
+  git_objectPtr head_obj(raw_head_obj);
+  if (rc != 0) {
+    return TranslateGitError(rc);
+  }
+  git_commit *raw_head_commit = nullptr;
+  rc = git_commit_lookup(&raw_head_commit, repo, git_object_id(head_obj.get()));
+  git_commitPtr head_commit(raw_head_commit);
+  if (rc != 0) {
+    return TranslateGitError(rc);
+  }
+  git_tree *raw_head_tree = nullptr;
+  rc = git_commit_tree(&raw_head_tree, head_commit.get());
+  git_treePtr head_tree(raw_head_tree);
+  if (rc != 0) {
+    return TranslateGitError(rc);
+  }
+  const git_oid *head_tree_oid = git_tree_id(head_tree.get());
+  *out_matches = (head_tree_oid != nullptr && git_oid_equal(head_tree_oid, &idx_tree_oid) != 0);
+  return VXCORE_OK;
+}
+
+// Open an on-disk merge rebase into `*rebase_out` if `*rebase_out` is null.
+VxCoreError EnsureRebaseHandleOpen(git_repository *repo, git_rebase **rebase_out) {
+  if (*rebase_out != nullptr) {
+    return VXCORE_OK;
+  }
+  int rc = git_rebase_open(rebase_out, repo, /*opts=*/nullptr);
+  if (rc != 0) {
+    *rebase_out = nullptr;
+    return TranslateGitError(rc);
+  }
+  return VXCORE_OK;
+}
+
+// Free and null a borrowed git_rebase handle (without deleting on-disk state).
+void ResetRebaseHandle(git_rebase **rebase_out) {
+  if (*rebase_out != nullptr) {
+    git_rebase_free(*rebase_out);
+    *rebase_out = nullptr;
+  }
+}
+
+// Build a libgit2 signature using the snapshotted author or VNote defaults.
+VxCoreError MakePipelineSignature(const std::string &author_name, const std::string &author_email,
+                                  git_signaturePtr *out_sig) {
+  const char *user_name = author_name.empty() ? kDefaultAuthorName : author_name.c_str();
+  const char *user_email = author_email.empty() ? kDefaultAuthorEmail : author_email.c_str();
+  git_signature *raw_sig = nullptr;
+  int rc = git_signature_now(&raw_sig, user_name, user_email);
+  if (rc != 0) {
+    return TranslateGitError(rc);
+  }
+  out_sig->reset(raw_sig);
+  return VXCORE_OK;
+}
+
+// Validate that an on-disk rebase-merge state has intact identity before
+// automatic recovery mutates any refs:
+//   - HEAD is detached
+//   - orig_head_name is a local branch (refs/heads/*) whose current OID still
+//     matches git_rebase_orig_head_id (preserving compare-and-swap safety)
+//   - current detached HEAD is equal to or a descendant of git_rebase_onto_id
+VxCoreError ValidateRebaseRecoveryIdentity(git_repository *repo, git_rebase *rebase,
+                                           git_oid *out_head_oid, git_oid *out_onto_oid) {
+  int detached = git_repository_head_detached(repo);
+  if (detached < 0) {
+    return TranslateGitError(detached);
+  }
+  if (detached != 1) {
+    VXCORE_LOG_ERROR(
+        "RecoverUnfinishedRebase: HEAD is not detached during REBASE_MERGE; refusing recovery");
+    return VXCORE_ERR_UNKNOWN;
+  }
+
+  const char *orig_head_name = git_rebase_orig_head_name(rebase);
+  const git_oid *orig_head_id = git_rebase_orig_head_id(rebase);
+  const git_oid *onto_id = git_rebase_onto_id(rebase);
+  if (orig_head_name == nullptr || orig_head_id == nullptr || onto_id == nullptr ||
+      std::strncmp(orig_head_name, "refs/heads/", 11) != 0) {
+    VXCORE_LOG_ERROR(
+        "RecoverUnfinishedRebase: missing or non-branch orig_head_name; refusing recovery");
+    return VXCORE_ERR_UNKNOWN;
+  }
+
+  git_reference *raw_orig_ref = nullptr;
+  int rc = git_reference_lookup(&raw_orig_ref, repo, orig_head_name);
+  git_referencePtr orig_ref(raw_orig_ref);
+  if (rc != 0) {
+    VXCORE_LOG_ERROR("RecoverUnfinishedRebase: original branch '%s' lookup failed rc=%d",
+                     orig_head_name, rc);
+    return TranslateGitError(rc);
+  }
+  const git_oid *actual_orig_oid = git_reference_target(orig_ref.get());
+  if (actual_orig_oid == nullptr || git_oid_equal(actual_orig_oid, orig_head_id) == 0) {
+    VXCORE_LOG_ERROR(
+        "RecoverUnfinishedRebase: original branch '%s' moved since rebase started; refusing "
+        "recovery",
+        orig_head_name);
+    return VXCORE_ERR_UNKNOWN;
+  }
+
+  git_reference *raw_head_ref = nullptr;
+  rc = git_repository_head(&raw_head_ref, repo);
+  git_referencePtr head_ref(raw_head_ref);
+  if (rc != 0) {
+    return TranslateGitError(rc);
+  }
+  const git_oid *head_oid = git_reference_target(head_ref.get());
+  if (head_oid == nullptr) {
+    return VXCORE_ERR_UNKNOWN;
+  }
+
+  if (git_oid_equal(head_oid, onto_id) == 0) {
+    int is_desc = git_graph_descendant_of(repo, head_oid, onto_id);
+    if (is_desc < 0) {
+      return TranslateGitError(is_desc);
+    }
+    if (is_desc == 0) {
+      VXCORE_LOG_ERROR(
+          "RecoverUnfinishedRebase: detached HEAD is not a descendant of onto commit; refusing "
+          "recovery");
+      return VXCORE_ERR_UNKNOWN;
+    }
+  }
+
+  *out_head_oid = *head_oid;
+  *out_onto_oid = *onto_id;
+  return VXCORE_OK;
+}
+
+constexpr const char *kResolvedMarkerFile = "rebase-merge/vnote-resolved";
+
+// Record that the user explicitly resolved the current rebase operation (keyed
+// by the operation commit OID) inside the rebase-merge directory. Because
+// libgit2 cleans up rebase-merge/ in git_rebase_finish(), this marker is
+// automatically removed when the rebase finishes and only authorizes skipping
+// the exact operation the user resolved (e.g. KeepRemote + deferred dirty
+// workdir, even if the unrelated edit is later reverted).
+VxCoreError WriteResolvedOperationMarker(const std::string &git_dir, const git_oid &op_oid) {
+  char id_str[GIT_OID_MAX_HEXSIZE + 1];
+  git_oid_tostr(id_str, sizeof(id_str), &op_oid);
+  const std::string marker_path = git_dir + "/" + kResolvedMarkerFile;
+  std::ofstream ofs(PathFromUtf8(marker_path), std::ios::binary | std::ios::trunc);
+  if (!ofs) {
+    return VXCORE_ERR_IO;
+  }
+  ofs << id_str << "\n";
+  ofs.flush();
+  ofs.close();
+  if (!ofs || ofs.fail()) {
+    return VXCORE_ERR_IO;
+  }
+  return VXCORE_OK;
+}
+
+// Check whether `rebase-merge/vnote-resolved` exists and matches `op_oid`.
+bool HasResolvedOperationMarker(const std::string &git_dir, const git_oid &op_oid) {
+  const std::string marker_path = git_dir + "/" + kResolvedMarkerFile;
+  std::ifstream ifs(PathFromUtf8(marker_path), std::ios::binary);
+  if (!ifs) {
+    return false;
+  }
+  std::string line;
+  if (!std::getline(ifs, line)) {
+    return false;
+  }
+  while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+    line.pop_back();
+  }
+  char expected[GIT_OID_MAX_HEXSIZE + 1];
+  git_oid_tostr(expected, sizeof(expected), &op_oid);
+  return line == expected;
+}
+
+// Verify whether `current_op` has positive evidence of having been applied or
+// explicitly resolved before advancing an empty (`index == HEAD`) rebase step:
+//   1. An explicit `rebase-merge/vnote-resolved` marker matching `op->id`
+//      (written when ContinueRebaseAfterResolution deferred a resolved step), OR
+//   2. `op_commit` is genuinely empty relative to its first parent, OR
+//   3. Every path changed by `op_commit` (relative to its first parent) already
+//      matches `op_commit`'s post-image in `head_tree` (e.g. a previously
+//      wedged KeepLocal resolution committed onto detached HEAD).
+// Fails closed on any ambiguous state so an interrupted git_rebase_next() can
+// never be silently dropped via GIT_EAPPLIED.
+VxCoreError CurrentOperationHasPositiveEvidence(git_repository *repo, const std::string &git_dir,
+                                                git_rebase *rebase, size_t current_op,
+                                                const git_oid &head_oid, bool *out_verified) {
+  *out_verified = false;
+  git_rebase_operation *op = git_rebase_operation_byindex(rebase, current_op);
+  if (op == nullptr) {
+    return VXCORE_ERR_UNKNOWN;
+  }
+
+  if (HasResolvedOperationMarker(git_dir, op->id)) {
+    *out_verified = true;
+    return VXCORE_OK;
+  }
+  git_commit *raw_op_commit = nullptr;
+  int rc = git_commit_lookup(&raw_op_commit, repo, &op->id);
+  git_commitPtr op_commit(raw_op_commit);
+  if (rc != 0) {
+    return TranslateGitError(rc);
+  }
+  git_tree *raw_op_tree = nullptr;
+  rc = git_commit_tree(&raw_op_tree, op_commit.get());
+  git_treePtr op_tree(raw_op_tree);
+  if (rc != 0) {
+    return TranslateGitError(rc);
+  }
+
+  git_treePtr parent_tree;
+  if (git_commit_parentcount(op_commit.get()) > 0) {
+    git_commit *raw_parent = nullptr;
+    rc = git_commit_parent(&raw_parent, op_commit.get(), 0);
+    git_commitPtr parent(raw_parent);
+    if (rc != 0) {
+      return TranslateGitError(rc);
+    }
+    git_tree *raw_parent_tree = nullptr;
+    rc = git_commit_tree(&raw_parent_tree, parent.get());
+    parent_tree.reset(raw_parent_tree);
+    if (rc != 0) {
+      return TranslateGitError(rc);
+    }
+  }
+
+  git_diff *raw_op_diff = nullptr;
+  rc = git_diff_tree_to_tree(&raw_op_diff, repo, parent_tree.get(), op_tree.get(),
+                             /*opts=*/nullptr);
+  if (rc != 0) {
+    return TranslateGitError(rc);
+  }
+  std::unique_ptr<git_diff, decltype(&git_diff_free)> op_diff(raw_op_diff, &git_diff_free);
+
+  const size_t delta_count = git_diff_num_deltas(op_diff.get());
+  if (delta_count == 0) {
+    *out_verified = true;
+    return VXCORE_OK;
+  }
+
+  git_commit *raw_head_commit = nullptr;
+  rc = git_commit_lookup(&raw_head_commit, repo, &head_oid);
+  git_commitPtr head_commit(raw_head_commit);
+  if (rc != 0) {
+    return TranslateGitError(rc);
+  }
+  git_tree *raw_head_tree = nullptr;
+  rc = git_commit_tree(&raw_head_tree, head_commit.get());
+  git_treePtr head_tree(raw_head_tree);
+  if (rc != 0) {
+    return TranslateGitError(rc);
+  }
+
+  auto entry_matches_target = [](git_tree *tree, const char *path, const git_oid &expected_oid,
+                                 uint16_t expected_mode, bool expect_deleted) -> bool {
+    if (tree == nullptr || path == nullptr) {
+      return expect_deleted;
+    }
+    git_tree_entry *entry = nullptr;
+    int lrc = git_tree_entry_bypath(&entry, tree, path);
+    if (lrc == GIT_ENOTFOUND) {
+      git_error_clear();
+      return expect_deleted;
+    }
+    if (lrc != 0 || entry == nullptr) {
+      git_error_clear();
+      return false;
+    }
+    bool same = !expect_deleted && git_oid_equal(git_tree_entry_id(entry), &expected_oid) != 0 &&
+                static_cast<uint16_t>(git_tree_entry_filemode(entry)) == expected_mode;
+    git_tree_entry_free(entry);
+    return same;
+  };
+
+  for (size_t i = 0; i < delta_count; ++i) {
+    const git_diff_delta *delta = git_diff_get_delta(op_diff.get(), i);
+    if (delta == nullptr) {
+      continue;
+    }
+    const bool is_delete = (delta->status == GIT_DELTA_DELETED);
+    const char *path = is_delete ? delta->old_file.path : delta->new_file.path;
+    if (path == nullptr) {
+      continue;
+    }
+    const git_oid target_oid = is_delete ? delta->old_file.id : delta->new_file.id;
+    const uint16_t target_mode = is_delete ? delta->old_file.mode : delta->new_file.mode;
+
+    if (!entry_matches_target(head_tree.get(), path, target_oid, target_mode, is_delete)) {
+      return VXCORE_OK;
+    }
+  }
+
+  *out_verified = true;
+  return VXCORE_OK;
+}
+
+// Automatically finish a clean in-progress merge rebase at the start of
+// RebaseOntoOrigin (after StageAll + CommitIndex have captured local edits).
+// Handles:
+//   - Deferred continuation when a prior ResolveConflict left unstaged tracked
+//     edits in the workdir (now committed by StageAll/CommitIndex).
+//   - Repos previously wedged on detached HEAD with leftover rebase-merge/ state
+//     and 0+ user commits on detached HEAD.
+// Refuses to advance when index == HEAD unless every path changed by the current
+// operation has positive evidence of having been applied or resolved, preventing
+// silent commit loss from an interrupted git_rebase_next().
+VxCoreError RecoverUnfinishedRebaseIfClean(git_repository *repo, const std::string &git_dir,
+                                           git_rebase **rebase_out, const std::string &author_name,
+                                           const std::string &author_email) {
+  if (git_repository_state(repo) != GIT_REPOSITORY_STATE_REBASE_MERGE) {
+    ResetRebaseHandle(rebase_out);
+    return VXCORE_OK;
+  }
+
+  bool has_conflicts = false;
+  VxCoreError err = IndexHasConflicts(repo, &has_conflicts);
+  if (err != VXCORE_OK) {
+    return err;
+  }
+  if (has_conflicts) {
+    return VXCORE_ERR_SYNC_CONFLICT;
+  }
+
+  err = EnsureRebaseHandleOpen(repo, rebase_out);
+  if (err != VXCORE_OK) {
+    return err;
+  }
+
+  git_oid head_oid;
+  git_oid onto_oid;
+  err = ValidateRebaseRecoveryIdentity(repo, *rebase_out, &head_oid, &onto_oid);
+  if (err != VXCORE_OK) {
+    ResetRebaseHandle(rebase_out);
+    return err;
+  }
+
+  git_signaturePtr sig;
+  err = MakePipelineSignature(author_name, author_email, &sig);
+  if (err != VXCORE_OK) {
+    ResetRebaseHandle(rebase_out);
+    return err;
+  }
+
+  const size_t current_op = git_rebase_operation_current(*rebase_out);
+  const size_t op_count = git_rebase_operation_entrycount(*rebase_out);
+  if (current_op == GIT_REBASE_NO_OPERATION) {
+    // Rebase was initialized on disk before the first git_rebase_next().
+    return DriveRebaseLoop(repo, rebase_out, sig.get(),
+                           /*allow_eapplied=*/true,
+                           /*on_conflict_result=*/VXCORE_ERR_SYNC_CONFLICT);
+  }
+  if (current_op >= op_count) {
+    VXCORE_LOG_ERROR(
+        "RecoverUnfinishedRebase: invalid operation index %zu (count=%zu); refusing recovery",
+        current_op, op_count);
+    ResetRebaseHandle(rebase_out);
+    return VXCORE_ERR_UNKNOWN;
+  }
+
+  bool index_matches_head = false;
+  err = IndexTreeMatchesHead(repo, &index_matches_head);
+  if (err != VXCORE_OK) {
+    ResetRebaseHandle(rebase_out);
+    return err;
+  }
+
+  if (index_matches_head) {
+    bool verified = false;
+    err = CurrentOperationHasPositiveEvidence(repo, git_dir, *rebase_out, current_op, head_oid,
+                                              &verified);
+    if (err != VXCORE_OK) {
+      ResetRebaseHandle(rebase_out);
+      return err;
+    }
+    if (!verified) {
+      VXCORE_LOG_ERROR(
+          "RecoverUnfinishedRebase: pending rebase operation %zu/%zu lacks positive evidence "
+          "of application with clean index; refusing to skip it",
+          current_op + 1, op_count);
+      ResetRebaseHandle(rebase_out);
+      return VXCORE_ERR_UNKNOWN;
+    }
+  }
+
+  git_oid commit_oid;
+  int rc = git_rebase_commit(&commit_oid, *rebase_out, /*author=*/sig.get(),
+                             /*committer=*/sig.get(), /*message_encoding=*/nullptr,
+                             /*message=*/nullptr);
+  if (rc != 0 && rc != GIT_EAPPLIED) {
+    VxCoreError commit_err = TranslateGitError(rc);
+    ResetRebaseHandle(rebase_out);
+    return commit_err;
+  }
+  git_error_clear();
+
+  return DriveRebaseLoop(repo, rebase_out, sig.get(),
+                         /*allow_eapplied=*/true,
+                         /*on_conflict_result=*/VXCORE_ERR_SYNC_CONFLICT);
+}
+
 // Snapshot author identity from a provider at pipeline-construction time.
 // If the provider is null or declines, the snapshot fields stay empty
 // (the consuming methods then fall back to kDefaultAuthorName/Email).
@@ -579,6 +1024,24 @@ VxCoreError GitSyncPipeline::RebaseOntoOrigin() {
     return log.Finish(VXCORE_ERR_UNKNOWN);
   }
 
+  // Recover any clean unfinished rebase-merge before inspecting HEAD/branch
+  // (e.g. deferred continuation after dirty-workdir conflict resolution or a
+  // repo previously wedged on detached HEAD with leftover rebase-merge/).
+  VxCoreError rec_err = RecoverUnfinishedRebaseIfClean(repo_, git_dir_, rebase_in_progress_,
+                                                       author_name_, author_email_);
+  if (rec_err != VXCORE_OK) {
+    return log.Finish(rec_err);
+  }
+
+  int detached = git_repository_head_detached(repo_);
+  if (detached < 0) {
+    return log.Finish(TranslateGitError(detached));
+  }
+  if (detached == 1) {
+    VXCORE_LOG_ERROR("RebaseOntoOrigin: HEAD is detached; cannot determine target branch");
+    return log.Finish(VXCORE_ERR_UNKNOWN);
+  }
+
   // Resolve current HEAD ref. UNBORNBRANCH means there are no local commits
   // yet (e.g. fresh init+empty remote) — nothing to rebase.
   git_reference *raw_head_ref = nullptr;
@@ -707,8 +1170,8 @@ VxCoreError GitSyncPipeline::RebaseOntoOrigin() {
   // set so ResolveConflict can resume (the on-disk rebase state under
   // .git/rebase-merge is also preserved).
   return log.Finish(DriveRebaseLoop(repo_, rebase_in_progress_, sig.get(),
-                                     /*allow_eapplied=*/false,
-                                     /*on_conflict_result=*/VXCORE_ERR_SYNC_CONFLICT));
+                                    /*allow_eapplied=*/false,
+                                    /*on_conflict_result=*/VXCORE_ERR_SYNC_CONFLICT));
 }
 
 // T25: push the current branch back to origin. Refspec is built explicitly
@@ -750,6 +1213,15 @@ VxCoreError GitSyncPipeline::PushOrigin() {
   auto bundle = MakeRemoteCallbacks(creds_provider_.get(), config_.remote_url, cancellation_.get());
   popts.callbacks = bundle.callbacks;
 
+  int detached = git_repository_head_detached(repo_);
+  if (detached < 0) {
+    return log.Finish(TranslateGitError(detached));
+  }
+  if (detached == 1) {
+    VXCORE_LOG_ERROR("PushOrigin: HEAD is detached; refusing to push refs/heads/HEAD");
+    return log.Finish(VXCORE_ERR_UNKNOWN);
+  }
+
   git_reference *raw_head_ref = nullptr;
   rc = git_repository_head(&raw_head_ref, repo_);
   git_referencePtr head_ref(raw_head_ref);
@@ -788,37 +1260,100 @@ VxCoreError GitSyncPipeline::ContinueRebaseAfterResolution() {
   if (repo_ == nullptr) {
     return log.Finish(VXCORE_ERR_UNKNOWN);
   }
-  if (*rebase_in_progress_ == nullptr) {
-    return log.Finish(VXCORE_OK);
-  }
   if (git_repository_state(repo_) != GIT_REPOSITORY_STATE_REBASE_MERGE) {
+    ResetRebaseHandle(rebase_in_progress_);
     return log.Finish(VXCORE_OK);
   }
 
-  const char *user_name = author_name_.empty() ? kDefaultAuthorName : author_name_.c_str();
-  const char *user_email = author_email_.empty() ? kDefaultAuthorEmail : author_email_.c_str();
-  git_signature *raw_sig = nullptr;
-  int rc = git_signature_now(&raw_sig, user_name, user_email);
-  git_signaturePtr sig(raw_sig);
-  if (rc != 0) {
-    return log.Finish(TranslateGitError(rc));
+  // Multi-file conflict in a single rebase commit: callers resolve files one by
+  // one and invoke ContinueRebaseAfterResolution after each. Wait until the
+  // final conflict entry is cleared from the index before committing/advancing.
+  bool has_conflicts = false;
+  VxCoreError err = IndexHasConflicts(repo_, &has_conflicts);
+  if (err != VXCORE_OK) {
+    return log.Finish(err);
+  }
+  if (has_conflicts) {
+    return log.Finish(VXCORE_OK);
   }
 
+  // Reopen the on-disk rebase session when the in-memory handle was lost across
+  // a restart (OpenExistingRepo does not eagerly open rebase_in_progress_).
+  err = EnsureRebaseHandleOpen(repo_, rebase_in_progress_);
+  if (err != VXCORE_OK) {
+    return log.Finish(err);
+  }
+
+  // Validate rebase identity and current operation bounds before mutating HEAD
+  // (guards against externally moved/reattached branches or corrupt msgnum).
+  git_oid head_oid;
+  git_oid onto_oid;
+  err = ValidateRebaseRecoveryIdentity(repo_, *rebase_in_progress_, &head_oid, &onto_oid);
+  if (err != VXCORE_OK) {
+    ResetRebaseHandle(rebase_in_progress_);
+    return log.Finish(err);
+  }
+  const size_t current_op = git_rebase_operation_current(*rebase_in_progress_);
+  const size_t op_count = git_rebase_operation_entrycount(*rebase_in_progress_);
+  if (current_op == GIT_REBASE_NO_OPERATION || current_op >= op_count) {
+    VXCORE_LOG_ERROR(
+        "ContinueRebaseAfterResolution: invalid current operation index %zu (count=%zu)",
+        current_op, op_count);
+    ResetRebaseHandle(rebase_in_progress_);
+    return log.Finish(VXCORE_ERR_UNKNOWN);
+  }
+
+  // If unrelated tracked files have unstaged workdir edits, libgit2's
+  // git_rebase_commit fails with GIT_EUNMERGED ("unstaged changes exist in
+  // workdir"). Record explicit resolution of this operation in rebase-merge/
+  // and defer continuation to the immediately following Sync (StageAll +
+  // CommitIndex + RebaseOntoOrigin recovery) instead of failing resolution.
+  bool workdir_dirty = false;
+  err = WorkdirHasUnstagedChanges(repo_, &workdir_dirty);
+  if (err != VXCORE_OK) {
+    ResetRebaseHandle(rebase_in_progress_);
+    return log.Finish(err);
+  }
+  if (workdir_dirty) {
+    git_rebase_operation *op = git_rebase_operation_byindex(*rebase_in_progress_, current_op);
+    if (op == nullptr) {
+      ResetRebaseHandle(rebase_in_progress_);
+      return log.Finish(VXCORE_ERR_UNKNOWN);
+    }
+    VxCoreError mark_err = WriteResolvedOperationMarker(git_dir_, op->id);
+    if (mark_err != VXCORE_OK) {
+      ResetRebaseHandle(rebase_in_progress_);
+      return log.Finish(mark_err);
+    }
+    VXCORE_LOG_INFO(
+        "ContinueRebaseAfterResolution: unstaged tracked edits in workdir; recorded resolution "
+        "marker and deferring rebase continuation to next staged sync");
+    return log.Finish(VXCORE_OK);
+  }
+
+  git_signaturePtr sig;
+  err = MakePipelineSignature(author_name_, author_email_, &sig);
+  if (err != VXCORE_OK) {
+    ResetRebaseHandle(rebase_in_progress_);
+    return log.Finish(err);
+  }
   // Commit the just-resolved operation. GIT_EAPPLIED means the resolution
   // produced an empty commit (e.g. KeepRemote on an exact match) — treat as
   // success and continue.
   git_oid commit_oid;
-  rc = git_rebase_commit(&commit_oid, *rebase_in_progress_, /*author=*/sig.get(),
-                         /*committer=*/sig.get(), /*message_encoding=*/nullptr,
-                         /*message=*/nullptr);
+  int rc = git_rebase_commit(&commit_oid, *rebase_in_progress_, /*author=*/sig.get(),
+                             /*committer=*/sig.get(), /*message_encoding=*/nullptr,
+                             /*message=*/nullptr);
   if (rc != 0 && rc != GIT_EAPPLIED) {
-    return log.Finish(TranslateGitError(rc));
+    VxCoreError commit_err = TranslateGitError(rc);
+    ResetRebaseHandle(rebase_in_progress_);
+    return log.Finish(commit_err);
   }
   git_error_clear();
 
   return log.Finish(DriveRebaseLoop(repo_, rebase_in_progress_, sig.get(),
-                                     /*allow_eapplied=*/true,
-                                     /*on_conflict_result=*/VXCORE_OK));
+                                    /*allow_eapplied=*/true,
+                                    /*on_conflict_result=*/VXCORE_OK));
 }
 
 }  // namespace vxcore
