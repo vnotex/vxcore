@@ -456,9 +456,21 @@ VxCoreError FolderManager::CommitFileChange(const std::string &folder, const std
   auto *store = notebook_->GetMetadataStore();
   if (!store || file.id.empty() || file.folder_id.empty()) return VXCORE_ERR_DATABASE;
   FileIdentity owned;
+  bool has_owned_identity = false;
   if (!create) {
-    if (GetFileIdentity(source, owned, access) != VXCORE_OK || owned.directory || owned.links != 1)
-      return VXCORE_ERR_IO;
+    const auto probe = ProbeFileIdentity(source, access);
+    if (probe.status == FileIdentityProbeStatus::kOk) {
+      if (probe.identity.directory || probe.identity.links != 1) return VXCORE_ERR_IO;
+      if (probe.rename_stable) {
+        owned = probe.identity;
+        has_owned_identity = true;
+      }
+    } else if (probe.status == FileIdentityProbeStatus::kUnavailable) {
+      if (probe.directory || probe.links > 1) return VXCORE_ERR_IO;
+      has_owned_identity = false;
+    } else {
+      return probe.error;
+    }
     if (store->GetNodePathById(file.id) != ConcatenatePaths(folder, old_name))
       return VXCORE_ERR_FILE_CHANGED_OUTSIDE;
   }
@@ -474,17 +486,33 @@ VxCoreError FolderManager::CommitFileChange(const std::string &folder, const std
   if (error != VXCORE_OK) return error;
   if (store->GetNodePathById(file.id) != target) return VXCORE_ERR_DATABASE;
 
+  // Strong ownership verification: required before any destructive rollback
+  // (remove or reverse-rename). Never deletes or moves a file without identity proof.
   const auto owns_destination = [&]() {
+    if (!has_owned_identity) return false;
     FileIdentity actual;
     return GetFileIdentity(destination, actual, access) == VXCORE_OK && owned.SameObject(actual) &&
            actual.links == 1 && (!create || (fs::file_size(destination, ec) == 0 && !ec));
   };
+  // Post-publication verification before committing metadata: uses strict
+  // ownership whenever identity is available, and falls back to ordinary entry
+  // validation only when Windows FileAccess::kDefault confirmed kUnavailable.
+  const auto verify_published_destination = [&]() {
+    if (has_owned_identity) return owns_destination();
+    if (access != FileAccess::kDefault) return false;
+    const auto probe = ProbeFileIdentity(destination, access);
+    return probe.status != FileIdentityProbeStatus::kError && !probe.directory &&
+           (probe.status == FileIdentityProbeStatus::kOk ? probe.links == 1 : probe.links <= 1) &&
+           (!create || (fs::file_size(destination, ec) == 0 && !ec));
+  };
   const auto matches_config = [&](const std::string &expected) {
-    FileIdentity current;
+    const auto probe = ProbeFileIdentity(config->path, access);
+    if (probe.status == FileIdentityProbeStatus::kError || probe.directory ||
+        (probe.status == FileIdentityProbeStatus::kOk ? probe.links != 1 : probe.links > 1)) {
+      return false;
+    }
     std::string bytes;
-    return GetFileIdentity(config->path, current, access) == VXCORE_OK && !current.directory &&
-           current.links == 1 &&
-           ReadFileHead(config->path, expected.size() + 1, bytes) == VXCORE_OK && bytes == expected;
+    return ReadFileHead(config->path, expected.size() + 1, bytes) == VXCORE_OK && bytes == expected;
   };
   std::optional<AtomicFileWriter> writer;
   if (create) {
@@ -527,8 +555,10 @@ VxCoreError FolderManager::CommitFileChange(const std::string &folder, const std
     return result;
   };
   if (create) {
-    error = writer->CommitNoReplace(&owned);
-    if (owned.device == 0) return finish(occupied() ? VXCORE_ERR_ALREADY_EXISTS : error);
+    bool published = false;
+    error = writer->CommitNoReplace(&owned, &published);
+    if (!published) return finish(occupied() ? VXCORE_ERR_ALREADY_EXISTS : error);
+    has_owned_identity = owned.device != 0;
   } else {
     error = RenameNoReplace(source, destination, access);
     if (error != VXCORE_OK) return finish(occupied() ? VXCORE_ERR_ALREADY_EXISTS : error);
@@ -540,7 +570,7 @@ VxCoreError FolderManager::CommitFileChange(const std::string &folder, const std
   // another writer's index. No speculative cache state or events escape here.
   bool config_published = false;
   try {
-    if (!owns_destination()) return VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
+    if (!verify_published_destination()) return VXCORE_ERR_MUTATION_RECOVERY_REQUIRED;
     if (change) VXCORE_LOG_DEBUG("Offline change: content published");
     if (error == VXCORE_OK && config) {
       const bool unchanged = matches_config(config->before) &&

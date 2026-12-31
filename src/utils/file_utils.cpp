@@ -269,6 +269,55 @@ struct PrivateNode {
 #endif
 };
 
+#ifdef _WIN32
+FileIdentityProbe QueryWindowsHandleIdentity(HANDLE handle, const BY_HANDLE_FILE_INFORMATION &info,
+                                             DWORD *last_error = nullptr) noexcept {
+  FileIdentityProbe probe;
+  probe.directory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  probe.links = info.nNumberOfLinks;
+  FileIdentity identity;
+  FILE_ID_INFO id{};
+  if (GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id))) {
+    identity.device = id.VolumeSerialNumber;
+    std::memcpy(&identity.low, id.FileId.Identifier, sizeof(identity.low));
+    std::memcpy(&identity.high, id.FileId.Identifier + sizeof(identity.low), sizeof(identity.high));
+  } else {
+    const DWORD err = GetLastError();
+    if (err != ERROR_NOT_SUPPORTED && err != ERROR_INVALID_PARAMETER &&
+        err != ERROR_INVALID_FUNCTION) {
+      if (last_error) *last_error = err;
+      probe.status = FileIdentityProbeStatus::kError;
+      probe.error = VXCORE_ERR_IO;
+      return probe;
+    }
+  }
+  bool used_legacy_id = false;
+  if (identity.device == 0 || (identity.low == 0 && identity.high == 0)) {
+    // Samba, FAT32, exFAT and older SMB redirectors may not support 128-bit
+    // FileIdInfo (or may return zero fields) while still supplying a 32-bit
+    // volume serial and 64-bit file index via BY_HANDLE_FILE_INFORMATION.
+    identity.device = info.dwVolumeSerialNumber;
+    identity.low = (static_cast<uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    identity.high = 0;
+    used_legacy_id = true;
+  }
+  identity.links = info.nNumberOfLinks;
+  identity.directory = probe.directory;
+  if (identity.device == 0 || (identity.low == 0 && identity.high == 0) || identity.links == 0) {
+    if (last_error) *last_error = ERROR_INVALID_DATA;
+    probe.status = FileIdentityProbeStatus::kUnavailable;
+    probe.rename_stable = false;
+    probe.error = VXCORE_ERR_IO;
+    return probe;
+  }
+  probe.status = FileIdentityProbeStatus::kOk;
+  probe.identity = identity;
+  probe.rename_stable = !used_legacy_id;
+  probe.error = VXCORE_OK;
+  return probe;
+}
+#endif
+
 // The caller checked the ancestors. The final object itself is opened/stat'ed
 // without following it, using exactly the spelling used by every private open.
 PrivateNode ProbePrivateNode(const FsPath &path, bool identity = false) {
@@ -798,6 +847,64 @@ bool FileIdentity::SameObject(const FileIdentity &other) const noexcept {
          high == other.high && directory == other.directory;
 }
 
+FileIdentityProbe ProbeFileIdentity(const std::filesystem::path &path, FileAccess access) noexcept {
+  FileIdentityProbe result;
+#ifdef _WIN32
+  if (access == FileAccess::kDefault) {
+    if (path.empty() || path.native().find(std::filesystem::path::value_type{}) !=
+                            std::filesystem::path::string_type::npos) {
+      result.error = VXCORE_ERR_INVALID_PARAM;
+      return result;
+    }
+    try {
+      if (!path.has_filename() && path.has_relative_path()) {
+        return ProbeFileIdentity(path.parent_path(), access);
+      }
+    } catch (const std::bad_alloc &) {
+      result.error = VXCORE_ERR_OUT_OF_MEMORY;
+      return result;
+    } catch (...) {
+      result.error = VXCORE_ERR_IO;
+      return result;
+    }
+    HANDLE handle = CreateFileW(
+        path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+      result.error = VXCORE_ERR_IO;
+      return result;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool basic_ok =
+        GetFileType(handle) == FILE_TYPE_DISK && GetFileInformationByHandle(handle, &info) &&
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) == 0;
+    if (basic_ok) {
+      result = QueryWindowsHandleIdentity(handle, info);
+    } else {
+      result.status = FileIdentityProbeStatus::kError;
+      result.error = VXCORE_ERR_IO;
+    }
+    if (!CloseHandle(handle)) {
+      result = {};
+      result.status = FileIdentityProbeStatus::kError;
+      result.error = VXCORE_ERR_IO;
+    }
+    return result;
+  }
+#endif
+  const auto error = GetFileIdentity(path, result.identity, access);
+  if (error != VXCORE_OK) {
+    result.status = FileIdentityProbeStatus::kError;
+    result.error = error;
+    return result;
+  }
+  result.status = FileIdentityProbeStatus::kOk;
+  result.directory = result.identity.directory;
+  result.links = result.identity.links;
+  result.error = VXCORE_OK;
+  return result;
+}
+
 VxCoreError GetFileIdentity(const std::filesystem::path &path, FileIdentity &out,
                             FileAccess access) noexcept {
   out = {};
@@ -813,6 +920,14 @@ VxCoreError GetFileIdentity(const std::filesystem::path &path, FileIdentity &out
       return VXCORE_ERR_IO;
     }
   }
+#ifdef _WIN32
+  const auto probe = ProbeFileIdentity(path, access);
+  if (probe.status != FileIdentityProbeStatus::kOk || !probe.rename_stable) {
+    return probe.status == FileIdentityProbeStatus::kError ? probe.error : VXCORE_ERR_IO;
+  }
+  out = probe.identity;
+  return VXCORE_OK;
+#else
   if (path.empty() || path.native().find(std::filesystem::path::value_type{}) !=
                           std::filesystem::path::string_type::npos) {
     return VXCORE_ERR_INVALID_PARAM;
@@ -829,25 +944,6 @@ VxCoreError GetFileIdentity(const std::filesystem::path &path, FileIdentity &out
     return VXCORE_ERR_IO;
   }
   FileIdentity identity;
-#ifdef _WIN32
-  HANDLE handle = CreateFileW(
-      path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-      nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-  if (handle == INVALID_HANDLE_VALUE) return VXCORE_ERR_IO;
-  BY_HANDLE_FILE_INFORMATION info{};
-  FILE_ID_INFO id{};
-  const bool valid =
-      GetFileType(handle) == FILE_TYPE_DISK && GetFileInformationByHandle(handle, &info) &&
-      (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) == 0 &&
-      GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id));
-  const bool closed = CloseHandle(handle) != 0;
-  if (!valid || !closed) return VXCORE_ERR_IO;
-  identity.device = id.VolumeSerialNumber;
-  std::memcpy(&identity.low, id.FileId.Identifier, sizeof(identity.low));
-  std::memcpy(&identity.high, id.FileId.Identifier + sizeof(identity.low), sizeof(identity.high));
-  identity.links = info.nNumberOfLinks;
-  identity.directory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-#else
   struct stat info{};
   if (::lstat(path.c_str(), &info) != 0 || (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode))) {
     return VXCORE_ERR_IO;
@@ -856,12 +952,12 @@ VxCoreError GetFileIdentity(const std::filesystem::path &path, FileIdentity &out
   identity.low = static_cast<uint64_t>(info.st_ino);
   identity.links = static_cast<uint64_t>(info.st_nlink);
   identity.directory = S_ISDIR(info.st_mode);
-#endif
   if (identity.device == 0 || (identity.low == 0 && identity.high == 0) || identity.links == 0) {
     return VXCORE_ERR_IO;
   }
   out = identity;
   return VXCORE_OK;
+#endif
 }
 
 VxCoreError RenameNoReplace(const std::filesystem::path &from, const std::filesystem::path &to,
@@ -956,30 +1052,9 @@ VxCoreError FlushDirectory(const std::filesystem::path &path, FileAccess access)
   }
   // Ordinary publication needs a no-follow directory check, not a stable file
   // identity: shared-folder drivers may lack FileIdInfo or return zero IDs.
-  try {
-    if (path.empty() || path.native().find(std::filesystem::path::value_type{}) !=
-                            std::filesystem::path::string_type::npos) {
-      return VXCORE_ERR_INVALID_PARAM;
-    }
-    if (!path.has_filename() && path.has_relative_path()) {
-      return FlushDirectory(path.parent_path(), access);
-    }
-    HANDLE handle = CreateFileW(
-        path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return VXCORE_ERR_IO;
-    BY_HANDLE_FILE_INFORMATION info{};
-    const bool valid =
-        GetFileType(handle) == FILE_TYPE_DISK && GetFileInformationByHandle(handle, &info) &&
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
-                                  FILE_ATTRIBUTE_DEVICE)) == FILE_ATTRIBUTE_DIRECTORY;
-    const bool closed = CloseHandle(handle) != 0;
-    return valid && closed ? VXCORE_OK : VXCORE_ERR_IO;
-  } catch (const std::bad_alloc &) {
-    return VXCORE_ERR_OUT_OF_MEMORY;
-  } catch (...) {
-    return VXCORE_ERR_IO;
-  }
+  const auto probe = ProbeFileIdentity(path, access);
+  if (probe.status == FileIdentityProbeStatus::kError) return probe.error;
+  return probe.directory ? VXCORE_OK : VXCORE_ERR_IO;
 #else
   try {
     if (access == FileAccess::kPrivate && !private_io::IsDirectory(path)) return VXCORE_ERR_IO;
@@ -1323,10 +1398,14 @@ AtomicFileWriter::~AtomicFileWriter() {
       // A replaced/unverifiable object is not owned cleanup authority.
     }
   } else if (owns_temp_) {
+    if (unverified_temp_) {
+      // Ownership of the staged sibling could not be verified; do not remove by pathname.
+      return;
+    }
     if (temp_identity_.device != 0) {
-      FileIdentity current;
-      if (GetFileIdentity(temp_path_, current) != VXCORE_OK ||
-          !temp_identity_.SameObject(current) || current.links != 1)
+      const auto current = ProbeFileIdentity(temp_path_, FileAccess::kDefault);
+      if (current.status != FileIdentityProbeStatus::kOk ||
+          !temp_identity_.SameObject(current.identity) || current.links != 1)
         return;
     }
 #ifdef _WIN32
@@ -1584,16 +1663,40 @@ VxCoreError AtomicFileWriter::Commit(const std::function<VxCoreError()> &before_
   }
 }
 
-VxCoreError AtomicFileWriter::CommitNoReplace(FileIdentity *published) {
+VxCoreError AtomicFileWriter::CommitNoReplace(FileIdentity *published, bool *did_publish) {
   if (published) *published = {};
+  if (did_publish) *did_publish = false;
   if (error_ != VXCORE_OK) return error_;
   if (!file_) return VXCORE_ERR_INVALID_STATE;
+  bool has_temp_identity = access_ == FileAccess::kPrivate;
+  bool temp_rename_stable = access_ == FileAccess::kPrivate;
   if (published && access_ == FileAccess::kDefault) {
     try {
 #ifdef _WIN32
-      temp_identity_ = PrivateOpenFileIdentity(_fileno(file_));
+      const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file_)));
+      BY_HANDLE_FILE_INFORMATION info{};
+      if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_DISK ||
+          !GetFileInformationByHandle(handle, &info) ||
+          (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE |
+                                    FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        return error_ = VXCORE_ERR_IO;
+      }
+      const auto probe = QueryWindowsHandleIdentity(handle, info);
+      if (probe.status == FileIdentityProbeStatus::kOk) {
+        temp_identity_ = probe.identity;
+        has_temp_identity = true;
+        temp_rename_stable = probe.rename_stable;
+      } else if (probe.status == FileIdentityProbeStatus::kUnavailable && probe.links <= 1) {
+        has_temp_identity = false;
+        temp_rename_stable = false;
+        unverified_temp_ = true;
+      } else {
+        return error_ = VXCORE_ERR_IO;
+      }
 #else
       temp_identity_ = PrivateOpenFileIdentity(fileno(file_));
+      has_temp_identity = true;
+      temp_rename_stable = true;
 #endif
     } catch (const std::filesystem::filesystem_error &) {
       return error_ = VXCORE_ERR_IO;
@@ -1624,20 +1727,28 @@ VxCoreError AtomicFileWriter::CommitNoReplace(FileIdentity *published) {
       if (access_ == FileAccess::kPrivate) {
         ValidatePrivatePublication(temp_path_, temp_identity_, path_);
       } else if (published) {
-        FileIdentity current;
-        if (GetFileIdentity(temp_path_, current) != VXCORE_OK ||
-            !temp_identity_.SameObject(current) || current.links != 1)
-          return false;
+        if (has_temp_identity) {
+          const auto current = ProbeFileIdentity(temp_path_, FileAccess::kDefault);
+          if (current.status != FileIdentityProbeStatus::kOk ||
+              !temp_identity_.SameObject(current.identity) || current.links != 1)
+            return false;
+        } else {
+          const auto current = ProbeFileIdentity(temp_path_, FileAccess::kDefault);
+          if (current.status == FileIdentityProbeStatus::kError || current.directory ||
+              current.links > 1)
+            return false;
+        }
       }
       return true;
     };
 #ifdef _WIN32
-    for (int attempt = 0; attempt < kAtomicRenameRetries; ++attempt) {
+    const int max_attempts = (published && !has_temp_identity) ? 1 : kAtomicRenameRetries;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
       if (!validate()) return error_ = VXCORE_ERR_IO;
       error_ = RenameNoReplace(temp_path_, path_, access_);
       if (error_ == VXCORE_OK) break;
       const DWORD native_error = GetLastError();
-      if (native_error != ERROR_SHARING_VIOLATION || attempt + 1 == kAtomicRenameRetries) {
+      if (native_error != ERROR_SHARING_VIOLATION || attempt + 1 == max_attempts) {
         return error_;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(kAtomicRenameRetryDelayMs));
@@ -1650,7 +1761,8 @@ VxCoreError AtomicFileWriter::CommitNoReplace(FileIdentity *published) {
     // Publication has happened. Even a failed parent flush cannot authorize
     // destruction (or an error-handling caller) to remove the complete file.
     owns_temp_ = false;
-    if (published) *published = temp_identity_;
+    if (did_publish) *did_publish = true;
+    if (published && has_temp_identity && temp_rename_stable) *published = temp_identity_;
     return error_ = FlushDirectory(parent, access_);
   } catch (const std::bad_alloc &) {
     return error_ = VXCORE_ERR_OUT_OF_MEMORY;

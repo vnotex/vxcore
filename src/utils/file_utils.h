@@ -138,10 +138,33 @@ struct FileIdentity {
   bool SameObject(const FileIdentity &other) const noexcept;
 };
 
+enum class FileIdentityProbeStatus {
+  kOk,
+  // Windows FileAccess::kDefault only: valid ordinary disk entry, but the
+  // volume/driver does not supply non-zero file identity fields.
+  kUnavailable,
+  kError,
+};
+
+struct FileIdentityProbe {
+  FileIdentityProbeStatus status = FileIdentityProbeStatus::kError;
+  FileIdentity identity;
+  bool directory = false;
+  bool rename_stable = true;  // False when Windows fell back to legacy BY_HANDLE_FILE_INFORMATION.
+  uint64_t links = 0;         // 0 if unreported by a Windows filesystem driver.
+  VxCoreError error = VXCORE_ERR_IO;
+};
+
+// No-follow probe of an ordinary (non-reparse, non-device) disk entry.
+// On Windows with FileAccess::kDefault, distinguishes confirmed missing file-ID
+// capability (kUnavailable) from operational errors (kError). On POSIX and
+// FileAccess::kPrivate, never returns kUnavailable.
+FileIdentityProbe ProbeFileIdentity(const std::filesystem::path &path,
+                                    FileAccess access = FileAccess::kDefault) noexcept;
+
 // Resets the output on failure; rejects reparse points, symlinks and special files.
 VxCoreError GetFileIdentity(const std::filesystem::path &path, FileIdentity &out,
                             FileAccess access = FileAccess::kDefault) noexcept;
-
 // One same-volume atomic attempt; never replaces a destination or copies bytes.
 // Callers own any bounded Windows sharing-violation retry policy.
 VxCoreError RenameNoReplace(const std::filesystem::path &from, const std::filesystem::path &to,
@@ -219,9 +242,11 @@ class AtomicFileWriter final {
   VxCoreError Commit(const std::function<VxCoreError()> &before_replace = {});
   // Publishes only to an absent destination. A post-publication directory-flush
   // error retains the complete destination for reconciliation, including on destruction.
-  // If requested, return the open file's identity only once published, even if
-  // the subsequent flush fails. An empty identity means nothing was published.
-  VxCoreError CommitNoReplace(FileIdentity *published = nullptr);
+  // If |did_publish| is provided, it becomes true as soon as the destination is
+  // installed, even if the subsequent flush fails or no file identity is available.
+  // If |published| is provided, it receives the open file's identity once published
+  // when the filesystem supplies one.
+  VxCoreError CommitNoReplace(FileIdentity *published = nullptr, bool *did_publish = nullptr);
 
  private:
   std::filesystem::path path_;
@@ -237,6 +262,7 @@ class AtomicFileWriter final {
   VxCoreError error_ = VXCORE_OK;
   bool opened_ = false;
   bool owns_temp_ = false;
+  bool unverified_temp_ = false;
 };
 
 VxCoreError WriteFileAtomic(const std::filesystem::path &path, const std::string &content,

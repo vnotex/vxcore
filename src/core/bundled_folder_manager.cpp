@@ -2393,7 +2393,8 @@ VxCoreError ImportExists(const fs::path &path, bool &exists) {
 }
 
 // Inspect every component beneath the notebook, not just the final entry.
-VxCoreError ImportSafePath(const fs::path &root, const fs::path &path, bool allow_missing = false) {
+VxCoreError ImportSafePath(const fs::path &root, const fs::path &path, bool allow_missing = false,
+                           bool allow_unavailable_identity = false) {
   const auto base = root.lexically_normal();
   const auto candidate = path.lexically_normal();
   if (!base.is_absolute() || !candidate.is_absolute()) return VXCORE_ERR_INVALID_PARAM;
@@ -2401,9 +2402,22 @@ VxCoreError ImportSafePath(const fs::path &root, const fs::path &path, bool allo
     if (part == "..") return VXCORE_ERR_INVALID_PARAM;
   const auto mismatch = std::mismatch(base.begin(), base.end(), candidate.begin(), candidate.end());
   if (mismatch.first != base.end()) return VXCORE_ERR_INVALID_PARAM;
-  FileIdentity identity;
-  auto error = GetFileIdentity(base, identity);
-  if (error != VXCORE_OK || !identity.directory) return VXCORE_ERR_IO;
+  const auto check_entry = [&](const fs::path &entry, bool &out_is_directory) -> VxCoreError {
+    if (!allow_unavailable_identity) {
+      FileIdentity identity;
+      const auto err = GetFileIdentity(entry, identity);
+      if (err != VXCORE_OK) return err;
+      out_is_directory = identity.directory;
+      return VXCORE_OK;
+    }
+    const auto probe = ProbeFileIdentity(entry, FileAccess::kDefault);
+    if (probe.status == FileIdentityProbeStatus::kError) return probe.error;
+    out_is_directory = probe.directory;
+    return VXCORE_OK;
+  };
+  bool is_directory = false;
+  auto error = check_entry(base, is_directory);
+  if (error != VXCORE_OK || !is_directory) return VXCORE_ERR_IO;
   auto current = base;
   const auto relative = candidate.lexically_relative(base);
   for (auto it = relative.begin(); it != relative.end(); ++it) {
@@ -2418,10 +2432,10 @@ VxCoreError ImportSafePath(const fs::path &root, const fs::path &path, bool allo
       }
       return allow_missing ? VXCORE_OK : VXCORE_ERR_NOT_FOUND;
     }
-    error = GetFileIdentity(current, identity);
+    error = check_entry(current, is_directory);
     if (error != VXCORE_OK) return error;
     auto next = it;
-    if (++next != relative.end() && !identity.directory) {
+    if (++next != relative.end() && !is_directory) {
       VXCORE_LOG_WARN("ImportSafePath: intermediate path is not a directory: %s",
                       PathToUtf8(current).c_str());
       return VXCORE_ERR_INVALID_STATE;
@@ -2431,11 +2445,19 @@ VxCoreError ImportSafePath(const fs::path &root, const fs::path &path, bool allo
 }
 
 VxCoreError ImportReadBytes(const fs::path &path, std::string &bytes,
-                            size_t limit = kImportImageLimit) {
+                            size_t limit = kImportImageLimit,
+                            bool allow_unavailable_identity = false) {
   bytes.clear();
-  FileIdentity identity;
-  if (GetFileIdentity(path, identity) != VXCORE_OK || identity.directory || identity.links != 1)
-    return VXCORE_ERR_IO;
+  if (!allow_unavailable_identity) {
+    FileIdentity identity;
+    if (GetFileIdentity(path, identity) != VXCORE_OK || identity.directory || identity.links != 1)
+      return VXCORE_ERR_IO;
+  } else {
+    const auto probe = ProbeFileIdentity(path, FileAccess::kDefault);
+    if (probe.status == FileIdentityProbeStatus::kError || probe.directory ||
+        (probe.status == FileIdentityProbeStatus::kOk ? probe.links != 1 : probe.links > 1))
+      return VXCORE_ERR_IO;
+  }
   std::ifstream input(path, std::ios::binary | std::ios::ate);
   if (!input) return VXCORE_ERR_IO;
   const auto size = input.tellg();
@@ -2891,9 +2913,12 @@ VxCoreError BundledFolderManager::ChangeFile(const std::string &folder, const st
   // serializing a potentially stale cached folder over another writer's data.
   FolderConfigChange change;
   change.path = PathFromUtf8(GetConfigPath(folder));
-  error = ImportSafePath(PathFromUtf8(notebook_->GetRootFolder()), change.path);
+  const bool allow_unavailable_identity = !notebook_->IsHeadless();
+  error = ImportSafePath(PathFromUtf8(notebook_->GetRootFolder()), change.path, false,
+                         allow_unavailable_identity);
   if (error != VXCORE_OK) return error;
-  error = ImportReadBytes(change.path, change.before, static_cast<size_t>(-1));
+  error = ImportReadBytes(change.path, change.before, static_cast<size_t>(-1),
+                          allow_unavailable_identity);
   if (error != VXCORE_OK) return error;
   FolderConfig disk;
   nlohmann::json json;
